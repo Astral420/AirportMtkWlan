@@ -633,6 +633,9 @@ struct mwx_softc {
 	uint32_t		sc_rx_delivered;
 	uint32_t		sc_scan_done_count;
 	uint32_t		sc_scan_last_ieee80211_nodes;
+	uint32_t		sc_log_evt;		/* per-boot evt forensics budget */
+	uint32_t		sc_log_mcu_tx;		/* per-boot mcu tx log budget */
+	uint32_t		sc_scan_intr_log;	/* per-boot scan-window intr budget */
 
 	/* RX A-MSDU: subframes split by hardware (MDP_DCR0_DAMSDU_EN) reassembly */
 #define	MWX_AMSDU_MAX_SUB	16
@@ -1186,6 +1189,25 @@ mwx_init_hw(struct ifnet *ifp)
 	} else {
 		mwx_write(sc, MT_WF_RFCR(0), sc->sc_rxfilter);
 		MWX_DEV_LOG(sc, "init rxfilter set 0x%08x\n", sc->sc_rxfilter);
+	}
+
+	if (sc->sc_hwtype == MWX_HW_MT7902) {
+		/*
+		 * Give the WM a defined home channel before the first hardware
+		 * scan. Linux always has one: mac80211 runs .config ->
+		 * mt7921_set_channel -> MCU_EXT_CMD(CHANNEL_SWITCH) when the
+		 * interface comes up, and only afterwards starts the first hw
+		 * scan. mwx's equivalent call is #if 0'ed out ("no channel
+		 * available yet"), so Run E's scans started with an untuned
+		 * radio and no channel to restore at scan end - and the WM died
+		 * probabilistically right after fetching the START_HW_SCAN
+		 * descriptor (no interrupts, no events, no scan-done, frozen
+		 * for minutes). This is the strongest remaining delta between
+		 * mwx and the vendor's proven scan sequence. Non-fatal: a
+		 * failure here must not abort init.
+		 */
+		rv = mt7921_mcu_set_chan_info(sc, MCU_EXT_CMD_CHANNEL_SWITCH);
+		MWX_DEV_LOG(sc, "init set home channel rv=%d\n", rv);
 	}
 
 	ifp->if_flags |= IFF_RUNNING;
@@ -2318,6 +2340,28 @@ mwx_intr(void *arg)
 	intr = mwx_read(sc, MT_WFDMA0_HOST_INT_STA);
 	if (intr == 0xffffffff)
 		return 0;
+
+	if (sc->sc_hwtype == MWX_HW_MT7902 &&
+	    (sc->sc_flags & MWX_FLAG_SCANNING) &&
+	    sc->sc_scan_intr_log < 32) {
+		/*
+		 * Scan-window interrupt trace: during a healthy scan the WM
+		 * keeps interrupting while it hops channels and delivers
+		 * beacons; during a wedged one it goes silent right after
+		 * fetching START_HW_SCAN. 32 lines per boot are enough to see
+		 * the difference (counter reset in mwx_preinit).
+		 */
+		sc->sc_scan_intr_log++;
+		MWX_DEV_LOG(sc,
+		    "scan intr sta=0x%08x fwdl cpu=%u dma=%u rxq cpu=%u dma=%u txmcu cpu=%u dma=%u\n",
+		    intr,
+		    mwx_read(sc, sc->sc_rxfwdlq.mq_regbase + MT_DMA_CPU_IDX),
+		    mwx_read(sc, sc->sc_rxfwdlq.mq_regbase + MT_DMA_DMA_IDX),
+		    mwx_read(sc, sc->sc_rxq.mq_regbase + MT_DMA_CPU_IDX),
+		    mwx_read(sc, sc->sc_rxq.mq_regbase + MT_DMA_DMA_IDX),
+		    mwx_read(sc, sc->sc_txmcuq.mq_regbase + MT_DMA_CPU_IDX),
+		    mwx_read(sc, sc->sc_txmcuq.mq_regbase + MT_DMA_DMA_IDX));
+	}
 	if (intr == 0) {
 		mwx_write(sc, MT_WFDMA0_HOST_INT_ENA, mask);
 		return 0;
@@ -2403,6 +2447,29 @@ mwx_preinit(struct mwx_softc *sc)
 	uint8_t chan;
 
 	MWX_DEV_LOG(sc, "preinit start fw_loaded=%d\n", sc->sc_fw_loaded);
+
+	if (sc->sc_hwtype == MWX_HW_MT7902) {
+		/*
+		 * Per-boot log visibility: the MCU command and event log
+		 * budgets used to be function statics, i.e. one budget per
+		 * kext load. Boot 3+ of a session had already spent it, so
+		 * those boots logged no "mcu tx cmd=" lines at all (Run E).
+		 * They are softc counters now; give every firmware boot a
+		 * fresh budget. Also drop a SCANNING flag left behind by a
+		 * scan that was interrupted mid-flight: boot 2 of a session
+		 * issued its first scan with MWX_FLAG_SCANNING still set from
+		 * boot 1's aborted scan (Run E: "sc_flags=0x1").
+		 */
+		sc->sc_log_evt = 0;
+		sc->sc_log_mcu_tx = 0;
+		sc->sc_scan_intr_log = 0;
+		if (sc->sc_flags & (MWX_FLAG_SCANNING | MWX_FLAG_BGSCAN)) {
+			MWX_DEV_LOG(sc,
+			    "preinit: stale SCANNING flag 0x%x from an "
+			    "interrupted scan, clearing\n", sc->sc_flags);
+			sc->sc_flags &= ~(MWX_FLAG_SCANNING | MWX_FLAG_BGSCAN);
+		}
+	}
 
 	if ((rv = mwx_init_hardware(sc)) != 0) {
 		MWX_DEV_LOG(sc, "preinit hardware init failed error=%d\n", rv);
@@ -4102,13 +4169,13 @@ mwx_mcu_send_mbuf(struct mwx_softc *sc, uint32_t cmd, struct mbuf *m, int *seqp)
 enqueue:
 
 	if (cmd != MCU_CMD_FW_SCATTER) {
-		static uint32_t mcu_tx_log_count;
-
-		if (mcu_tx_log_count < 96) {
+		/* sc_log_mcu_tx is reset per firmware boot (mwx_preinit); the
+		 * old function static went blind after ~2 boots (Run E). */
+		if (sc->sc_log_mcu_tx < 96) {
 			MWX_DEV_LOG(sc,
 			    "mcu tx cmd=0x%08x seq=%u len=%d txd_len=%d q_reg=0x%08x\n",
 			    cmd, seq, len, txd_len, q->mq_regbase);
-			mcu_tx_log_count++;
+			sc->sc_log_mcu_tx++;
 		}
 #ifdef MWX_PACKET_HEXDUMP
 		pkt_hex_dump(m);
@@ -4213,7 +4280,6 @@ mwx_mcu_rx_event(struct mwx_softc *sc, struct mbuf *m)
 	 * queue.  grep "WM COREDUMP" / "WM ASSERT_DUMP".
 	 */
 	{
-		static uint32_t	evt_log_count;
 		uint8_t		*p = mtod(m, uint8_t *);
 		size_t		 plen = mbuf_len(m), n;
 		int		 k;
@@ -4224,14 +4290,15 @@ mwx_mcu_rx_event(struct mwx_softc *sc, struct mbuf *m)
 		if (rxd_ext_eid == MCU_EXT_EVENT_ASSERT_DUMP)
 			printf("%s: WM ASSERT_DUMP event eid=0x%02x ext=0x%02x seq=%u\n",
 			    DEVNAME(sc), rxd_eid, rxd_ext_eid, rxd_seq);
-		if (evt_log_count < 128) {
+		/* sc_log_evt is reset per firmware boot (mwx_preinit). */
+		if (sc->sc_log_evt < 128) {
 			printf("%s: evt eid=0x%02x ext=0x%02x seq=%u len=%u p:",
 			    DEVNAME(sc), rxd_eid, rxd_ext_eid, rxd_seq, len);
 			n = plen < 8 ? plen : 8;
 			for (k = 0; k < (int)n; k++)
 				printf(" %02x", p[k]);
 			printf("\n");
-			evt_log_count++;
+			sc->sc_log_evt++;
 		}
 	}
 
@@ -5766,6 +5833,33 @@ mt7921_mcu_scan_event(struct mwx_softc *sc, struct mbuf *m)
 		    probe_sum, mdrdy_sum, le32toh(event->beacon_2g_num),
 		    le32toh(event->beacon_5g_num), nodes_before,
 		    sc->sc_rx_pkt_normal, sc->sc_rx_fill_fail);
+		if (sc->sc_hwtype == MWX_HW_MT7902) {
+			/*
+			 * Per-channel capture quality. Run E: a "good" scan summed
+			 * mdrdy_sum=181 but delivered only 2 beacons, and a 27x5GHz
+			 * active scan ran 1.5 s and reported zero activity on every
+			 * channel. The done event carries per-channel channel_num /
+			 * beacon_probe_num / mdrdy_count arrays - dump them to see
+			 * which channels actually heard the medium.
+			 */
+			char chs[400];
+			int pos, k, lo, hi;
+			uint8_t nch = event->complete_channel_num;
+
+			for (lo = 0; lo < nch; lo = hi) {
+				hi = lo + 32 > nch ? nch : lo + 32;
+				pos = 0;
+				for (k = lo; k < hi; k++)
+					pos += snprintf(chs + pos,
+					    sizeof(chs) - pos, " %u/%u+%u",
+					    event->channel_num[k],
+					    event->beacon_probe_num[k],
+					    event->mdrdy_count[k]);
+				MWX_DEV_LOG(sc,
+				    "scan done chs[%u..%u] (ch/bcn+mdrdy):%s\n",
+				    lo, hi - 1, chs);
+			}
+		}
 	} else {
 		MWX_DEV_LOG(sc,
 		    "scan done #%u short event len=%zu nodes_before=%d rx_norm=%u rx_fail=%u\n",
@@ -5773,8 +5867,20 @@ mt7921_mcu_scan_event(struct mwx_softc *sc, struct mbuf *m)
 		    sc->sc_rx_pkt_normal, sc->sc_rx_fill_fail);
 	}
 
-	if (mt7921_mcu_hw_scan_cancel(sc) != 0)
+	if (sc->sc_hwtype == MWX_HW_MT7902) {
+		/*
+		 * The firmware just reported the scan as done - a CANCEL_HW_SCAN
+		 * for it can only confuse the fragile scan engine, and Run E
+		 * showed the WM dying on the very next scan 220 ms later (scan
+		 * #6) after this cancel + teardown + re-add sequence. Linux
+		 * never cancels here either: mt7921_mcu_scan_event only queues
+		 * the event and mt7921_scan_work completes the scan. Drop the
+		 * flags and end the scan, exactly like mt76.
+		 */
+		sc->sc_flags &= ~(MWX_FLAG_SCANNING | MWX_FLAG_BGSCAN);
+	} else if (mt7921_mcu_hw_scan_cancel(sc) != 0) {
 		return;
+	}
 	task_add(systq, &sc->sc_scan_task);
 }
 
@@ -8716,6 +8822,7 @@ MtkMwx::debugPoll()
 	static uint32_t polls, last_intr_calls;
 	static uint32_t last_txq_dma = 0xffffffff, last_mcu_dma = 0xffffffff;
 	static uint32_t txq_stuck, mcu_stuck, last_reset_poll;
+	static uint32_t scan_evt_stuck, last_evt_total;
 	static int stall_dumped;
 	uint32_t sta, ena, lp, mcu;
 	uint32_t tq_cpu, tq_dma, mq_cpu, mq_dma;
@@ -8796,6 +8903,30 @@ MtkMwx::debugPoll()
 	    mcu_stuck + 1 : 0;
 	last_txq_dma = tq_dma;
 	last_mcu_dma = mq_dma;
+
+	/*
+	 * MT7902 silent-scan wedge: the WM fetches the START_HW_SCAN
+	 * descriptor and then goes fully dark - no interrupts, no MCU
+	 * events, no scan-done (Run E: frozen 75-120 s until the user
+	 * toggled Wi-Fi). The DMA watchdog above cannot see it: the MCU TX
+	 * ring is fully drained (cpu == dma), so nothing is "stuck" on
+	 * the queues. Watch the MCU event counter instead: a healthy scan
+	 * delivers MCU_EVENT_SCAN_DONE in ~2.6 s (Run E scan #4), so a
+	 * scan with zero new events for ~12 polls (~12 s) is dead.
+	 * Recover the only proven way - the same WFSYS reload the DMA
+	 * stall path uses - so a wedged scan costs 12 s instead of a
+	 * frozen interface.
+	 */
+	if (sc->sc_hwtype == MWX_HW_MT7902 &&
+	    (sc->sc_flags & MWX_FLAG_SCANNING)) {
+		if (sc->sc_rx_pkt_event == last_evt_total)
+			scan_evt_stuck++;
+		else
+			scan_evt_stuck = 0;
+	} else {
+		scan_evt_stuck = 0;
+	}
+	last_evt_total = sc->sc_rx_pkt_event;
 
 	verbose = (sta & sc->sc_intr_mask) != 0 || polls % 30 == 0 ||
 	    txq_stuck == 2 || mcu_stuck == 2;
@@ -8912,13 +9043,19 @@ MtkMwx::debugPoll()
 	 */
 	uint32_t stuck_limit = (sc->sc_flags &
 	    (MWX_FLAG_SCANNING | MWX_FLAG_BGSCAN)) ? 10 : 4;
-	if ((txq_stuck >= stuck_limit || mcu_stuck >= stuck_limit) &&
+	if ((txq_stuck >= stuck_limit || mcu_stuck >= stuck_limit ||
+	    scan_evt_stuck >= 12) &&
 	    polls - last_reset_poll >= 30) {
 		MWX_DEV_LOG(sc,
 		    "DMA stall detected (txq_stuck=%u mcu_stuck=%u), hard reset\n",
 		    txq_stuck, mcu_stuck);
+		if (scan_evt_stuck >= 12)
+			MWX_DEV_LOG(sc,
+			    "scan watchdog: no MCU event for ~%u polls while "
+			    "scanning (fetched-but-silent WM), forcing recovery\n",
+			    scan_evt_stuck);
 		last_reset_poll = polls;
-		txq_stuck = mcu_stuck = 0;
+		txq_stuck = mcu_stuck = scan_evt_stuck = 0;
 		last_txq_dma = last_mcu_dma = 0xffffffff;
 		stall_dumped = 0;
 		sc->sc_hard_reset = 1;
