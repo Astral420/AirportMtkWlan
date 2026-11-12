@@ -636,6 +636,8 @@ struct mwx_softc {
 	uint32_t		sc_log_evt;		/* per-boot evt forensics budget */
 	uint32_t		sc_log_mcu_tx;		/* per-boot mcu tx log budget */
 	uint32_t		sc_scan_intr_log;	/* per-boot scan-window intr budget */
+	int			sc_scan_wd_ena;		/* mtk7902scanwd=1 arms the scan watchdog */
+	uint32_t		sc_scan_wd_resets;	/* scan-watchdog resets this fw boot */
 
 	/* RX A-MSDU: subframes split by hardware (MDP_DCR0_DAMSDU_EN) reassembly */
 #define	MWX_AMSDU_MAX_SUB	16
@@ -2463,6 +2465,12 @@ mwx_preinit(struct mwx_softc *sc)
 		sc->sc_log_evt = 0;
 		sc->sc_log_mcu_tx = 0;
 		sc->sc_scan_intr_log = 0;
+		sc->sc_scan_wd_resets = 0;
+		sc->sc_scan_wd_ena = 0;
+		PE_parse_boot_argn("mtk7902scanwd", &sc->sc_scan_wd_ena,
+		    sizeof(sc->sc_scan_wd_ena));
+		MWX_DEV_LOG(sc, "preinit scan watchdog armed=%d\n",
+		    sc->sc_scan_wd_ena);
 		if (sc->sc_flags & (MWX_FLAG_SCANNING | MWX_FLAG_BGSCAN)) {
 			MWX_DEV_LOG(sc,
 			    "preinit: stale SCANNING flag 0x%x from an "
@@ -3010,6 +3018,9 @@ mwx_reset_task(void *arg)
 	struct ifnet *ifp = &sc->sc_ic.ic_if;
 	int fatal = 0;
 
+	IOLog("SimpleMtkWlan-mwx: reset task begin hard=%d fw_loaded=%d\n",
+	    sc->sc_hard_reset, sc->sc_fw_loaded);
+
 	if (ifp->if_flags & IFF_RUNNING)
 		mwx_stop(ifp);
 
@@ -3024,6 +3035,8 @@ mwx_reset_task(void *arg)
 		int rv = mwx_init(ifp);
 		MWX_DEV_LOG(sc, "reset done init=%d fw_loaded=%d\n", rv,
 		    sc->sc_fw_loaded);
+		IOLog("SimpleMtkWlan-mwx: reset task done init=%d fw_loaded=%d\n",
+		    rv, sc->sc_fw_loaded);
 	}
 	sc->sc_resetting = 0;
 	sc->sc_coredump_cnt = 0;
@@ -3558,9 +3571,14 @@ mwx_dma_reset(struct mwx_softc *sc, int fullreset)
 
 	if ((rv = mwx_dma_disable(sc, fullreset)) != 0)
 		return rv;
-	if (fullreset)
-		if ((rv = mwx_wfsys_reset(sc)) != 0)
+	if (fullreset) {
+		IOLog("SimpleMtkWlan-mwx: dma full reset: WFSYS reload begin\n");
+		if ((rv = mwx_wfsys_reset(sc)) != 0) {
+			IOLog("SimpleMtkWlan-mwx: dma full reset: WFSYS reload failed\n");
 			return rv;
+		}
+		IOLog("SimpleMtkWlan-mwx: dma full reset: WFSYS reload done\n");
+	}
 
 	/* TX queues */
 	mwx_queue_reset(sc, &sc->sc_txq);
@@ -4857,11 +4875,14 @@ mt7921_mcu_init(struct mwx_softc *sc)
 
 	mwx_set(sc, MT_PCIE_MAC_PM, MT_PCIE_MAC_PM_L0S_DIS);
 
+	IOLog("SimpleMtkWlan-mwx: firmware download begin\n");
 	if ((rv = mwx_load_firmware(sc)) != 0) {
 		MWX_DEV_LOG(sc, "MCU init firmware load failed error=%d\n", rv);
+		IOLog("SimpleMtkWlan-mwx: firmware download failed error=%d\n", rv);
 		return rv;
 	}
 	MWX_DEV_LOG(sc, "MCU init firmware load ok\n");
+	IOLog("SimpleMtkWlan-mwx: firmware download done\n");
 
 	if ((rv = mt7921_mcu_get_nic_capability(sc)) != 0) {
 		MWX_DEV_LOG(sc, "MCU init NIC capability failed error=%d\n", rv);
@@ -9043,24 +9064,51 @@ MtkMwx::debugPoll()
 	 */
 	uint32_t stuck_limit = (sc->sc_flags &
 	    (MWX_FLAG_SCANNING | MWX_FLAG_BGSCAN)) ? 10 : 4;
-	if ((txq_stuck >= stuck_limit || mcu_stuck >= stuck_limit ||
-	    scan_evt_stuck >= 12) &&
+	if ((txq_stuck >= stuck_limit || mcu_stuck >= stuck_limit) &&
 	    polls - last_reset_poll >= 30) {
 		MWX_DEV_LOG(sc,
 		    "DMA stall detected (txq_stuck=%u mcu_stuck=%u), hard reset\n",
 		    txq_stuck, mcu_stuck);
-		if (scan_evt_stuck >= 12)
-			MWX_DEV_LOG(sc,
-			    "scan watchdog: no MCU event for ~%u polls while "
-			    "scanning (fetched-but-silent WM), forcing recovery\n",
-			    scan_evt_stuck);
 		last_reset_poll = polls;
-		txq_stuck = mcu_stuck = scan_evt_stuck = 0;
+		txq_stuck = mcu_stuck = 0;
 		last_txq_dma = last_mcu_dma = 0xffffffff;
 		stall_dumped = 0;
 		sc->sc_hard_reset = 1;
 		mwx_reset(sc);
 		return;
+	}
+
+	/*
+	 * Silent-scan wedge (0009): log every occurrence, but only reload the
+	 * firmware when the watchdog is armed with mtk7902scanwd=1, and at most
+	 * 3 times per firmware boot. An 0008 boot ground through wedge+reload
+	 * cycles for ~20 minutes of WCL scans (63 scan requests, none answered)
+	 * and a later boot hard-froze the whole machine seconds after Wi-Fi
+	 * enable: repeated WFSYS reloads mid-scan are not survivable on MT7902.
+	 * Disarmed, a wedged scan costs the interface (toggle Wi-Fi), never the
+	 * machine. IOLog goes to the unified log, so these lines survive a
+	 * freeze (log show) and a reboot - the RAM ring buffer does not.
+	 */
+	if (scan_evt_stuck >= 12 && polls - last_reset_poll >= 30) {
+		scan_evt_stuck = 0;
+		if (!sc->sc_scan_wd_ena) {
+			IOLog("SimpleMtkWlan-mwx: scan wedge: no MCU event for ~12 polls "
+			    "while scanning (watchdog disarmed; mtk7902scanwd=1 arms it)\n");
+		} else if (sc->sc_scan_wd_resets >= 3) {
+			IOLog("SimpleMtkWlan-mwx: scan wedge, watchdog cap (%u resets this "
+			    "boot) reached - toggle Wi-Fi to recover\n",
+			    sc->sc_scan_wd_resets);
+		} else {
+			IOLog("SimpleMtkWlan-mwx: scan wedge #%u, watchdog forcing firmware "
+			    "reload\n", sc->sc_scan_wd_resets + 1);
+			sc->sc_scan_wd_resets++;
+			last_reset_poll = polls;
+			last_txq_dma = last_mcu_dma = 0xffffffff;
+			stall_dumped = 0;
+			sc->sc_hard_reset = 1;
+			mwx_reset(sc);
+			return;
+		}
 	}
 
 	/* Recover from a lost MSI: process anything left pending. */
