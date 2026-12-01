@@ -18,8 +18,7 @@ build/
 
 # Build output
 build/
-dist/*
-!dist/*.md
+dist/
 DerivedData/
 *.zip
 tests/scan/scan.cpp
