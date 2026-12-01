@@ -1,0 +1,169 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: MT7902 development <mt7902@localhost>
+Date: Mon, 23 Nov 2026 00:10:11 +0800
+Subject: [PATCH 0019] mwx: move MT7902 WTBL update after DEV/BSS
+
+Keep the MT7902 activation WTBL update with the existing WCID and
+run it after DEV/BSS and the BSS_RESULT diagnostic checkpoint. Keep
+the current order on other chips. Exercise the activation order and
+existing error handling with the real DEV/BSS request builder.
+
+Prepared against the exact retained 0018 working files. The zero From
+ID is a placeholder.
+---
+diff --git a/SimpleMtkWlan/hal_mwx/MtkMwx.cpp b/SimpleMtkWlan/hal_mwx/MtkMwx.cpp
+--- a/SimpleMtkWlan/hal_mwx/MtkMwx.cpp
++++ b/SimpleMtkWlan/hal_mwx/MtkMwx.cpp
+@@ -1275,8 +1275,10 @@
+ 	MWX_DEV_LOG(sc, "init vif node=%p wcid=%u\n", mn,
+ 	    mn != NULL ? mn->wcid : 0);
+ 
+-	mwx_mac_wtbl_update(sc, mn->wcid);
+-	MWX_DEV_LOG(sc, "init wtbl updated wcid=%u\n", mn->wcid);
++	if (sc->sc_hwtype != MWX_HW_MT7902) {
++		mwx_mac_wtbl_update(sc, mn->wcid);
++		MWX_DEV_LOG(sc, "init wtbl updated wcid=%u\n", mn->wcid);
++	}
+ 
+ 	rv = mt7921_mcu_uni_add_dev(sc, &sc->sc_vif, mn, 1);
+ 	if (rv) {
+@@ -1284,6 +1286,10 @@
+ 		return rv;
+ 	}
+ 	mwx_diag17_checkpoint(sc, MWX_DIAG17_BSS_RESULT, diag_generation);
++	if (sc->sc_hwtype == MWX_HW_MT7902) {
++		mwx_mac_wtbl_update(sc, mn->wcid);
++		MWX_DEV_LOG(sc, "init wtbl updated wcid=%u\n", mn->wcid);
++	}
+ 	MWX_DEV_LOG(sc, "init add dev ok\n");
+ 
+ 	rv = mt7921_mcu_set_tx(sc, &sc->sc_vif);
+diff --git a/tests/mt7902/test-mcu-phase-diagnostics.py b/tests/mt7902/test-mcu-phase-diagnostics.py
+--- a/tests/mt7902/test-mcu-phase-diagnostics.py
++++ b/tests/mt7902/test-mcu-phase-diagnostics.py
+@@ -1,8 +1,8 @@
+ """Run the actual MCU diagnostic helpers/callers with a controlled transport.
+ 
+ Checks phase order, failed-query handling, positive Darwin errors, status errors,
+-reply ownership, payload parity with retained 0011, and scan gating. Outputs
+-are retained in a fresh directory on every run. No files are deleted.
++reply ownership, activation WTBL order, payload parity with retained 0011, and
++scan gating. Outputs are retained in a fresh directory on every run.
+ """
+ from datetime import datetime
+ from pathlib import Path
+@@ -22,6 +22,9 @@
+     return result + "\n" + text[start:text.index("\n}", start) + 2]
+ 
+ 
++init = function(source, "mwx_init_hw")
++activation = init[init.index("\n\tmn = &sc->sc_vif.vif_mn;"):
++                  init.index("\n\trv = mt7921_mcu_set_tx(")]
+ start = regs.index("struct mt76_connac_bss_basic_tlv {")
+ bss = regs[start:regs.index("} __packed;", start) + len("} __packed;")]
+ pre = r'''
+@@ -84,12 +87,13 @@
+     ifnet ic_if;int ic_opmode,ic_state;uint8_t ic_myaddr[6];
+     struct {media_entry *ifm_cur;}ic_media;void *ic_bss;
+ };
++struct mwx_node {uint16_t wcid;};
++struct mwx_vif {uint8_t idx,omac_idx,band_idx,wmm_idx;mwx_node vif_mn;};
+ struct mwx_softc {
+     int sc_hwtype,sc_mcu_diag;unsigned sc_flags,sc_rx_pkt_event;
+     mwx_queue sc_txmcuq,sc_rxfwdlq;ieee80211com sc_ic;uint8_t sc_lladdr[6];
++    mwx_vif sc_vif;
+ };
+-struct mwx_vif {uint8_t idx,omac_idx,band_idx,wmm_idx;};
+-struct mwx_node {uint16_t wcid;};
+ struct packet {uint32_t cmd;std::vector<uint8_t>bytes;};
+ static std::vector<packet> packets;
+ static std::vector<std::string> logs;
+@@ -102,6 +106,8 @@
+ static bool skip_cap, skip_reg;
+ static uint32_t skip_activation;
+ static uint32_t mmio_chipid=0x7902,reply_reg=MT_HW_CHIPID,reply_val=0x7902;
++enum { WTBL_UPDATE = 1, MWX_DIAG17_BSS_RESULT = 2 };
++static std::vector<uint32_t> activation_steps;
+ static mbuf reply{512};
+ void logger(mwx_softc*,const char*fmt,...) {
+     char buf[2048];va_list ap;va_start(ap,fmt);vsnprintf(buf,sizeof(buf),fmt,ap);
+@@ -124,6 +130,7 @@
+ void record(mwx_softc*sc,uint32_t cmd,void*p,size_t n){
+     packet item{cmd,{}};if(n)item.bytes.assign((uint8_t*)p,(uint8_t*)p+n);
+     packets.push_back(item);++sc->sc_txmcuq.mq_prod;
++    activation_steps.push_back(cmd);
+ }
+ int mwx_mcu_send_wait(mwx_softc*sc,uint32_t cmd,void*p,size_t n){
+     ++legacy_calls;record(sc,cmd,p,n);return cmd==fail_cmd?error_value:0;
+@@ -153,8 +160,18 @@
+ void ieee80211_setmode(ieee80211com*,int){}
+ void ieee80211_set_link_state(ieee80211com*,int){}
+ void ieee80211_node_cleanup(ieee80211com*,void*){}
++int mwx_mac_wtbl_update(mwx_softc*, int wcid) {
++    assert(wcid == 19);
++    activation_steps.push_back(WTBL_UPDATE);
++    return ETIMEDOUT; // Init historically ignores the WTBL poll return.
++}
++void mwx_diag17_checkpoint(mwx_softc*, int stage, uint32_t generation) {
++    assert(stage == MWX_DIAG17_BSS_RESULT && generation == 81);
++    activation_steps.push_back(stage);
++}
+ void clear(){
+     packets.clear();logs.clear();checkpoints.clear();phases.clear();
++    activation_steps.clear();
+     fail_cmd=fw_fail_cmd=skip_activation=0;error_value=35;
+     probe_no=fail_probe=send_fail_probe=empty_probe=0;
+     frees=scans=legacy_calls=wait_calls=send_calls=mmio_reads=0;skip_cap=skip_reg=false;
+@@ -176,6 +193,16 @@
+          function(source, "mt7921_mcu_uni_add_dev"), old_function,
+          function(source, "mwx_scan")]
+ parts.append(r'''
++// Execute the activation block from mwx_init_hw with the real MCU builder.
++static int activate(mwx_softc *sc) {
++    mwx_node *mn;
++    uint32_t diag_generation = 81;
++    int rv;
++''' + activation + r'''
++    return 0;
++}
++''')
++parts.append(r'''
+ int main(){
+     static_assert(sizeof(mt76_connac_bss_basic_tlv)==32,"BSS wire layout");
+     const uint32_t cap=MCU_CE_CMD_GET_NIC_CAPAB;
+@@ -312,8 +339,34 @@
+     sequence({dev,bss});assert(probe_no==0);
+     assert(logs[1].find("dev-enable end rv=0 fw_status=0x00000001")!=std::string::npos);
+     }
++    // The activation checkpoint precedes the late WTBL update only on MT7902.
++    sc.sc_vif.vif_mn.wcid = 19;
++    sc.sc_mcu_diag = 6;
++    for (int chip : {7902, 7921, 7922}) {
++        sc.sc_hwtype = chip;
++        const bool late_wtbl = chip == MWX_HW_MT7902;
++        clear();assert(activate(&sc) == 0);
++        sequence({dev, bss});
++        if (late_wtbl)
++            assert(activation_steps == std::vector<uint32_t>({dev, bss, MWX_DIAG17_BSS_RESULT, WTBL_UPDATE}));
++        else
++            assert(activation_steps == std::vector<uint32_t>({WTBL_UPDATE, dev, bss, MWX_DIAG17_BSS_RESULT}));
++
++        for (uint32_t failed : {dev, bss}) {
++            clear();fail_cmd = failed;error_value = late_wtbl ? 35 : -EIO;
++            assert(activate(&sc) == error_value);
++            std::vector<uint32_t> expected;
++            if (!late_wtbl)
++                expected.push_back(WTBL_UPDATE);
++            expected.push_back(dev);
++            if (failed == bss)
++                expected.push_back(bss);
++            assert(activation_steps == expected);
++        }
++    }
++    puts("PASS: activation WTBL order and return handling on MT7902, MT7921 and MT7922");
+     // Payload dump is bounded and rejects invalid null input.
+-    sc.sc_mcu_diag=1;uint8_t large[1000]{};
++    sc.sc_hwtype=7902;sc.sc_mcu_diag=1;uint8_t large[1000]{};
+     clear();assert(mwx_mcu_diag_send_wait(&sc,"large",dev,large,sizeof(large))==0);
+     assert(logs[0].substr(logs[0].find("payload=")+8).size()==129); // 128 hex chars + newline
+     clear();assert(mwx_mcu_diag_send_wait(&sc,"bad",dev,nullptr,1)==EINVAL);assert(packets.empty());

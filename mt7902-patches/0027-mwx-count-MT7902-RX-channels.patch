@@ -1,0 +1,421 @@
+--- a/SimpleMtkWlan/hal_mwx/MtkMwx.cpp
++++ b/SimpleMtkWlan/hal_mwx/MtkMwx.cpp
+@@ -692,7 +692,38 @@
+ 	mwx_diag25_entry entries[mwx_diag25_capacity];
+ 	uint64_t issued, epoch, reset_floor, revision, published_revision;
+ 	bool resetting;
++};
++
++/*
++ * 0027: bounded per-channel RX accounting across all peers, taken before
++ * the selected-AP filter in mwx_diag24_rx().  The hardware reports the
++ * channel in RXD3 bits 15:8. Keep the raw byte for all rows. Only channels
++ * 1..180 present in the driver's 2.4/5 GHz table are classified as known.
++ * Frame counters saturate and the table is a fixed 256 entries.
++ */
++static constexpr unsigned mwx_diag27_channels = 256;
++static constexpr unsigned mwx_diag27_rows = 24;
++static constexpr uint64_t mwx_diag27_late_ms = 2000;
++
++struct mwx_diag27_chan {
++	uint16_t frames, selected, scanning, late;
+ };
++
++struct mwx_diag27_summary {
++	uint32_t join, peer;
++	bool active;
++	uint64_t started_ms, ended_ms;
++	uint8_t join_control;
++	uint32_t frames, selected, scanning, pre_peer, late, off_channel, unknown;
++	uint32_t fill_fail, late_fill_fail, retries;
++	uint64_t first_auth_ms;
++	uint32_t first_auth_peer, first_auth_frames;
++};
++
++struct mwx_diag27 : mwx_diag27_summary {
++	uint64_t revision, published_revision;
++	struct mwx_diag27_chan chan[mwx_diag27_channels];
++};
+ #endif
+ 
+ struct mwx_softc {
+@@ -803,6 +834,7 @@
+ 	struct mwx_diag24	sc_diag24;
+ 	uint64_t		sc_diag24_published_inactive;
+ 	struct mwx_diag25_history sc_diag25;
++	struct mwx_diag27	sc_diag27;
+ #endif
+ 
+ 	/* phy / hw */
+@@ -1939,9 +1971,243 @@
+ 	return d.active && d.peer != 0 &&
+ 	    IEEE80211_ADDR_EQ(wh->i_addr3, d.bssid) &&
+ 	    IEEE80211_ADDR_EQ(tx ? wh->i_addr1 : wh->i_addr2, d.bssid);
++}
++
++static inline void
++mwx_diag27_bump(uint16_t &v)
++{
++	if (v != 0xffff)
++		v++;
++}
++
++static inline void
++mwx_diag27_bump(uint32_t &v)
++{
++	if (v != 0xffffffffU)
++		v++;
++}
++
++/*
++ * Sample the RX ring from the gated debug poll. Leave the caller's sentinel
++ * in place when the firmware is stopped, resetting or suspended.
++ */
++static bool
++mwx_diag27_ring(struct mwx_softc *sc, uint32_t *cons, uint32_t *dma)
++{
++	if (!sc->sc_fw_loaded || sc->sc_resetting || sc->sc_suspended)
++		return false;
++	*cons = sc->sc_rxq.mq_cons;
++	*dma = mwx_read(sc, sc->sc_rxq.mq_regbase + MT_DMA_DMA_IDX);
++	return true;
++}
++
++/* Called under the diagnostic lock. Late is host arrival time only. */
++static bool
++mwx_diag27_is_late(const mwx_diag27 &d)
++{
++	return d.ended_ms &&
++	    mwx_diag24_now_ms() - d.ended_ms <= mwx_diag27_late_ms;
++}
++
++/* Count buffers accepted by RX fill before any peer filtering or reassembly. */
++static void
++mwx_diag27_rx(struct mwx_softc *sc, const struct ieee80211_frame *wh,
++    size_t len, uint8_t channel)
++{
++	auto lock = mwx_diag24_lock(sc);
++	if (!lock || sc->sc_ic.ic_opmode != IEEE80211_M_STA)
++		return;
++	IOSimpleLockLock(lock);
++	auto &d = sc->sc_diag27;
++	auto &c = d.chan[channel];
++	if (d.active) {
++		const bool scanning = (sc->sc_flags &
++		    (MWX_FLAG_SCANNING | MWX_FLAG_BGSCAN)) != 0;
++		bool selected = false;
++		if (len >= sizeof(*wh) && d.peer) {
++			const auto type = wh->i_fc[0] & IEEE80211_FC0_TYPE_MASK;
++			const auto &join = sc->sc_diag24;
++			selected = type == IEEE80211_FC0_TYPE_MGT ?
++			    mwx_diag24_peer(join, wh, false) :
++			    type == IEEE80211_FC0_TYPE_DATA &&
++			    IEEE80211_ADDR_EQ(wh->i_addr2, join.bssid);
++		}
++		const bool known = channel > 0 && channel <= 180 &&
++		    sc->sc_ic.ic_channels[channel].ic_flags != 0;
++		mwx_diag27_bump(d.frames);
++		mwx_diag27_bump(c.frames);
++		if (selected) {
++			mwx_diag27_bump(d.selected);
++			mwx_diag27_bump(c.selected);
++		}
++		if (scanning) {
++			mwx_diag27_bump(d.scanning);
++			mwx_diag27_bump(c.scanning);
++		}
++		if (!d.peer)
++			mwx_diag27_bump(d.pre_peer);
++		if (!known)
++			mwx_diag27_bump(d.unknown);
++		else if (!scanning && d.join_control && channel != d.join_control)
++			mwx_diag27_bump(d.off_channel);
++		d.revision++;
++	} else if (mwx_diag27_is_late(d)) {
++		mwx_diag27_bump(d.late);
++		mwx_diag27_bump(c.late);
++		d.revision++;
++	}
++	IOSimpleLockUnlock(lock);
+ }
+ 
+ static void
++mwx_diag27_fill_fail(struct mwx_softc *sc)
++{
++	auto lock = mwx_diag24_lock(sc);
++	if (!lock || sc->sc_ic.ic_opmode != IEEE80211_M_STA)
++		return;
++	IOSimpleLockLock(lock);
++	auto &d = sc->sc_diag27;
++	if (d.active) {
++		mwx_diag27_bump(d.fill_fail);
++		d.revision++;
++	} else if (mwx_diag27_is_late(d)) {
++		mwx_diag27_bump(d.late_fill_fail);
++		d.revision++;
++	}
++	IOSimpleLockUnlock(lock);
++}
++
++/* Count periodic management retry requests for the current selected BSS. */
++static void
++mwx_diag27_retry(struct mwx_softc *sc, const struct ieee80211_node *ni)
++{
++	auto lock = mwx_diag24_lock(sc);
++	if (!lock || !ni || sc->sc_ic.ic_opmode != IEEE80211_M_STA)
++		return;
++	IOSimpleLockLock(lock);
++	auto &d = sc->sc_diag27;
++	if (d.active && d.peer &&
++	    IEEE80211_ADDR_EQ(ni->ni_bssid, sc->sc_diag24.bssid)) {
++		mwx_diag27_bump(d.retries);
++		d.revision++;
++	}
++	IOSimpleLockUnlock(lock);
++}
++
++static int
++mwx_diag27_summary_text(char *text, size_t size, const mwx_diag27_summary &d,
++    int state, const char *stage)
++{
++	return snprintf(text, size,
++	    "0027 rxchan join=%u peer=%u stage=%s at_ms=%llu start_ms=%llu end_ms=%llu "
++	    "active=%d state=%d frames=%u selected=%u scanning=%u pre_peer=%u "
++	    "late=%u off_channel=%u unknown=%u fill_fail=%u late_fill_fail=%u retries=%u "
++	    "first_auth_ms=%llu first_auth_peer=%u first_auth_frames=%u "
++	    "join_chan=%u",
++	    d.join, d.peer, stage, mwx_diag24_now_ms(), d.started_ms, d.ended_ms,
++	    d.active, state, d.frames, d.selected, d.scanning, d.pre_peer,
++	    d.late, d.off_channel, d.unknown, d.fill_fail, d.late_fill_fail, d.retries,
++	    d.first_auth_ms, d.first_auth_peer, d.first_auth_frames,
++	    d.join_control);
++}
++
++static bool
++mwx_diag27_format(char *text, size_t size, const mwx_diag27 &d,
++    int state, uint32_t rx_cons, uint32_t rx_dma, uint32_t delivered)
++{
++	int n = mwx_diag27_summary_text(text, size, d, state, "snapshot");
++	if (n < 0 || (size_t)n >= size)
++		return false;
++	size_t off = (size_t)n;
++	n = snprintf(text + off, size - off,
++	    " rx_cons=%u rx_dma=%u delivered=%u\n", rx_cons, rx_dma, delivered);
++	if (n < 0 || (size_t)n >= size - off)
++		return false;
++	off += (size_t)n;
++	unsigned rows = 0, rest_rows = 0;
++	uint32_t rest_frames = 0, rest_selected = 0, rest_scanning = 0, rest_late = 0;
++	for (unsigned channel = 0; channel < mwx_diag27_channels; channel++) {
++		const auto &c = d.chan[channel];
++		if (!c.frames && !c.late)
++			continue;
++		if (rows == mwx_diag27_rows) {
++			rest_rows++;
++			rest_frames += c.frames;
++			rest_selected += c.selected;
++			rest_scanning += c.scanning;
++			rest_late += c.late;
++			continue;
++		}
++		n = snprintf(text + off, size - off,
++		    "0027 rxchan join=%u chan=%u frames=%u selected=%u scanning=%u late=%u\n",
++		    d.join, channel, c.frames, c.selected, c.scanning, c.late);
++		if (n < 0 || (size_t)n >= size - off)
++			return false;
++		off += (size_t)n;
++		rows++;
++	}
++	if (rest_rows) {
++		n = snprintf(text + off, size - off,
++		    "0027 rxchan join=%u rest rows=%u frames=%u selected=%u scanning=%u late=%u\n",
++		    d.join, rest_rows, rest_frames, rest_selected, rest_scanning, rest_late);
++		if (n < 0 || (size_t)n >= size - off)
++			return false;
++	}
++	return true;
++}
++
++static void
++mwx_diag27_log(struct mwx_softc *sc, const mwx_diag27_summary &d,
++    int state, const char *stage)
++{
++	char line[480];
++	const int n = mwx_diag27_summary_text(line, sizeof(line), d, state, stage);
++	if (n >= 0 && (size_t)n < sizeof(line))
++		MWX_DEV_LOG(sc, "%s\n", line);
++}
++
++static void
++mwx_diag27_publish(struct mwx_softc *sc)
++{
++	auto lock = mwx_diag24_lock(sc);
++	if (!lock || !sc->sc_tag || sc->sc_ic.ic_opmode != IEEE80211_M_STA)
++		return;
++	IOSimpleLockLock(lock);
++	const bool dirty = sc->sc_diag27.active ||
++	    sc->sc_diag27.revision != sc->sc_diag27.published_revision;
++	const bool have = sc->sc_diag27.join != 0;
++	IOSimpleLockUnlock(lock);
++	if (!dirty || !have)
++		return;
++
++	/* Keep the bounded snapshot and formatting buffer off the kernel stack. */
++	struct snapshot {
++		mwx_diag27 diag;
++		char text[4096];
++	};
++	auto snap = static_cast<snapshot *>(malloc(sizeof(snapshot), M_DEVBUF, M_NOWAIT));
++	if (!snap)
++		return;
++	IOSimpleLockLock(lock);
++	snap->diag = sc->sc_diag27;
++	const auto state = sc->sc_ic.ic_state;
++	const auto revision = snap->diag.revision;
++	IOSimpleLockUnlock(lock);
++	uint32_t cons = 0xffffffffU, dma = 0xffffffffU;
++	mwx_diag27_ring(sc, &cons, &dma);
++	if (mwx_diag27_format(snap->text, sizeof(snap->text), snap->diag,
++	    state, cons, dma,
++	    sc->sc_rx_delivered) &&
++	    sc->sc_tag->setProperty("Mtk7902RxChanDiag", snap->text)) {
++		IOSimpleLockLock(lock);
++		if (sc->sc_diag27.revision == revision)
++			sc->sc_diag27.published_revision = revision;
++		IOSimpleLockUnlock(lock);
++	}
++	free(snap, M_DEVBUF, sizeof(snapshot));
++}
++
++static void
+ mwx_diag24_format(char *out, size_t size, const mwx_diag24 &d, int state,
+     const char *stage, IOReturn result, uint16_t reason)
+ {
+@@ -2020,7 +2286,26 @@
+ 	d.auth_token = -1;
+ 	d.auth_free_token = -1;
+ 	const auto started = d;
++	auto &rx = sc->sc_diag27;
++	const auto now = started.started_ms;
++	mwx_diag27_summary replaced = rx;
++	const auto state = ic->ic_state;
++	const auto revision = rx.revision;
++	const auto published = rx.published_revision;
++	memset(&rx, 0, sizeof(rx));
++	rx.revision = revision + 1;
++	rx.published_revision = published;
++	if (ic->ic_opmode == IEEE80211_M_STA) {
++		rx.join = started.join;
++		rx.active = true;
++		rx.started_ms = now;
++	}
+ 	IOSimpleLockUnlock(lock);
++	if (replaced.active) {
++		replaced.active = false;
++		replaced.ended_ms = now;
++		mwx_diag27_log(sc, replaced, state, "replaced");
++	}
+ 	if (prior.active)
+ 		mwx_diag24_log(sc, prior, "replaced");
+ 	mwx_diag24_log(sc, started, "begin");
+@@ -2039,7 +2324,20 @@
+ 	if (!keep_active)
+ 		sc->sc_diag24.active = false;
+ 	const auto d = sc->sc_diag24;
++	auto &rx = sc->sc_diag27;
++	const bool rx_active = rx.active && ic->ic_opmode == IEEE80211_M_STA;
++	if (rx.active) {
++		if (!keep_active) {
++			rx.active = false;
++			rx.ended_ms = mwx_diag24_now_ms();
++		}
++		rx.revision++;
++	}
++	const mwx_diag27_summary summary = rx;
++	const auto state = ic->ic_state;
+ 	IOSimpleLockUnlock(lock);
++	if (rx_active)
++		mwx_diag27_log(sc, summary, state, stage);
+ 	if (active)
+ 		mwx_diag24_log(sc, d, stage, result, reason);
+ }
+@@ -2069,6 +2367,12 @@
+ 		d.auth_token = -1;
+ 		d.auth_free_token = -1;
+ 		IEEE80211_ADDR_COPY(d.bssid, ni->ni_bssid);
++		auto &rx = sc->sc_diag27;
++		if (rx.active) {
++			rx.peer = d.peer;
++			rx.join_control = 0;
++			rx.revision++;
++		}
+ 	}
+ 	const auto selected = d;
+ 	IOSimpleLockUnlock(lock);
+@@ -2117,6 +2421,11 @@
+ 		d.switches++;
+ 		d.channel = channel;
+ 		d.switch_result = result;
++		auto &rx = sc->sc_diag27;
++		if (rx.active) {
++			rx.join_control = result == 0 ? channel.control : 0;
++			rx.revision++;
++		}
+ 	}
+ 	const auto snapshot = d;
+ 	IOSimpleLockUnlock(lock);
+@@ -2266,9 +2575,16 @@
+ 	const unsigned token = mt->mt_idx;
+ 	auto &d = sc->sc_diag24;
+ 	mwx_diag24_submission_result(d, auth.serial, 0, token, now);
+-
+ 	const bool sample_arb = !history.resetting && sc->sc_ic.ic_opmode == IEEE80211_M_STA &&
+ 	    d.active && d.serial == auth.serial && !d.arb_auth_sampled;
++	auto &rx = sc->sc_diag27;
++	if (sample_arb && rx.active && !rx.first_auth_ms) {
++		rx.first_auth_ms = now;
++		rx.first_auth_peer = auth.peer;
++		rx.first_auth_frames = rx.frames;
++		rx.revision++;
++	}
++
+ 	uint32_t arb = 0, txd0 = 0, cpu = 0, dma = 0, ring = 0;
+ 	unsigned cons = 0;
+ 	if (sample_arb) {
+@@ -3252,11 +3568,18 @@
+ 			    rv, mbuf_len(m), sc->sc_rx_fill_fail + 1);
+ 		}
+ 		sc->sc_rx_fill_fail++;
++#ifdef AIRPORT_WCL
++		mwx_diag27_fill_fail(sc);
++#endif
+ 		ifp->if_ierrors++;
+ 		m_freem(m);
+ 		return;
+ 	}
+ 
++#ifdef AIRPORT_WCL
++	mwx_diag27_rx(sc, mtod(m, const struct ieee80211_frame *),
++	    mbuf_len(m), rxi.rxi_chan);
++#endif
+ 	if (rxi.rxi_flags & MWX_RXI_AMSDU_MASK) {	/* RX A-MSDU subframe */
+ 		mwx_amsdu_add(sc, m, &rxi, ml);
+ 		return;
+@@ -11372,6 +11695,7 @@
+ 	if (sc) {
+ 		mwx_diag24_publish(sc);
+ 		mwx_diag25_publish(sc);
++		mwx_diag27_publish(sc);
+ 	}
+ #endif
+ 	if (sc == NULL || !sc->sc_fw_loaded || sc->sc_resetting ||
+@@ -11406,6 +11730,9 @@
+ 				    ic->ic_state == IEEE80211_S_AUTH ?
+ 				    "AUTH" : "ASSOC", retries,
+ 				    ether_sprintf(ic->ic_bss->ni_macaddr));
++#ifdef AIRPORT_WCL
++				mwx_diag27_retry(sc, ic->ic_bss);
++#endif
+ 				if (ic->ic_state == IEEE80211_S_AUTH)
+ 					IEEE80211_SEND_MGMT(ic, ic->ic_bss,
+ 					    IEEE80211_FC0_SUBTYPE_AUTH, 1);

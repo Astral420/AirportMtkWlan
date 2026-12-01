@@ -606,11 +606,6 @@ struct mwx_softc {
 	}			sc_mcu_wait[16];
 	uint8_t			sc_scan_seq_num;
 
-	/* mtk_skip boot-arg: MCU commands to drop silently (bisection aid) */
-#define	MWX_SKIP_CMD_MAX		16
-	uint32_t		sc_skip_cmd[MWX_SKIP_CMD_MAX];
-	int			sc_n_skip_cmd;
-
 	/* phy / hw */
 	struct mwx_hw_capa	sc_capa;
 	uint8_t			sc_lladdr[ETHER_ADDR_LEN];
@@ -1106,14 +1101,16 @@ mwx_init_hw(struct ifnet *ifp)
 	MWX_DEV_LOG(sc, "init vif node=%p wcid=%u\n", mn,
 	    mn != NULL ? mn->wcid : 0);
 
-	mwx_mac_wtbl_update(sc, mn->wcid);
-	MWX_DEV_LOG(sc, "init wtbl updated wcid=%u\n", mn->wcid);
+	if (sc->sc_hwtype != MWX_HW_MT7902)
+		mwx_mac_wtbl_update(sc, mn->wcid);
 
 	rv = mt7921_mcu_uni_add_dev(sc, &sc->sc_vif, mn, 1);
 	if (rv) {
 		MWX_DEV_LOG(sc, "init add dev failed error=%d\n", rv);
 		return rv;
 	}
+	if (sc->sc_hwtype == MWX_HW_MT7902)
+		mwx_mac_wtbl_update(sc, mn->wcid);
 	MWX_DEV_LOG(sc, "init add dev ok\n");
 
 	rv = mt7921_mcu_set_tx(sc, &sc->sc_vif);
@@ -1648,6 +1645,14 @@ mwx_newstate_task(void *ptr)
 	case IEEE80211_S_INIT:
 		break;
 	case IEEE80211_S_SCAN:
+#ifdef AIRPORT_WCL
+		if (sc->sc_hwtype == MWX_HW_MT7902 &&
+		    ostate == IEEE80211_S_INIT &&
+		    !ic->ic_wcl_scan_requested && !ic->ic_wcl_join_requested) {
+			splx(s);
+			return;
+		}
+#endif
 		rv = mwx_scan(sc);
 		if (rv)
 			break;
@@ -2678,38 +2683,6 @@ mwx_attach(struct device *parent, struct device *self, void *aux)
 	/* set regulatory domain to '00' */
 	sc->sc_alpha2[0] = '0';
 	sc->sc_alpha2[1] = '0';
-
-	/*
-	 * Boot-arg "mtk_skip=0x20024,0x4001d" (hex, comma-separated): silently
-	 * drop these MCU commands at the TX layer, pretending they succeeded.
-	 * Bisection aid for commands the MT7902 WM firmware chokes on.  Do
-	 * NOT list firmware-download phase commands (0xee scatter, patch
-	 * semaphore, fw start) - those have no safe pre-completed path.
-	 */
-	{
-		char skip_list[128];
-		char *p, *end;
-
-		if (PE_parse_boot_argn("mtk_skip", skip_list,
-		    sizeof(skip_list))) {
-			p = skip_list;
-			while (sc->sc_n_skip_cmd < MWX_SKIP_CMD_MAX &&
-			    *p != '\0') {
-				unsigned long v = strtoul(p, &end, 16);
-
-				if (end == p)
-					break;
-				sc->sc_skip_cmd[sc->sc_n_skip_cmd++] =
-				    (uint32_t)v;
-				MWX_DEV_LOG(sc,
-				    "boot-arg mtk_skip: cmd=0x%08x\n",
-				    (uint32_t)v);
-				if (*end == ',')
-					end++;
-				p = end;
-			}
-		}
-	}
 
 	ic->ic_phytype = IEEE80211_T_OFDM;	/* not only, but not used */
 	ic->ic_opmode = IEEE80211_M_STA;	/* default to BSS mode */
@@ -3968,18 +3941,6 @@ mwx_mcu_set_len(struct mbuf *m, void *end)
 	m_adj(m, -adj);
 }
 
-static int
-mwx_mcu_cmd_skipped(struct mwx_softc *sc, uint32_t cmd)
-{
-	int i;
-
-	for (i = 0; i < sc->sc_n_skip_cmd; i++) {
-		if (sc->sc_skip_cmd[i] == cmd)
-			return 1;
-	}
-	return 0;
-}
-
 int
 mwx_mcu_send_mbuf(struct mwx_softc *sc, uint32_t cmd, struct mbuf *m, int *seqp)
 {
@@ -4002,23 +3963,6 @@ mwx_mcu_send_mbuf(struct mwx_softc *sc, uint32_t cmd, struct mbuf *m, int *seqp)
 		seq = ++sc->sc_mcu_seq & 0x0f;
 
 	KASSERT(seq < nitems(sc->sc_mcu_wait));
-
-	/*
-	 * mtk_skip boot-arg: drop the command before it reaches the MCU
-	 * ring.  Waited callers get a pre-completed wait slot (mcu_done)
-	 * so init keeps going; fire-and-forget callers just get success.
-	 */
-	if (mwx_mcu_cmd_skipped(sc, cmd)) {
-		MWX_DEV_LOG(sc, "skip cmd=0x%08x per mtk_skip\n", cmd);
-		memset(&sc->sc_mcu_wait[seq], 0, sizeof(sc->sc_mcu_wait[0]));
-		if (seqp != NULL) {
-			sc->sc_mcu_wait[seq].mcu_cmd = cmd;
-			sc->sc_mcu_wait[seq].mcu_done = 1;
-			*seqp = seq;
-		}
-		m_freem(m);
-		return 0;
-	}
 
 	txd_len = cmd & MCU_CMD_FIELD_UNI ? sizeof(*uni_txd) : sizeof(*mcu_txd);
 	tot_len = txd_len + len;
@@ -4326,7 +4270,7 @@ mwx_mcu_wait_resp_int(struct mwx_softc *sc, uint32_t cmd, int seq,
 	KASSERT(seq < nitems(sc->sc_mcu_wait));
 
 	if (sc->sc_mcu_wait[seq].mcu_done) {
-		/* mtk_skip pre-completed, or answered before we slept */
+		/* The response arrived before we slept. */
 		sc->sc_mcu_wait[seq].mcu_done = 0;
 	} else {
 		rv = tsleep_nsec(&sc->sc_mcu_wait[seq], 0, "mwxwait",
@@ -4367,9 +4311,7 @@ mwx_mcu_wait_resp_msg(struct mwx_softc *sc, uint32_t cmd, int seq,
 	if (sc->sc_mcu_wait[seq].mcu_done) {
 		sc->sc_mcu_wait[seq].mcu_done = 0;
 		if (sc->sc_mcu_wait[seq].mcu_m == NULL) {
-			/* mtk_skip: pre-completed slot, no response coming */
-			printf("%s: command %x skipped per mtk_skip\n",
-			    DEVNAME(sc), cmd);
+			/* A response with no message cannot satisfy this caller. */
 			return ENOENT;
 		}
 		/* firmware answered before we went to sleep */
@@ -5505,20 +5447,6 @@ mt7921_mcu_hw_scan(struct mwx_softc *sc, int bgscan)
 	req->probe_req_num = /* sreq->n_ssids ? 2 : */ 0;
 	req->version = 1;
 
-	/*
-	 * Diagnostic escape hatch: "mtk7902passive=1" keeps the MT7902 scan
-	 * fully passive - no probe request from the host (suppressed in the
-	 * newstate task) and none from the firmware either (scan_type 0,
-	 * probe_req_num 0, which is exactly what the Linux vendor driver
-	 * sends for a scan request with no SSIDs). APs announce themselves
-	 * with beacons, so networks still show up. Use it to tell a probe
-	 * engine wedge apart from a channel hop / RX delivery wedge.
-	 */
-	int force_passive = 0;
-	if (sc->sc_hwtype == MWX_HW_MT7902)
-		PE_parse_boot_argn("mtk7902passive", &force_passive,
-		    sizeof(force_passive));
-
 #ifdef AIRPORT_WCL
 	/*
 	 * A scan macOS asked for (AirportMtkWlan): active when it wants probes,
@@ -5526,9 +5454,7 @@ mt7921_mcu_hw_scan(struct mwx_softc *sc, int bgscan)
 	 * starts itself stay passive over every channel, as with SimpleMtkWlan.
 	 * Like Linux mt76: probing with no SSID is the wildcard (ssid_type 1).
 	 */
-	if (force_passive) {
-		MWX_DEV_LOG(sc, "scan: mtk7902passive=1, keeping scan passive\n");
-	} else if (ic->ic_wcl_scan_requested &&
+	if (ic->ic_wcl_scan_requested &&
 	    AirportWCL::scanUsesProbes(true, ic->ic_wcl_scan_active)) {
 		req->scan_type = 1;
 		req->probe_req_num = 2;
@@ -5957,10 +5883,18 @@ mt7921_mcu_set_chan_info(struct mwx_softc *sc, int cmd)
 		.band_idx = 0,	/* XXX 0 or 1 */
 	};
 
-	if (sc->sc_ic.ic_opmode == IEEE80211_M_STA && sc->sc_ic.ic_bss != NULL)
+	if (sc->sc_hwtype == MWX_HW_MT7902 &&
+	    sc->sc_ic.ic_state == IEEE80211_S_INIT)
+		channel = sc->sc_ic.ic_ibss_chan;
+	else if (sc->sc_ic.ic_opmode == IEEE80211_M_STA && sc->sc_ic.ic_bss != NULL)
 		channel = sc->sc_ic.ic_bss->ni_chan;
 	else
 		channel = sc->sc_ic.ic_ibss_chan;
+
+	if (sc->sc_hwtype == MWX_HW_MT7902 &&
+	    (channel == NULL || channel->ic_freq == 0 ||
+	    (channel->ic_flags & (IEEE80211_CHAN_2GHZ | IEEE80211_CHAN_5GHZ)) == 0))
+		return EINVAL;
 
 	req.control_ch = ieee80211_mhz2ieee(channel->ic_freq,
 		    channel->ic_flags);
@@ -5968,7 +5902,9 @@ mt7921_mcu_set_chan_info(struct mwx_softc *sc, int cmd)
 	req.bw = CMD_CBW_20MHZ;
 	/* Use the negotiated operating width, not the channel capabilities. */
 	if (sc->sc_ic.ic_opmode == IEEE80211_M_STA && sc->sc_ic.ic_bss != NULL &&
-	    channel == sc->sc_ic.ic_bss->ni_chan)
+	    channel == sc->sc_ic.ic_bss->ni_chan &&
+	    (sc->sc_hwtype != MWX_HW_MT7902 ||
+	    sc->sc_ic.ic_state != IEEE80211_S_INIT))
 		mwx_node_chan_width(sc->sc_ic.ic_bss, &req.bw, &req.center_ch);
 
 	req.ap_bw = req.bw;
@@ -6064,7 +6000,6 @@ mt7921_mcu_rate_txpower_band(struct mwx_softc *sc, int band,
 		if (m == NULL)
 			return ENOMEM;
 		tx_power_tlv = mtod(m, struct mt76_connac_tx_power_limit_tlv *);
-		tx_power_tlv->n_chan = num_ch;
 		tx_power_tlv->band = band;
 		memcpy(tx_power_tlv->alpha2, sc->sc_alpha2,
 		    sizeof(sc->sc_alpha2));
@@ -6075,6 +6010,7 @@ mt7921_mcu_rate_txpower_band(struct mwx_softc *sc, int band,
 				tx_power_tlv->last_msg = 1;
 		}
 
+		tx_power_tlv->n_chan = sc->sc_hwtype == MWX_HW_MT7902 ? num_ch : batch_size;
 		sku_tlv = (struct mt76_connac_sku_tlv *)(tx_power_tlv + 1);
 
 		for (j = 0; j < num_ch; j++, idx++) {
@@ -6276,6 +6212,10 @@ mt7921_mcu_uni_add_dev(struct mwx_softc *sc, struct mwx_vif *mvif,
 	case IEEE80211_M_STA:
 		basic_req.basic.conn_type =
 		    htole32(STA_TYPE_STA | NETWORK_INFRA);
+		if (sc->sc_hwtype == MWX_HW_MT7902 && enable) {
+			basic_req.basic.bmc_tx_wlan_idx = 0;
+			basic_req.basic.sta_idx = 0;
+		}
 		break;
 #ifndef IEEE80211_STA_ONLY
 	case IEEE80211_M_IBSS:
@@ -6307,7 +6247,7 @@ mt7921_mcu_uni_add_dev(struct mwx_softc *sc, struct mwx_vif *mvif,
 
 printf("%s: %s cmd %x mvif idx %d omac %d band %d wmm %d\n", DEVNAME(sc), __func__, cmd, mvif->idx, mvif->omac_idx, mvif->band_idx, mvif->wmm_idx);
 	rv = mwx_mcu_send_wait(sc, cmd, data, len);
-	if (rv < 0)
+	if (rv < 0 || (sc->sc_hwtype == MWX_HW_MT7902 && rv != 0))
 		return rv;
 
 	if (enable) {

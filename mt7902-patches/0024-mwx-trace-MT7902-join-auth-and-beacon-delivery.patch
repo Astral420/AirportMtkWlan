@@ -1,0 +1,756 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: MT7902 development <mt7902@localhost>
+Date: Thu, 26 Nov 2026 13:53:26 +0800
+Subject: [PATCH 0024] mwx: trace MT7902 join AUTH and beacon delivery
+
+Record selected-peer management RX, WCL beacon cache and BEACON_INFO
+reads with timestamps. Correlate AUTH channel setup and TX submission
+with the existing per-token firmware TX-free status and incoming AUTH
+fields. Publish zero counters when those paths have not run yet.
+
+Prepared against retained cumulative 0023. Enabled by mode 6 on MT7902.
+---
+diff --git a/SimpleMtkWlan/hal_mwx/MtkMwx.cpp b/SimpleMtkWlan/hal_mwx/MtkMwx.cpp
+--- a/SimpleMtkWlan/hal_mwx/MtkMwx.cpp
++++ b/SimpleMtkWlan/hal_mwx/MtkMwx.cpp
+@@ -438,6 +438,9 @@
+ 	u_int32_t			mt_addr;
+ 	u_int				mt_idx;
+ 	int				mt_busy;
++#ifdef AIRPORT_WCL
++	uint64_t			mt_diag24_auth;
++#endif
+ };
+ 
+ struct mwx_txwi_desc {
+@@ -627,6 +630,40 @@
+ 	uint32_t status;
+ } __packed;
+ 
++struct mwx_diag24_channel {
++	uint8_t control, center, width, band;
++};
++
++#ifdef AIRPORT_WCL
++struct mwx_diag24 {
++	uint64_t serial;
++	uint32_t join, peer, request_chanspec;
++	bool active;
++	uint8_t bssid[IEEE80211_ADDR_LEN];
++	uint64_t started_ms;
++	mwx_diag24_channel channel;
++	uint32_t switches;
++	int switch_result;
++
++	uint32_t rx_beacons, rx_probes, accepted_beacons, accepted_probes, cached;
++	uint64_t rx_beacon_ms, rx_beacon_tsf, cached_ms, cached_tsf;
++	uint8_t rx_beacon_channel, first_subtype;
++	uint32_t queries, query_success, query_repeated, query_length;
++	IOReturn query_result;
++	bool query_bss_valid;
++	uint64_t query_ms, query_tsf;
++
++	uint32_t auth_out, auth_out_valid, auth_submitted, auth_freed, auth_free_failed, auth_in;
++	uint32_t auth_in_valid, auth_in_ok;
++	int auth_submit_result, auth_token, auth_free_token;
++	uint16_t auth_tx_algorithm, auth_tx_sequence;
++	bool auth_rx_body_valid;
++	uint8_t auth_free_status, auth_in_channel;
++	uint16_t auth_free_count, auth_algorithm, auth_sequence, auth_status;
++	uint64_t auth_submit_ms, auth_free_ms, auth_rx_ms;
++};
++#endif
++
+ struct mwx_softc {
+ 	struct device		sc_dev;
+ 	struct ieee80211com	sc_ic;
+@@ -731,6 +768,10 @@
+ 	uint32_t		sc_mcu_diag_glo_logs;
+ 
+ 	struct mwx_diag17	sc_diag17;
++#ifdef AIRPORT_WCL
++	struct mwx_diag24	sc_diag24;
++	uint64_t		sc_diag24_published_inactive;
++#endif
+ 
+ 	/* phy / hw */
+ 	struct mwx_hw_capa	sc_capa;
+@@ -1040,7 +1081,8 @@
+ int		mt7921_mcu_set_mac_enable(struct mwx_softc *, int, int);
+ int		mt7921_mcu_set_channel_domain(struct mwx_softc *);
+ uint8_t		mt7921_mcu_chan_bw(struct ieee80211_channel *channel);
+-int		mt7921_mcu_set_chan_info(struct mwx_softc *, int);
++int		mt7921_mcu_set_chan_info(struct mwx_softc *, int,
++		    mwx_diag24_channel * = NULL);
+ static int	mwx_mt7902_start_rx_path(struct mwx_softc *, uint32_t);
+ void		mt7921_mcu_build_sku(struct mwx_softc *, int, int8_t *);
+ int		mt7921_mcu_rate_txpower_band(struct mwx_softc *, int,
+@@ -1062,7 +1104,7 @@
+ void		mt7921_mac_write_txwi(struct mwx_softc *, struct mbuf *,
+ 		    struct ieee80211_node *, struct mt76_txwi *);
+ void		mwx_mac_tx_free(struct mwx_softc *, struct mbuf *);
+-int		mt7921_set_channel(struct mwx_softc *);
++int		mt7921_set_channel(struct mwx_softc *, mwx_diag24_channel * = NULL);
+ int mt7921_mcu_set_associated_bss(struct mwx_softc *, int);
+ int mt7921_mcu_set_associated_peer(struct mwx_softc *);
+ 
+@@ -1838,6 +1880,384 @@
+ 	return 0;
+ }
+ 
++#ifdef AIRPORT_WCL
++static IOSimpleLock *
++mwx_diag24_lock(struct mwx_softc *sc)
++{
++	/* This lock exists only on MT7902 with mtk7902mcudiag=6. */
++	return sc && sc->sc_hwtype == MWX_HW_MT7902 ? sc->sc_diag17.lock : NULL;
++}
++
++static uint64_t
++mwx_diag24_now_ms()
++{
++	uint64_t ns;
++	absolutetime_to_nanoseconds(mach_absolute_time(), &ns);
++	return ns / NSEC_PER_MSEC;
++}
++
++static bool
++mwx_diag24_peer(const mwx_diag24 &d, const struct ieee80211_frame *wh, bool tx)
++{
++	return d.active && d.peer != 0 &&
++	    IEEE80211_ADDR_EQ(wh->i_addr3, d.bssid) &&
++	    IEEE80211_ADDR_EQ(tx ? wh->i_addr1 : wh->i_addr2, d.bssid);
++}
++
++static void
++mwx_diag24_format(char *out, size_t size, const mwx_diag24 &d, int state,
++    const char *stage, IOReturn result, uint16_t reason)
++{
++	snprintf(out, size,
++	    "0024 join=%u peer=%u stage=%s active=%d state=%d result=0x%08x reason=%u at_ms=%llu started_ms=%llu request_chanspec=0x%x\n"
++	    "0024 join=%u peer=%u beacon rx=%u probe_rx=%u accepted=%u probe_accepted=%u cached=%u last_rx_ms=%llu last_rx_chan=%u last_rx_tsf=%llu last_cache_ms=%llu last_cache_tsf=%llu first_subtype=0x%02x\n"
++	    "0024 join=%u peer=%u beacon_info reads=%u success=%u repeated=%u last_result=0x%08x bss_valid=%u last_read_ms=%llu returned_len=%u last_success_tsf=%llu\n"
++	    "0024 join=%u peer=%u auth switches=%u control=%u center=%u bw=%u band=%u switch_result=%d tx_seen=%u tx_body_valid=%u tx_algorithm=%u tx_sequence=%u submitted=%u last_submit_result=%d token=%d submit_ms=%llu fw_free=%u fw_failed=%u fw_token=%d fw_status=%u fw_count=%u fw_ms=%llu\n"
++	    "0024 join=%u peer=%u auth rx=%u body_valid=%u status_zero=%u last_body_valid=%u channel=%u algorithm=%u sequence=%u status=%u rx_ms=%llu\n",
++	    d.join, d.peer, stage, d.active, state, (unsigned)result, reason,
++	    mwx_diag24_now_ms(), d.started_ms, d.request_chanspec,
++	    d.join, d.peer, d.rx_beacons, d.rx_probes, d.accepted_beacons,
++	    d.accepted_probes, d.cached, d.rx_beacon_ms, d.rx_beacon_channel,
++	    d.rx_beacon_tsf, d.cached_ms, d.cached_tsf, d.first_subtype,
++	    d.join, d.peer, d.queries, d.query_success, d.query_repeated,
++	    (unsigned)d.query_result, d.query_bss_valid, d.query_ms, d.query_length, d.query_tsf,
++	    d.join, d.peer, d.switches, d.channel.control, d.channel.center,
++	    d.channel.width, d.channel.band, d.switch_result, d.auth_out,
++	    d.auth_out_valid, d.auth_tx_algorithm, d.auth_tx_sequence,
++	    d.auth_submitted, d.auth_submit_result, d.auth_token, d.auth_submit_ms,
++	    d.auth_freed, d.auth_free_failed, d.auth_free_token, d.auth_free_status, d.auth_free_count,
++	    d.auth_free_ms, d.join, d.peer, d.auth_in, d.auth_in_valid,
++	    d.auth_in_ok, d.auth_rx_body_valid, d.auth_in_channel, d.auth_algorithm, d.auth_sequence,
++	    d.auth_status, d.auth_rx_ms);
++}
++
++static void
++mwx_diag24_log(struct mwx_softc *sc, const mwx_diag24 &d, const char *stage,
++    IOReturn result = 0, uint16_t reason = 0)
++{
++	char lines[1536];
++	mwx_diag24_format(lines, sizeof(lines), d, sc->sc_ic.ic_state, stage, result, reason);
++	char *line = lines;
++	for (char *end = line; *end; end++) {
++		if (*end != '\n')
++			continue;
++		*end = '\0';
++		MWX_DEV_LOG(sc, "%s\n", line);
++		line = end + 1;
++	}
++}
++
++static void
++mwx_diag24_publish(struct mwx_softc *sc)
++{
++	auto lock = mwx_diag24_lock(sc);
++	if (!lock || !sc->sc_tag)
++		return;
++	IOSimpleLockLock(lock);
++	const auto d = sc->sc_diag24;
++	IOSimpleLockUnlock(lock);
++	if (!d.join || (!d.active && d.serial == sc->sc_diag24_published_inactive))
++		return;
++	char text[1536];
++	mwx_diag24_format(text, sizeof(text), d, sc->sc_ic.ic_state, "snapshot", 0, 0);
++	if (sc->sc_tag->setProperty("Mtk7902JoinDiag", text) && !d.active)
++		sc->sc_diag24_published_inactive = d.serial;
++}
++
++void
++mwx_diag24_wcl_begin(struct ieee80211com *ic, uint32_t chanspec)
++{
++	auto sc = static_cast<struct mwx_softc *>(ic->ic_softc);
++	auto lock = mwx_diag24_lock(sc);
++	if (!lock)
++		return;
++	IOSimpleLockLock(lock);
++	const auto prior = sc->sc_diag24;
++	auto &d = sc->sc_diag24;
++	d = {};
++	d.serial = prior.serial + 1;
++	d.join = prior.join + 1;
++	d.request_chanspec = chanspec;
++	d.active = true;
++	d.started_ms = mwx_diag24_now_ms();
++	d.auth_token = -1;
++	d.auth_free_token = -1;
++	const auto started = d;
++	IOSimpleLockUnlock(lock);
++	if (prior.active)
++		mwx_diag24_log(sc, prior, "replaced");
++	mwx_diag24_log(sc, started, "begin");
++}
++
++void
++mwx_diag24_wcl_end(struct ieee80211com *ic, const char *stage,
++    IOReturn result, uint16_t reason, bool keep_active)
++{
++	auto sc = static_cast<struct mwx_softc *>(ic->ic_softc);
++	auto lock = mwx_diag24_lock(sc);
++	if (!lock)
++		return;
++	IOSimpleLockLock(lock);
++	const bool active = sc->sc_diag24.active;
++	if (!keep_active)
++		sc->sc_diag24.active = false;
++	const auto d = sc->sc_diag24;
++	IOSimpleLockUnlock(lock);
++	if (active)
++		mwx_diag24_log(sc, d, stage, result, reason);
++}
++
++static uint64_t
++mwx_diag24_select(struct mwx_softc *sc, const struct ieee80211_node *ni)
++{
++	auto lock = mwx_diag24_lock(sc);
++	if (!lock || !ni || sc->sc_ic.ic_opmode != IEEE80211_M_STA)
++		return 0;
++	IOSimpleLockLock(lock);
++	auto &d = sc->sc_diag24;
++	if (!d.active) {
++		IOSimpleLockUnlock(lock);
++		return 0;
++	}
++	const bool changed = !d.peer || !IEEE80211_ADDR_EQ(d.bssid, ni->ni_bssid);
++	const auto prior = d;
++	if (changed) {
++		d = {};
++		d.serial = prior.serial + 1;
++		d.join = prior.join;
++		d.peer = prior.peer + 1;
++		d.request_chanspec = prior.request_chanspec;
++		d.active = true;
++		d.started_ms = prior.started_ms;
++		d.auth_token = -1;
++		d.auth_free_token = -1;
++		IEEE80211_ADDR_COPY(d.bssid, ni->ni_bssid);
++	}
++	const auto selected = d;
++	IOSimpleLockUnlock(lock);
++	if (changed && prior.peer)
++		mwx_diag24_log(sc, prior, "peer-replaced");
++	if (changed)
++		mwx_diag24_log(sc, selected, "selected");
++	return selected.serial;
++}
++
++static void
++mwx_diag24_switch(struct mwx_softc *sc, uint64_t serial,
++    const mwx_diag24_channel &channel, int result)
++{
++	if (!serial)
++		return;
++	auto lock = mwx_diag24_lock(sc);
++	IOSimpleLockLock(lock);
++	auto &d = sc->sc_diag24;
++	const bool match = d.active && d.serial == serial;
++	if (match) {
++		d.switches++;
++		d.channel = channel;
++		d.switch_result = result;
++	}
++	const auto snapshot = d;
++	IOSimpleLockUnlock(lock);
++	if (match && snapshot.switches <= 4)
++		mwx_diag24_log(sc, snapshot, "channel");
++}
++
++static uint64_t
++mwx_diag24_tsf(const struct ieee80211_frame *wh)
++{
++	uint64_t tsf;
++	memcpy(&tsf, wh + 1, sizeof(tsf));
++	return le64toh(tsf);
++}
++
++static void
++mwx_diag24_rx(struct mwx_softc *sc, const struct ieee80211_frame *wh,
++    size_t len, uint8_t channel)
++{
++	auto lock = mwx_diag24_lock(sc);
++	if (!lock || len < sizeof(*wh))
++		return;
++	const uint8_t subtype = wh->i_fc[0] & 0xfc;
++	if (subtype != IEEE80211_FC0_SUBTYPE_BEACON &&
++	    subtype != IEEE80211_FC0_SUBTYPE_PROBE_RESP &&
++	    subtype != IEEE80211_FC0_SUBTYPE_AUTH)
++		return;
++	IOSimpleLockLock(lock);
++	auto &d = sc->sc_diag24;
++	if (mwx_diag24_peer(d, wh, false)) {
++		if (subtype == IEEE80211_FC0_SUBTYPE_BEACON) {
++			d.rx_beacons++;
++			d.rx_beacon_channel = channel;
++			d.rx_beacon_ms = mwx_diag24_now_ms();
++			d.rx_beacon_tsf = len >= sizeof(*wh) + 8 ? mwx_diag24_tsf(wh) : 0;
++		} else if (subtype == IEEE80211_FC0_SUBTYPE_PROBE_RESP) {
++			d.rx_probes++;
++		} else if (IEEE80211_ADDR_EQ(wh->i_addr1, sc->sc_ic.ic_myaddr)) {
++			d.auth_in++;
++			d.auth_in_channel = channel;
++			d.auth_rx_ms = mwx_diag24_now_ms();
++			const auto body = reinterpret_cast<const uint8_t *>(wh + 1);
++			d.auth_rx_body_valid = len >= sizeof(*wh) + 6 &&
++			    !(wh->i_fc[1] & IEEE80211_FC1_PROTECTED);
++			if (d.auth_rx_body_valid) {
++				d.auth_in_valid++;
++				d.auth_algorithm = body[0] | (body[1] << 8);
++				d.auth_sequence = body[2] | (body[3] << 8);
++				d.auth_status = body[4] | (body[5] << 8);
++				if (d.auth_status == 0)
++					d.auth_in_ok++;
++			}
++		}
++	}
++	IOSimpleLockUnlock(lock);
++}
++
++static uint64_t
++mwx_diag24_auth_tx(struct mwx_softc *sc, struct mbuf *m)
++{
++	auto lock = mwx_diag24_lock(sc);
++	if (!lock || mbuf_len(m) < sizeof(struct ieee80211_frame))
++		return 0;
++	const auto hdr = mtod(m, const struct ieee80211_frame *);
++	if ((hdr->i_fc[0] & 0xfc) != IEEE80211_FC0_SUBTYPE_AUTH)
++		return 0;
++	uint8_t body[4];
++	const bool valid = !(hdr->i_fc[1] & IEEE80211_FC1_PROTECTED) &&
++	    mbuf_copydata(m, sizeof(*hdr), sizeof(body), body) == 0;
++	IOSimpleLockLock(lock);
++	auto &d = sc->sc_diag24;
++	uint64_t serial = 0;
++	if (mwx_diag24_peer(d, hdr, true)) {
++		d.auth_out++;
++		if (valid) {
++			d.auth_out_valid++;
++			d.auth_tx_algorithm = body[0] | (body[1] << 8);
++			d.auth_tx_sequence = body[2] | (body[3] << 8);
++		}
++		serial = d.serial;
++	}
++	IOSimpleLockUnlock(lock);
++	return serial;
++}
++
++static void
++mwx_diag24_submitted(struct mwx_softc *sc, uint64_t serial, int rv, int token)
++{
++	if (!serial)
++		return;
++	auto lock = mwx_diag24_lock(sc);
++	IOSimpleLockLock(lock);
++	auto &d = sc->sc_diag24;
++	if (d.active && d.serial == serial) {
++		d.auth_submit_result = rv;
++		d.auth_token = token;
++		d.auth_submit_ms = mwx_diag24_now_ms();
++		if (!rv)
++			d.auth_submitted++;
++	}
++	IOSimpleLockUnlock(lock);
++}
++
++static void
++mwx_diag24_tx_free(struct mwx_softc *sc, struct mwx_txwi *mt, uint32_t info)
++{
++	const auto serial = __atomic_load_n(&mt->mt_diag24_auth, __ATOMIC_RELAXED);
++	if (!serial)
++		return;
++	auto lock = mwx_diag24_lock(sc);
++	IOSimpleLockLock(lock);
++	auto &d = sc->sc_diag24;
++	if (d.active && d.serial == serial) {
++		d.auth_freed++;
++		d.auth_free_token = mt->mt_idx;
++		d.auth_free_status = (info & MT_TX_FREE_STATUS_MASK) >> 13;
++		d.auth_free_count = info & MT_TX_FREE_COUNT_MASK;
++		d.auth_free_ms = mwx_diag24_now_ms();
++		if (d.auth_free_status)
++			d.auth_free_failed++;
++	}
++	IOSimpleLockUnlock(lock);
++}
++
++void
++mwx_diag24_wcl_beacon(struct ieee80211com *ic, const uint8_t *frame,
++    size_t len, bool cached)
++{
++	auto sc = static_cast<struct mwx_softc *>(ic->ic_softc);
++	auto lock = mwx_diag24_lock(sc);
++	if (!lock || !frame || len < sizeof(struct ieee80211_frame) + 8)
++		return;
++	const auto wh = reinterpret_cast<const struct ieee80211_frame *>(frame);
++	IOSimpleLockLock(lock);
++	auto &d = sc->sc_diag24;
++	if (mwx_diag24_peer(d, wh, false)) {
++		if ((wh->i_fc[0] & 0xfc) == IEEE80211_FC0_SUBTYPE_BEACON)
++			d.accepted_beacons++;
++		else if ((wh->i_fc[0] & 0xfc) == IEEE80211_FC0_SUBTYPE_PROBE_RESP)
++			d.accepted_probes++;
++		if (cached) {
++			d.cached++;
++			d.cached_ms = mwx_diag24_now_ms();
++			d.cached_tsf = mwx_diag24_tsf(wh);
++		}
++	}
++	IOSimpleLockUnlock(lock);
++}
++
++void
++mwx_diag24_wcl_first_beacon(struct ieee80211com *ic, const uint8_t *frame,
++    size_t len)
++{
++	auto sc = static_cast<struct mwx_softc *>(ic->ic_softc);
++	auto lock = mwx_diag24_lock(sc);
++	if (!lock)
++		return;
++	IOSimpleLockLock(lock);
++	auto &d = sc->sc_diag24;
++	const bool active = d.active;
++	if (active)
++		d.first_subtype = frame && len ? frame[0] & 0xfc : 0xff;
++	const auto snapshot = d;
++	IOSimpleLockUnlock(lock);
++	if (active)
++		mwx_diag24_log(sc, snapshot, "first-beacon");
++}
++
++void
++mwx_diag24_wcl_beacon_info(struct ieee80211com *ic, IOReturn result,
++    const void *data, bool bss_valid)
++{
++	auto sc = ic ? static_cast<struct mwx_softc *>(ic->ic_softc) : NULL;
++	auto lock = mwx_diag24_lock(sc);
++	if (!lock)
++		return;
++	IOSimpleLockLock(lock);
++	auto &d = sc->sc_diag24;
++	if (d.active) {
++		d.queries++;
++		d.query_result = result;
++		d.query_bss_valid = bss_valid;
++		d.query_ms = mwx_diag24_now_ms();
++		d.query_length = 0;
++		if (result == kIOReturnSuccess && data) {
++			const auto bytes = static_cast<const uint8_t *>(data);
++			memcpy(&d.query_length, bytes, sizeof(d.query_length));
++			if (d.query_length >= sizeof(struct ieee80211_frame) + 8) {
++				const auto wh = reinterpret_cast<const struct ieee80211_frame *>(
++				    bytes + sizeof(d.query_length));
++				const uint64_t tsf = mwx_diag24_tsf(wh);
++				if (d.query_success && tsf == d.query_tsf)
++					d.query_repeated++;
++				d.query_tsf = tsf;
++			}
++			d.query_success++;
++		}
++	}
++	IOSimpleLockUnlock(lock);
++}
++#endif
++
+ int
+ mwx_newstate(struct ieee80211com *ic, enum ieee80211_state nstate, int arg)
+ {
+@@ -1943,7 +2363,16 @@
+ 			break;
+ 		break;
+ 	case IEEE80211_S_AUTH:
++#ifdef AIRPORT_WCL
++		{
++			const auto serial = mwx_diag24_select(sc, ic->ic_bss);
++			mwx_diag24_channel channel = {};
++			rv = mt7921_set_channel(sc, serial ? &channel : NULL);
++			mwx_diag24_switch(sc, serial, channel, rv);
++		}
++#else
+ 		rv = mt7921_set_channel(sc);
++#endif
+ 		if (rv)
+ 			break;
+ 		mwx_mcu_set_deep_sleep(sc, 0);
+@@ -2312,9 +2741,13 @@
+ 	struct ieee80211_frame *wcl_wh;
+ 	bool wcl_data;
+ 	unsigned wcl_ac;
++	const auto auth = mwx_diag24_auth_tx(sc, m);
+ #endif
+ 
+ 	if ((mt = mwx_txwi_get(sc)) == NULL) {
++#ifdef AIRPORT_WCL
++		mwx_diag24_submitted(sc, auth, ENOBUFS, -1);
++#endif
+ 		m_freem(m);
+ 		return ENOBUFS;
+ 	}
+@@ -2335,6 +2768,9 @@
+ 	rv = mwx_txwi_enqueue(sc, mt, m);
+ 	if (rv != 0) {
+ 		/* Mapping failed before ownership reached the TXWI. */
++#ifdef AIRPORT_WCL
++		mwx_diag24_submitted(sc, auth, rv, -1);
++#endif
+ 		m_freem(m);
+ 		mwx_txwi_put(sc, mt);
+ 		return rv;
+@@ -2360,7 +2796,15 @@
+ 		tx_log_count++;
+ 	}
+ 
++#ifdef AIRPORT_WCL
++	if (auth)
++		__atomic_store_n(&mt->mt_diag24_auth, auth, __ATOMIC_RELAXED);
++	const int token = mt->mt_idx;
++#endif
+ 	rv = mwx_dma_txwi_enqueue(sc, &sc->sc_txq, mt);
++#ifdef AIRPORT_WCL
++	mwx_diag24_submitted(sc, auth, rv, rv ? -1 : token);
++#endif
+ 	if (rv != 0)
+ 		mwx_txwi_put(sc, mt);
+ 	return rv;
+@@ -2510,6 +2954,9 @@
+ 		mwx_amsdu_flush(sc, ml);
+ 
+ 	wh = mtod(m, struct ieee80211_frame *);
++#ifdef AIRPORT_WCL
++	mwx_diag24_rx(sc, wh, mbuf_len(m), rxi.rxi_chan);
++#endif
+ 	if (sc->sc_rx_delivered < 32) {
+ 		uint8_t type = wh->i_fc[0] & IEEE80211_FC0_TYPE_MASK;
+ 		uint8_t subtype = wh->i_fc[0] & IEEE80211_FC0_SUBTYPE_MASK;
+@@ -3495,6 +3942,9 @@
+ 	}
+ 
+ 	memset(mt->mt_desc, 0, sizeof(*mt->mt_desc));
++#ifdef AIRPORT_WCL
++	__atomic_store_n(&mt->mt_diag24_auth, 0, __ATOMIC_RELAXED);
++#endif
+ 	mt->mt_busy = 0;
+ 
+ 	if (mt->mt_idx < MT_PACKET_ID_FIRST)
+@@ -7699,7 +8149,7 @@
+ }
+ 
+ int
+-mt7921_mcu_set_chan_info(struct mwx_softc *sc, int cmd)
++mt7921_mcu_set_chan_info(struct mwx_softc *sc, int cmd, mwx_diag24_channel *observed)
+ {
+ 	struct ieee80211_channel *channel;
+ 	struct {
+@@ -7791,6 +8241,8 @@
+ 	if (sc->sc_hwtype == MWX_HW_MT7902)
+ 		IOLog("SimpleMtkWlan-mwx: 0010 channel command cmd=0x%x control=%u center=%u bw=%u band=%u\n",
+ 		    cmd, req.control_ch, req.center_ch, req.bw, req.channel_band);
++	if (observed)
++		*observed = { req.control_ch, req.center_ch, req.bw, req.channel_band };
+ 	return mwx_mcu_send_wait(sc, cmd, &req, sizeof(req));
+ }
+ 
+@@ -9177,6 +9629,9 @@
+ 		mt = &sc->sc_txwi.mt_data[msdu];
+ 		if (mt->mt_busy == 0)
+ 			continue;
++#ifdef AIRPORT_WCL
++		mwx_diag24_tx_free(sc, mt, txval);
++#endif
+ 		mwx_txwi_put(sc, mt);
+ 	}
+ 
+@@ -9186,14 +9641,14 @@
+ }
+ 
+ int
+-mt7921_set_channel(struct mwx_softc *sc)
++mt7921_set_channel(struct mwx_softc *sc, mwx_diag24_channel *observed)
+ {
+ 	int rv;
+ 
+ 	/* stop queues, block other configs (MT76_RESET) */
+ 	// XXX NOTYET mt76_set_channel(sc);
+ 
+-	rv = mt7921_mcu_set_chan_info(sc, MCU_EXT_CMD_CHANNEL_SWITCH);
++	rv = mt7921_mcu_set_chan_info(sc, MCU_EXT_CMD_CHANNEL_SWITCH, observed);
+ 	if (rv)
+ 		return rv;
+ 	mt7921_mac_set_timing(sc);
+@@ -10576,6 +11031,10 @@
+ 	uint32_t tq_cpu, tq_dma, mq_cpu, mq_dma;
+ 	int verbose;
+ 
++#ifdef AIRPORT_WCL
++	if (sc)
++		mwx_diag24_publish(sc);
++#endif
+ 	if (sc == NULL || !sc->sc_fw_loaded || sc->sc_resetting ||
+ 	    sc->sc_suspended)
+ 		return;
+diff --git a/SimpleMtkWlan/hal_mwx/MtkMwx.hpp b/SimpleMtkWlan/hal_mwx/MtkMwx.hpp
+--- a/SimpleMtkWlan/hal_mwx/MtkMwx.hpp
++++ b/SimpleMtkWlan/hal_mwx/MtkMwx.hpp
+@@ -23,6 +23,15 @@
+ 
+ struct mwx_softc;
+ struct pci_attach_args;
++
++#ifdef AIRPORT_WCL
++void mwx_diag24_wcl_begin(struct ieee80211com *, uint32_t);
++void mwx_diag24_wcl_end(struct ieee80211com *, const char *, IOReturn, uint16_t,
++    bool keep_active = false);
++void mwx_diag24_wcl_beacon(struct ieee80211com *, const uint8_t *, size_t, bool);
++void mwx_diag24_wcl_first_beacon(struct ieee80211com *, const uint8_t *, size_t);
++void mwx_diag24_wcl_beacon_info(struct ieee80211com *, IOReturn, const void *, bool);
++#endif
+ 
+ class MtkMwx : public MtkHalService, MtkDriverInfo, MtkDriverController {
+     OSDeclareDefaultStructors(MtkMwx)
+diff --git a/AirportMtkWlan/WCL/WCL.cpp b/AirportMtkWlan/WCL/WCL.cpp
+--- a/AirportMtkWlan/WCL/WCL.cpp
++++ b/AirportMtkWlan/WCL/WCL.cpp
+@@ -9,6 +9,7 @@
+ #ifdef AIRPORT_WCL
+ #include "../AirportItlwmV2.hpp"
+ #include "../AirportItlwmSkywalkInterface.hpp"
++#include "../../SimpleMtkWlan/hal_mwx/MtkMwx.hpp"
+ #include <kern/thread_call.h>
+ #include <kern/clock.h>
+ #include <net80211/ieee80211_node.h>
+@@ -103,6 +104,7 @@
+     explicit_bzero(&deferredJoin, sizeof(deferredJoin));
+     if (fHalService) {
+         ieee80211com *ic = fHalService->get80211Controller();
++        mwx_diag24_wcl_end(ic, "wcl-stop", kIOReturnOffline, 0);
+         ic->ic_wcl_join_requested = false;
+         ic->ic_wcl_scan_requested = false;
+         explicit_bzero(ic->ic_psk, sizeof(ic->ic_psk));
+@@ -189,11 +191,16 @@
+         case 2: return self->abortWCLJoin();
+         case 3: return self->leaveWCLNetwork();
+         case 6: return self->copyWCLExtendedBss(a2);
+-        case 7:
+-            if (!a2 || !self->wclBssValid || !self->wclAssociatedBeacons)
+-                return kIOReturnNotReady;
+-            memcpy(a2, self->wclBeaconInfo, sizeof(self->wclBeaconInfo));
+-            return kIOReturnSuccess;
++        case 7: {
++            const IOReturn result = a2 && self->wclBssValid && self->wclAssociatedBeacons
++                ? kIOReturnSuccess : kIOReturnNotReady;
++            if (result == kIOReturnSuccess)
++                memcpy(a2, self->wclBeaconInfo, sizeof(self->wclBeaconInfo));
++            if (self->fHalService)
++                mwx_diag24_wcl_beacon_info(self->fHalService->get80211Controller(),
++                    result, a2, self->wclBssValid);
++            return result;
++        }
+         case 5:
+             if (!a2 || !self->wclBssValid)
+                 return kIOReturnNotReady;
+@@ -573,6 +580,7 @@
+     ic->ic_wcl_scan_requested = false;
+     current_authtype_lower = join.lowerAuth;
+     current_authtype_upper = join.upperAuth;
++    const auto chanspec = join.channelSpec;
+     explicit_bzero(&join, sizeof(join));
+     wclBssValid = false;
+     joinPending = true;
+@@ -580,6 +588,7 @@
+     wclAssociatedBeacons = 0;
+     bzero(wclBeaconInfo, sizeof(wclBeaconInfo));
+     disassocIsVoluntary = false;
++    mwx_diag24_wcl_begin(ic, chanspec);
+     joinTimer->setTimeoutMS(30000);
+     if (ic->ic_state == IEEE80211_S_SCAN && ic->ic_wcl_scan_idle) {
+         // The stack waits for us between scans (ieee80211_end_scan).
+@@ -593,6 +602,7 @@
+         clearWCLPMKSA();
+         ic->ic_wcl_enterprise = false;
+         explicit_bzero(ic->ic_psk, sizeof(ic->ic_psk));
++        mwx_diag24_wcl_end(ic, "start-error", kIOReturnError, 0);
+         return kIOReturnError;
+     }
+     return kIOReturnSuccess;
+@@ -618,6 +628,8 @@
+ {
+     if (!joinPending)
+         return;
++    ieee80211com *ic = fHalService->get80211Controller();
++    mwx_diag24_wcl_end(ic, "complete", driverStatus, reason, status == 0);
+     AirportWCL::ConnectionEvent event = {};
+     event.status = status;
+     event.reason = reason;
+@@ -631,7 +643,6 @@
+     if (status) {
+         portAuthorized = false;
+         updateWCLLinkQuality(true);
+-        ieee80211com *ic = fHalService->get80211Controller();
+         ic->ic_wcl_join_requested = false;
+         clearWCLPMKSA();
+         ic->ic_wcl_enterprise = false;
+@@ -651,6 +662,7 @@
+ IOReturn AirportItlwmSkywalkInterface::leaveWCLNetwork()
+ {
+     ieee80211com *ic = fHalService->get80211Controller();
++    mwx_diag24_wcl_end(ic, "leave", kIOReturnSuccess, 0);
+     portAuthorized = false;
+     updateWCLLinkQuality(true);
+     joinPending = false;
+@@ -733,6 +745,7 @@
+             if (!ready) {
+                 finishWCLScan(ic->ic_wcl_mac_reconfig ? kIOReturnAborted : kIOReturnOffline);
+                 finishWCLJoin(1, 0, kIOReturnOffline);
++                mwx_diag24_wcl_end(ic, "driver-stopped", kIOReturnOffline, 0);
+                 portAuthorized = false;
+                 updateWCLLinkQuality(true);
+                 ic->ic_wcl_join_requested = false;
+@@ -778,6 +791,7 @@
+                 memcpy(wclBeaconInfo + 4, beacon->frame, length);
+                 ++wclAssociatedBeacons;
+                 ++wclLqmBeacons;
++                mwx_diag24_wcl_beacon(ic, beacon->frame, beacon->frame_length, true);
+                 // WCL has no legacy LQMData instance at createLQMData().
+                 // Send the snapshot consumed by WCL instead of legacy 227/229.
+                 if (portAuthorized && (wclLqmBeacons % 8 == 0)) {
+@@ -801,6 +815,8 @@
+ #endif
+                     updateWCLLinkQuality();
+                 }
++            } else {
++                mwx_diag24_wcl_beacon(ic, beacon->frame, beacon->frame_length, false);
+             }
+             if (scanPending || joinPending || ic->ic_state == IEEE80211_S_SCAN ||
+                 (portAuthorized && IEEE80211_ADDR_EQ(beacon->node->ni_bssid, joinBSSID)))
+@@ -818,6 +834,7 @@
+                 link.reason = 255;
+                 wclLinkIndicated = true;
+                 instance->postMessage(this, AirportWCL::LinkStatus, &link, sizeof(link), true);
++                mwx_diag24_wcl_first_beacon(ic, beacon->frame, beacon->frame_length);
+                 instance->postMessage(this, AirportWCL::FirstBeacon, &event, sizeof(event), true);
+                 if (portAuthorized)
+                     finishWCLJoin(0, 0, kIOReturnSuccess);

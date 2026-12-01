@@ -1,0 +1,575 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: MT7902 development <mt7902@localhost>
+Date: Fri, 27 Nov 2026 11:57:16 +0800
+Subject: [PATCH 0025] mwx: retain MT7902 AUTH TX completions
+
+Record the last 32 successful host-ring AUTH submissions by join, peer,
+token and unique TXWI lifetime. Attach the record at the existing
+doorbell, and update it from the existing TX-free decode even after
+WCL leaves or starts another join. Retain pending and reset records.
+
+Publish the bounded history in IORegistry using the existing WCL
+watchdog. Prepared against the final cumulative 0024. Enabled only
+for native MT7902 with mtk7902mcudiag=6.
+---
+diff --git a/SimpleMtkWlan/hal_mwx/MtkMwx.cpp b/SimpleMtkWlan/hal_mwx/MtkMwx.cpp
+--- a/SimpleMtkWlan/hal_mwx/MtkMwx.cpp
++++ b/SimpleMtkWlan/hal_mwx/MtkMwx.cpp
+@@ -439,7 +439,7 @@
+ 	u_int				mt_idx;
+ 	int				mt_busy;
+ #ifdef AIRPORT_WCL
+-	uint64_t			mt_diag24_auth;
++	uint64_t			mt_diag25_auth_id, mt_diag25_auth_serial;
+ #endif
+ };
+ 
+@@ -578,6 +578,9 @@
+ struct mwx_diag21_irq {
+ 	uint64_t sample_time;
+ 	uint32_t status, cause;
++#ifdef AIRPORT_WCL
++	uint64_t auth_epoch;
++#endif
+ };
+ 
+ struct mwx_diag21_event {
+@@ -662,6 +665,33 @@
+ 	uint16_t auth_free_count, auth_algorithm, auth_sequence, auth_status;
+ 	uint64_t auth_submit_ms, auth_free_ms, auth_rx_ms;
+ };
++
++static constexpr unsigned mwx_diag25_capacity = 32;
++
++struct mwx_diag25_auth {
++	uint64_t serial;
++	uint32_t join, peer;
++	bool valid;
++	uint16_t algorithm, sequence;
++};
++
++enum class mwx_diag25_outcome : uint8_t { pending, complete, reset, reclaimed };
++
++struct mwx_diag25_entry {
++	uint64_t id, epoch, submit_ms, end_ms;
++	uint32_t join, peer;
++	unsigned token;
++	bool body_valid, origin_active;
++	uint16_t algorithm, sequence, fw_count;
++	uint8_t fw_status;
++	mwx_diag25_outcome outcome;
++};
++
++struct mwx_diag25_history {
++	mwx_diag25_entry entries[mwx_diag25_capacity];
++	uint64_t issued, epoch, reset_floor, revision, published_revision;
++	bool resetting;
++};
+ #endif
+ 
+ struct mwx_softc {
+@@ -771,6 +801,7 @@
+ #ifdef AIRPORT_WCL
+ 	struct mwx_diag24	sc_diag24;
+ 	uint64_t		sc_diag24_published_inactive;
++	struct mwx_diag25_history sc_diag25;
+ #endif
+ 
+ 	/* phy / hw */
+@@ -1002,7 +1033,11 @@
+ int	mwx_dma_tx_enqueue(struct mwx_softc *, struct mwx_queue *,
+ 	    struct mbuf *, struct mwx_mcu_diag_tx *);
+ int	mwx_dma_txwi_enqueue(struct mwx_softc *, struct mwx_queue *,
+-	    struct mwx_txwi *);
++	    struct mwx_txwi *
++#ifdef AIRPORT_WCL
++	    , const struct mwx_diag25_auth &
++#endif
++	    );
+ void	mwx_dma_tx_cleanup(struct mwx_softc *, struct mwx_queue *);
+ void	mwx_dma_tx_done(struct mwx_softc *);
+ void	mwx_dma_rx_process(struct mwx_softc *, struct mbuf_list *,
+@@ -1103,7 +1138,7 @@
+ 		    struct ieee80211_node *, struct mt76_txwi *);
+ void		mt7921_mac_write_txwi(struct mwx_softc *, struct mbuf *,
+ 		    struct ieee80211_node *, struct mt76_txwi *);
+-void		mwx_mac_tx_free(struct mwx_softc *, struct mbuf *);
++void		mwx_mac_tx_free(struct mwx_softc *, struct mbuf *, const struct mwx_diag21_irq &);
+ int		mt7921_set_channel(struct mwx_softc *, mwx_diag24_channel * = NULL);
+ int mt7921_mcu_set_associated_bss(struct mwx_softc *, int);
+ int mt7921_mcu_set_associated_peer(struct mwx_softc *);
+@@ -2113,21 +2148,21 @@
+ 	IOSimpleLockUnlock(lock);
+ }
+ 
+-static uint64_t
++static mwx_diag25_auth
+ mwx_diag24_auth_tx(struct mwx_softc *sc, struct mbuf *m)
+ {
+ 	auto lock = mwx_diag24_lock(sc);
+ 	if (!lock || mbuf_len(m) < sizeof(struct ieee80211_frame))
+-		return 0;
++		return {};
+ 	const auto hdr = mtod(m, const struct ieee80211_frame *);
+ 	if ((hdr->i_fc[0] & 0xfc) != IEEE80211_FC0_SUBTYPE_AUTH)
+-		return 0;
++		return {};
+ 	uint8_t body[4];
+ 	const bool valid = !(hdr->i_fc[1] & IEEE80211_FC1_PROTECTED) &&
+ 	    mbuf_copydata(m, sizeof(*hdr), sizeof(body), body) == 0;
+ 	IOSimpleLockLock(lock);
+ 	auto &d = sc->sc_diag24;
+-	uint64_t serial = 0;
++	mwx_diag25_auth auth = {};
+ 	if (mwx_diag24_peer(d, hdr, true)) {
+ 		d.auth_out++;
+ 		if (valid) {
+@@ -2135,49 +2170,274 @@
+ 			d.auth_tx_algorithm = body[0] | (body[1] << 8);
+ 			d.auth_tx_sequence = body[2] | (body[3] << 8);
+ 		}
+-		serial = d.serial;
++		auth = {d.serial, d.join, d.peer, valid, d.auth_tx_algorithm,
++		    d.auth_tx_sequence};
+ 	}
+ 	IOSimpleLockUnlock(lock);
+-	return serial;
+-}
+-
++	return auth;
++}
++
++/* Called with the diagnostic lock held. */
+ static void
+-mwx_diag24_submitted(struct mwx_softc *sc, uint64_t serial, int rv, int token)
+-{
+-	if (!serial)
++mwx_diag24_submission_result(mwx_diag24 &d, uint64_t serial, int rv, int token,
++    uint64_t now)
++{
++	if (d.active && d.serial == serial) {
++		d.auth_submit_result = rv;
++		d.auth_token = token;
++		d.auth_submit_ms = now;
++		if (!rv)
++			d.auth_submitted++;
++	}
++}
++
++static void
++mwx_diag24_submit_error(struct mwx_softc *sc, const mwx_diag25_auth &auth, int rv)
++{
++	if (!auth.serial)
+ 		return;
+ 	auto lock = mwx_diag24_lock(sc);
+ 	IOSimpleLockLock(lock);
+-	auto &d = sc->sc_diag24;
+-	if (d.active && d.serial == serial) {
+-		d.auth_submit_result = rv;
+-		d.auth_token = token;
+-		d.auth_submit_ms = mwx_diag24_now_ms();
+-		if (!rv)
+-			d.auth_submitted++;
+-	}
++	mwx_diag24_submission_result(sc->sc_diag24, auth.serial, rv, -1,
++	    mwx_diag24_now_ms());
+ 	IOSimpleLockUnlock(lock);
+ }
+ 
++static unsigned
++mwx_diag25_slot(uint64_t id)
++{
++	return (id - 1) % mwx_diag25_capacity;
++}
++
+ static void
+-mwx_diag24_tx_free(struct mwx_softc *sc, struct mwx_txwi *mt, uint32_t info)
+-{
+-	const auto serial = __atomic_load_n(&mt->mt_diag24_auth, __ATOMIC_RELAXED);
+-	if (!serial)
++mwx_diag25_doorbell(struct mwx_softc *sc, struct mwx_queue *q, struct mwx_txwi *mt,
++    const mwx_diag25_auth &auth)
++{
++	auto lock = mwx_diag24_lock(sc);
++	IOSimpleLockLock(lock);
++	auto &history = sc->sc_diag25;
++	const auto id = ++history.issued;
++	const auto now = mwx_diag24_now_ms();
++	auto &entry = history.entries[mwx_diag25_slot(id)];
++	entry = {};
++	entry.id = id;
++	entry.epoch = history.epoch;
++	entry.join = auth.join;
++	entry.peer = auth.peer;
++	entry.token = mt->mt_idx;
++	entry.submit_ms = now;
++	entry.body_valid = auth.valid;
++	entry.algorithm = auth.valid ? auth.algorithm : 0;
++	entry.sequence = auth.valid ? auth.sequence : 0;
++	if (history.resetting) {
++		entry.outcome = mwx_diag25_outcome::reset;
++		entry.end_ms = now;
++	} else {
++		mt->mt_diag25_auth_id = id;
++		mt->mt_diag25_auth_serial = auth.serial;
++	}
++	history.revision++;
++	mwx_diag24_submission_result(sc->sc_diag24, auth.serial, 0, mt->mt_idx, now);
++	/* The firmware can complete the TXWI as soon as this write is visible. */
++	mwx_write(sc, q->mq_regbase + MT_DMA_CPU_IDX, q->mq_prod);
++	IOSimpleLockUnlock(lock);
++}
++
++static uint64_t
++mwx_diag25_epoch(struct mwx_softc *sc)
++{
++	auto lock = mwx_diag24_lock(sc);
++	if (!lock)
++		return 0;
++	IOSimpleLockLock(lock);
++	const auto epoch = sc->sc_diag25.epoch;
++	IOSimpleLockUnlock(lock);
++	return epoch;
++}
++
++static uint64_t
++mwx_diag25_notify_cutoff(struct mwx_softc *sc, uint64_t epoch)
++{
++	auto lock = mwx_diag24_lock(sc);
++	if (!lock)
++		return 0;
++	IOSimpleLockLock(lock);
++	const auto &history = sc->sc_diag25;
++	/* The same packet cannot complete a later lifetime of a reused token. */
++	const auto cutoff = !history.resetting && epoch == history.epoch ?
++	    history.issued : 0;
++	IOSimpleLockUnlock(lock);
++	return cutoff;
++}
++
++static void
++mwx_diag25_reset(struct mwx_softc *sc, bool begin)
++{
++	auto lock = mwx_diag24_lock(sc);
++	if (!lock)
++		return;
++	IOSimpleLockLock(lock);
++	auto &history = sc->sc_diag25;
++	history.epoch++;
++	history.resetting = begin;
++	if (begin) {
++		history.reset_floor = history.issued;
++		const auto now = mwx_diag24_now_ms();
++		for (auto &entry : history.entries) {
++			if (entry.id && entry.outcome == mwx_diag25_outcome::pending) {
++				entry.outcome = mwx_diag25_outcome::reset;
++				entry.end_ms = now;
++			}
++		}
++	}
++	if (history.issued)
++		history.revision++;
++	IOSimpleLockUnlock(lock);
++}
++
++static void
++mwx_diag25_reclaim(struct mwx_softc *sc, struct mwx_txwi *mt)
++{
++	auto lock = mwx_diag24_lock(sc);
++	if (!lock)
++		return;
++	IOSimpleLockLock(lock);
++	const auto id = mt->mt_diag25_auth_id;
++	if (id) {
++		auto &history = sc->sc_diag25;
++		auto &entry = history.entries[mwx_diag25_slot(id)];
++		if (entry.id == id && entry.outcome == mwx_diag25_outcome::pending) {
++			entry.outcome = mwx_diag25_outcome::reclaimed;
++			entry.end_ms = mwx_diag24_now_ms();
++			history.revision++;
++		}
++		mt->mt_diag25_auth_id = 0;
++		mt->mt_diag25_auth_serial = 0;
++	}
++	IOSimpleLockUnlock(lock);
++}
++
++static void
++mwx_diag25_tx_free(struct mwx_softc *sc, struct mwx_txwi *mt, uint32_t info,
++    uint64_t epoch, uint64_t cutoff)
++{
++	if (!cutoff)
+ 		return;
+ 	auto lock = mwx_diag24_lock(sc);
+ 	IOSimpleLockLock(lock);
++	const auto id = mt->mt_diag25_auth_id;
++	auto &history = sc->sc_diag25;
++	if (id <= history.reset_floor || id > cutoff || epoch != history.epoch ||
++	    history.resetting) {
++		IOSimpleLockUnlock(lock);
++		return;
++	}
++	const auto serial = mt->mt_diag25_auth_serial;
++	mt->mt_diag25_auth_id = 0;
++	mt->mt_diag25_auth_serial = 0;
++	const auto now = mwx_diag24_now_ms();
++	const auto status = (info & MT_TX_FREE_STATUS_MASK) >> 13;
++	const auto count = info & MT_TX_FREE_COUNT_MASK;
+ 	auto &d = sc->sc_diag24;
+-	if (d.active && d.serial == serial) {
++	const bool active = d.active && d.serial == serial;
++	auto &entry = history.entries[mwx_diag25_slot(id)];
++	if (entry.id == id && entry.epoch == epoch &&
++	    entry.outcome == mwx_diag25_outcome::pending) {
++		entry.outcome = mwx_diag25_outcome::complete;
++		entry.end_ms = now;
++		entry.fw_status = status;
++		entry.fw_count = count;
++		entry.origin_active = active;
++		history.revision++;
++	}
++	if (active) {
+ 		d.auth_freed++;
+ 		d.auth_free_token = mt->mt_idx;
+-		d.auth_free_status = (info & MT_TX_FREE_STATUS_MASK) >> 13;
+-		d.auth_free_count = info & MT_TX_FREE_COUNT_MASK;
+-		d.auth_free_ms = mwx_diag24_now_ms();
+-		if (d.auth_free_status)
++		d.auth_free_status = status;
++		d.auth_free_count = count;
++		d.auth_free_ms = now;
++		if (status)
+ 			d.auth_free_failed++;
+ 	}
+ 	IOSimpleLockUnlock(lock);
++}
++
++static const char *
++mwx_diag25_outcome_name(mwx_diag25_outcome outcome)
++{
++	switch (outcome) {
++	case mwx_diag25_outcome::complete:
++		return "complete";
++	case mwx_diag25_outcome::reset:
++		return "reset";
++	case mwx_diag25_outcome::reclaimed:
++		return "reclaimed";
++	case mwx_diag25_outcome::pending:
++		return "pending";
++	}
++	return "unknown";
++}
++
++static bool
++mwx_diag25_format(char *text, size_t size, const mwx_diag25_history &history)
++{
++	const uint64_t evicted = history.issued > mwx_diag25_capacity ?
++	    history.issued - mwx_diag25_capacity : 0;
++	int n = snprintf(text, size,
++	    "0025 auth_tx at_ms=%llu epoch=%llu resetting=%u issued=%llu evicted=%llu capacity=%u\n",
++	    mwx_diag24_now_ms(), history.epoch, (unsigned)history.resetting,
++	    history.issued, evicted, mwx_diag25_capacity);
++	if (n < 0 || (size_t)n >= size)
++		return false;
++	size_t off = n;
++	for (uint64_t id = evicted; id < history.issued;) {
++		const auto &entry = history.entries[mwx_diag25_slot(++id)];
++		n = snprintf(text + off, size - off,
++		    "0025 auth_tx id=%llu epoch=%llu join=%u peer=%u token=%u submit_ms=%llu "
++		    "body_valid=%u algorithm=%u sequence=%u outcome=%s end_ms=%llu "
++		    "fw_status=%u fw_count=%u origin_active=%u\n",
++		    entry.id, entry.epoch, entry.join, entry.peer, entry.token, entry.submit_ms,
++		    (unsigned)entry.body_valid, entry.algorithm, entry.sequence,
++		    mwx_diag25_outcome_name(entry.outcome), entry.end_ms, entry.fw_status,
++		    entry.fw_count, (unsigned)entry.origin_active);
++		if (n < 0 || (size_t)n >= size - off)
++			return false;
++		off += n;
++	}
++	return true;
++}
++
++static void
++mwx_diag25_publish(struct mwx_softc *sc)
++{
++	auto lock = mwx_diag24_lock(sc);
++	if (!lock || !sc->sc_tag)
++		return;
++	auto &history = sc->sc_diag25;
++	IOSimpleLockLock(lock);
++	const bool dirty = history.revision != history.published_revision;
++	IOSimpleLockUnlock(lock);
++	if (!dirty)
++		return;
++
++	/* Keep the bounded snapshot and formatting buffer off the kernel stack. */
++	struct snapshot {
++		mwx_diag25_history history;
++		char text[10240];
++	};
++	auto snap = static_cast<snapshot *>(malloc(sizeof(snapshot), M_DEVBUF, M_NOWAIT));
++	if (!snap)
++		return;
++	IOSimpleLockLock(lock);
++	snap->history = history;
++	IOSimpleLockUnlock(lock);
++	if (mwx_diag25_format(snap->text, sizeof(snap->text), snap->history) &&
++	    sc->sc_tag->setProperty("Mtk7902AuthTxHistory", snap->text)) {
++		IOSimpleLockLock(lock);
++		history.published_revision = snap->history.revision;
++		IOSimpleLockUnlock(lock);
++	}
++	free(snap, M_DEVBUF, sizeof(snapshot));
+ }
+ 
+ void
+@@ -2746,7 +3006,7 @@
+ 
+ 	if ((mt = mwx_txwi_get(sc)) == NULL) {
+ #ifdef AIRPORT_WCL
+-		mwx_diag24_submitted(sc, auth, ENOBUFS, -1);
++		mwx_diag24_submit_error(sc, auth, ENOBUFS);
+ #endif
+ 		m_freem(m);
+ 		return ENOBUFS;
+@@ -2769,7 +3029,7 @@
+ 	if (rv != 0) {
+ 		/* Mapping failed before ownership reached the TXWI. */
+ #ifdef AIRPORT_WCL
+-		mwx_diag24_submitted(sc, auth, rv, -1);
++		mwx_diag24_submit_error(sc, auth, rv);
+ #endif
+ 		m_freem(m);
+ 		mwx_txwi_put(sc, mt);
+@@ -2796,14 +3056,14 @@
+ 		tx_log_count++;
+ 	}
+ 
++	rv = mwx_dma_txwi_enqueue(sc, &sc->sc_txq, mt
+ #ifdef AIRPORT_WCL
+-	if (auth)
+-		__atomic_store_n(&mt->mt_diag24_auth, auth, __ATOMIC_RELAXED);
+-	const int token = mt->mt_idx;
++	    , auth
+ #endif
+-	rv = mwx_dma_txwi_enqueue(sc, &sc->sc_txq, mt);
++	    );
+ #ifdef AIRPORT_WCL
+-	mwx_diag24_submitted(sc, auth, rv, rv ? -1 : token);
++	if (rv != 0)
++		mwx_diag24_submit_error(sc, auth, rv);
+ #endif
+ 	if (rv != 0)
+ 		mwx_txwi_put(sc, mt);
+@@ -3054,6 +3314,9 @@
+ 
+ 	if (sc->sc_diag17.lock != NULL)
+ 		irq.sample_time = mach_absolute_time();
++#ifdef AIRPORT_WCL
++	irq.auth_epoch = mwx_diag25_epoch(sc);
++#endif
+ 	mwx_write(sc, MT_WFDMA0_HOST_INT_ENA, 0);
+ 	intr = mwx_read(sc, MT_WFDMA0_HOST_INT_STA);
+ 	irq.status = intr;
+@@ -3943,7 +4206,7 @@
+ 
+ 	memset(mt->mt_desc, 0, sizeof(*mt->mt_desc));
+ #ifdef AIRPORT_WCL
+-	__atomic_store_n(&mt->mt_diag24_auth, 0, __ATOMIC_RELAXED);
++	mwx_diag25_reclaim(sc, mt);
+ #endif
+ 	mt->mt_busy = 0;
+ 
+@@ -4327,6 +4590,9 @@
+ 
+ 	DPRINTF("%s: DMA reset\n", DEVNAME(sc));
+ 
++#ifdef AIRPORT_WCL
++	mwx_diag25_reset(sc, true);
++#endif
+ 	if ((rv = mwx_dma_disable(sc, fullreset)) != 0)
+ 		return rv;
+ 	if (fullreset) {
+@@ -4357,6 +4623,9 @@
+ 		return rv;
+ 
+ 	/* enable DMA engine */
++#ifdef AIRPORT_WCL
++	mwx_diag25_reset(sc, false);
++#endif
+ 	mwx_dma_enable(sc);
+ 
+ 	return 0;
+@@ -5337,7 +5606,11 @@
+ 
+ int
+ mwx_dma_txwi_enqueue(struct mwx_softc *sc, struct mwx_queue *q,
+-    struct mwx_txwi *mt)
++    struct mwx_txwi *mt
++#ifdef AIRPORT_WCL
++    , const struct mwx_diag25_auth &auth
++#endif
++    )
+ {
+ 	struct mwx_queue_data *md;
+ 	struct mwx_desc *desc;
+@@ -5385,6 +5658,11 @@
+ 
+ 	q->mq_prod = idx;
+ 
++#ifdef AIRPORT_WCL
++	if (auth.serial)
++		mwx_diag25_doorbell(sc, q, mt, auth);
++	else
++#endif
+ 	mwx_write(sc, q->mq_regbase + MT_DMA_CPU_IDX, q->mq_prod);
+ 
+ 	return 0;
+@@ -5491,7 +5769,7 @@
+ 			break;
+ 		case PKT_TYPE_TXRX_NOTIFY:
+ 			notify_count++;
+-			mwx_mac_tx_free(sc, m);
++			mwx_mac_tx_free(sc, m, irq);
+ 			break;
+ 		case PKT_TYPE_TXS:
+ #if TODO
+@@ -9585,13 +9863,16 @@
+ }
+ 
+ void
+-mwx_mac_tx_free(struct mwx_softc *sc, struct mbuf *m)
++mwx_mac_tx_free(struct mwx_softc *sc, struct mbuf *m, const struct mwx_diag21_irq &irq)
+ {
+ 	struct mwx_txwi *mt;
+ 	uint32_t *txfree;
+ 	uint32_t txval;
+ 	int count, i;
+ 
++#ifdef AIRPORT_WCL
++	const auto cutoff = mwx_diag25_notify_cutoff(sc, irq.auth_epoch);
++#endif
+ 	mwx_dma_tx_cleanup(sc, &sc->sc_txq);
+ 
+ 	/* Both the event header and each PAIR/MSDU word must be present. */
+@@ -9630,7 +9911,7 @@
+ 		if (mt->mt_busy == 0)
+ 			continue;
+ #ifdef AIRPORT_WCL
+-		mwx_diag24_tx_free(sc, mt, txval);
++		mwx_diag25_tx_free(sc, mt, txval, irq.auth_epoch, cutoff);
+ #endif
+ 		mwx_txwi_put(sc, mt);
+ 	}
+@@ -11032,8 +11313,10 @@
+ 	int verbose;
+ 
+ #ifdef AIRPORT_WCL
+-	if (sc)
++	if (sc) {
+ 		mwx_diag24_publish(sc);
++		mwx_diag25_publish(sc);
++	}
+ #endif
+ 	if (sc == NULL || !sc->sc_fw_loaded || sc->sc_resetting ||
+ 	    sc->sc_suspended)

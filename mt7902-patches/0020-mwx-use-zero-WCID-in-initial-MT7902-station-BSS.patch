@@ -1,0 +1,124 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: MT7902 development <mt7902@localhost>
+Date: Mon, 23 Nov 2026 08:47:05 +0800
+Subject: [PATCH 0020] mwx: use zero WCID in initial MT7902 station BSS
+
+Linux assigns the reserved interface WCID after its initial DEV/BSS
+commands. Use zero for the two indexed fields of MT7902 station-mode
+BSS enable and keep the real WCID for the interface and WTBL update.
+Cover the exact wire delta and the existing ordering in the host tests.
+
+Prepared against the retained 0019 working files. The zero From ID is
+a placeholder.
+---
+diff --git a/SimpleMtkWlan/hal_mwx/MtkMwx.cpp b/SimpleMtkWlan/hal_mwx/MtkMwx.cpp
+--- a/SimpleMtkWlan/hal_mwx/MtkMwx.cpp
++++ b/SimpleMtkWlan/hal_mwx/MtkMwx.cpp
+@@ -7594,6 +7594,11 @@
+ 	case IEEE80211_M_STA:
+ 		basic_req.basic.conn_type =
+ 		    htole32(STA_TYPE_STA | NETWORK_INFRA);
++		/* Linux assigns the reserved WCID after the interface add. */
++		if (sc->sc_hwtype == MWX_HW_MT7902 && enable) {
++			basic_req.basic.bmc_tx_wlan_idx = 0;
++			basic_req.basic.sta_idx = 0;
++		}
+ 		break;
+ #ifndef IEEE80211_STA_ONLY
+ 	case IEEE80211_M_IBSS:
+diff --git a/tests/mt7902/test-mcu-phase-diagnostics.py b/tests/mt7902/test-mcu-phase-diagnostics.py
+--- a/tests/mt7902/test-mcu-phase-diagnostics.py
++++ b/tests/mt7902/test-mcu-phase-diagnostics.py
+@@ -1,8 +1,8 @@
+ """Run the actual MCU diagnostic helpers/callers with a controlled transport.
+ 
+ Checks phase order, failed-query handling, positive Darwin errors, status errors,
+-reply ownership, activation WTBL order, payload parity with retained 0011, and
+-scan gating. Outputs are retained in a fresh directory on every run.
++reply ownership, activation WTBL order, BSS payload variation from retained
++0011, and scan gating. Outputs are retained in a fresh directory on every run.
+ """
+ from datetime import datetime
+ from pathlib import Path
+@@ -28,6 +28,7 @@
+ start = regs.index("struct mt76_connac_bss_basic_tlv {")
+ bss = regs[start:regs.index("} __packed;", start) + len("} __packed;")]
+ pre = r'''
++#include <cstddef>
+ #include <cstdint>
+ #include <cstdio>
+ #include <cstdlib>
+@@ -242,19 +243,51 @@
+     sc.sc_hwtype=7921;sc.sc_mcu_diag=1;
+     clear();fail_cmd=dev;assert(mt7921_mcu_uni_add_dev(&sc,&vif,&node,1)==0);
+     sequence({dev,bss});assert(legacy_calls==2 && probe_no==0);
+-    // The actual request builders remain byte-identical to 0011.
+-    int compared=0;
+-    for(int chip:{7902,7921,7922})for(int enabled:{0,1})for(int diag:{0,1,2,3,4,5})for(int priv:{0,1}){
+-        sc.sc_hwtype=chip;sc.sc_mcu_diag=diag;sc.sc_ic.ic_myaddr[0]=priv?0xaa:0;
+-        clear();assert(baseline_add_dev(&sc,&vif,&node,enabled)==0);auto reference=packets;
+-        clear();assert(mt7921_mcu_uni_add_dev(&sc,&vif,&node,enabled)==0);
+-        std::vector<packet> actual;for(auto&p:packets)
+-            if(p.cmd!=cap && p.cmd!=MCU_CE_QUERY_REG_READ)actual.push_back(p);
+-        assert(actual.size()==reference.size());
+-        for(size_t i=0;i<actual.size();i++)assert(actual[i].cmd==reference[i].cmd && actual[i].bytes==reference[i].bytes);
+-        if(chip!=7902 || (diag<4 && (diag!=3 || !enabled)))assert(checkpoints.empty());
++    // Only the initial MT7902 station BSS-enable indices differ on the wire.
++    constexpr size_t bmc_offset = 4 + offsetof(mt76_connac_bss_basic_tlv, bmc_tx_wlan_idx);
++    constexpr size_t sta_offset = 4 + offsetof(mt76_connac_bss_basic_tlv, sta_idx);
++    int compared = 0;
++    int zeroed = 0;
++    for (int chip : {7902, 7921, 7922})
++    for (int mode : {IEEE80211_M_STA, IEEE80211_M_MONITOR})
++    for (int enabled : {0, 1})
++    for (int diag : {0, 1, 2, 3, 4, 5, 6})
++    for (int priv : {0, 1}) {
++        sc.sc_hwtype = chip;
++        sc.sc_ic.ic_opmode = mode;
++        sc.sc_mcu_diag = diag;
++        sc.sc_ic.ic_myaddr[0] = priv ? 0xaa : 0;
++        clear();
++        assert(baseline_add_dev(&sc, &vif, &node, enabled) == 0);
++        auto reference = packets;
++        clear();
++        assert(mt7921_mcu_uni_add_dev(&sc, &vif, &node, enabled) == 0);
++
++        std::vector<packet> actual;
++        for (const auto &item : packets) {
++            if (item.cmd != cap && item.cmd != MCU_CE_QUERY_REG_READ)
++                actual.push_back(item);
++        }
++        assert(node.wcid == 19);
++        assert(actual.size() == reference.size());
++        for (size_t i = 0; i < actual.size(); ++i) {
++            assert(actual[i].cmd == reference[i].cmd);
++            if (chip == MWX_HW_MT7902 && mode == IEEE80211_M_STA &&
++                enabled && actual[i].cmd == bss) {
++                auto &bytes = reference[i].bytes;
++                assert(bytes.at(bmc_offset) == 19 && bytes.at(bmc_offset + 1) == 0);
++                assert(bytes.at(sta_offset) == 19 && bytes.at(sta_offset + 1) == 0);
++                bytes.at(bmc_offset) = bytes.at(bmc_offset + 1) = 0;
++                bytes.at(sta_offset) = bytes.at(sta_offset + 1) = 0;
++                ++zeroed;
++            }
++            assert(actual[i].bytes == reference[i].bytes);
++        }
++        if (chip != MWX_HW_MT7902 || (diag < 4 && (diag != 3 || !enabled)))
++            assert(checkpoints.empty());
+         ++compared;
+     }
++    sc.sc_ic.ic_opmode = IEEE80211_M_STA;
+     // Actual scan entry checks liveness before submitting/scanning state.
+     media_entry media{};sc.sc_ic.ic_media.ifm_cur=&media;
+     sc.sc_hwtype=7902;sc.sc_mcu_diag=1;sc.sc_ic.ic_if.if_flags=IFF_RUNNING;
+@@ -370,8 +403,8 @@
+     clear();assert(mwx_mcu_diag_send_wait(&sc,"large",dev,large,sizeof(large))==0);
+     assert(logs[0].substr(logs[0].find("payload=")+8).size()==129); // 128 hex chars + newline
+     clear();assert(mwx_mcu_diag_send_wait(&sc,"bad",dev,nullptr,1)==EINVAL);assert(packets.empty());
+-    assert(compared==72);
+-    puts("PASS: original query modes, modes 4 through 6 with no diagnostic queries, activation and teardown order, 72 payload comparisons, Darwin errors, scan gating and bounded dumps");
++    assert(compared == 168 && zeroed == 14);
++    puts("PASS: original query modes, modes 4 through 6 with no diagnostic queries, activation and teardown order, 168 payload cases with 14 scoped BSS-enable variations, Darwin errors, scan gating and bounded dumps");
+ }
+ ''')
+ out = root / "build/mt7902-mcu-phase-diagnostics" / datetime.now().strftime("%Y%m%d-%H%M%S-%f")

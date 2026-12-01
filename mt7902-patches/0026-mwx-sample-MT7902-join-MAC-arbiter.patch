@@ -1,0 +1,152 @@
+diff --git a/SimpleMtkWlan/hal_mwx/MtkMwx.cpp b/SimpleMtkWlan/hal_mwx/MtkMwx.cpp
+index 9c80ceb..3723187 100644
+--- a/SimpleMtkWlan/hal_mwx/MtkMwx.cpp
++++ b/SimpleMtkWlan/hal_mwx/MtkMwx.cpp
+@@ -647,6 +647,7 @@
+ 	mwx_diag24_channel channel;
+ 	uint32_t switches;
+ 	int switch_result;
++	bool arb_channel_sampled, arb_auth_sampled;
+ 
+ 	uint32_t rx_beacons, rx_probes, accepted_beacons, accepted_probes, cached;
+ 	uint64_t rx_beacon_ms, rx_beacon_tsf, cached_ms, cached_tsf;
+@@ -1139,7 +1140,8 @@
+ void		mt7921_mac_write_txwi(struct mwx_softc *, struct mbuf *,
+ 		    struct ieee80211_node *, struct mt76_txwi *);
+ void		mwx_mac_tx_free(struct mwx_softc *, struct mbuf *, const struct mwx_diag21_irq &);
+-int		mt7921_set_channel(struct mwx_softc *, mwx_diag24_channel * = NULL);
++int		mt7921_set_channel(struct mwx_softc *, mwx_diag24_channel * = NULL,
++		    uint64_t join_serial = 0);
+ int mt7921_mcu_set_associated_bss(struct mwx_softc *, int);
+ int mt7921_mcu_set_associated_peer(struct mwx_softc *);
+ 
+@@ -2075,6 +2077,30 @@
+ 	if (changed)
+ 		mwx_diag24_log(sc, selected, "selected");
+ 	return selected.serial;
++}
++
++static void
++mwx_diag26_post_timing(struct mwx_softc *sc, uint64_t serial,
++    const mwx_diag24_channel &channel)
++{
++	auto lock = mwx_diag24_lock(sc);
++	if (!lock || !serial || sc->sc_ic.ic_opmode != IEEE80211_M_STA)
++		return;
++	IOSimpleLockLock(lock);
++	auto &d = sc->sc_diag24;
++	if (!d.active || d.serial != serial || !d.peer || d.arb_channel_sampled ||
++	    sc->sc_diag25.resetting) {
++		IOSimpleLockUnlock(lock);
++		return;
++	}
++	d.arb_channel_sampled = true;
++	const auto join = d.join, peer = d.peer;
++	const uint32_t arb = mwx_read(sc, MT_ARB_SCR(0));
++	IOSimpleLockUnlock(lock);
++	MWX_DEV_LOG(sc,
++	    "0026 arb join=%u peer=%u stage=post-timing control=%u center=%u bw=%u band=%u arb_scr=0x%08x tx_disable=%u rx_disable=%u\n",
++	    join, peer, channel.control, channel.center, channel.width, channel.band,
++	    arb, !!(arb & MT_ARB_SCR_TX_DISABLE), !!(arb & MT_ARB_SCR_RX_DISABLE));
+ }
+ 
+ static void
+@@ -2211,7 +2237,7 @@
+ 
+ static void
+ mwx_diag25_doorbell(struct mwx_softc *sc, struct mwx_queue *q, struct mwx_txwi *mt,
+-    const mwx_diag25_auth &auth)
++    const mwx_diag25_auth &auth, unsigned slot)
+ {
+ 	auto lock = mwx_diag24_lock(sc);
+ 	IOSimpleLockLock(lock);
+@@ -2237,10 +2263,35 @@
+ 		mt->mt_diag25_auth_serial = auth.serial;
+ 	}
+ 	history.revision++;
+-	mwx_diag24_submission_result(sc->sc_diag24, auth.serial, 0, mt->mt_idx, now);
++	const unsigned token = mt->mt_idx;
++	auto &d = sc->sc_diag24;
++	mwx_diag24_submission_result(d, auth.serial, 0, token, now);
++
++	const bool sample_arb = !history.resetting && sc->sc_ic.ic_opmode == IEEE80211_M_STA &&
++	    d.active && d.serial == auth.serial && !d.arb_auth_sampled;
++	uint32_t arb = 0, txd0 = 0, cpu = 0, dma = 0, ring = 0;
++	unsigned cons = 0;
++	if (sample_arb) {
++		d.arb_auth_sampled = true;
++		ring = q->mq_regbase;
++		cons = q->mq_cons;
++		txd0 = le32toh(mt->mt_desc->txwi[0]);
++		cpu = mwx_read(sc, ring + MT_DMA_CPU_IDX);
++		dma = mwx_read(sc, ring + MT_DMA_DMA_IDX);
++		arb = mwx_read(sc, MT_ARB_SCR(0));
++	}
++
+ 	/* The firmware can complete the TXWI as soon as this write is visible. */
+-	mwx_write(sc, q->mq_regbase + MT_DMA_CPU_IDX, q->mq_prod);
++	const unsigned prod = q->mq_prod;
++	mwx_write(sc, q->mq_regbase + MT_DMA_CPU_IDX, prod);
+ 	IOSimpleLockUnlock(lock);
++	if (sample_arb)
++		MWX_DEV_LOG(sc,
++		    "0026 arb join=%u peer=%u stage=pre-auth-doorbell arb_scr=0x%08x tx_disable=%u rx_disable=%u token=%u txd0=0x%08x qid=%u ring=0x%05x slot=%u prod=%u cons=%u cpu_before=%u dma_before=%u\n",
++		    auth.join, auth.peer, arb, !!(arb & MT_ARB_SCR_TX_DISABLE),
++		    !!(arb & MT_ARB_SCR_RX_DISABLE), token, txd0,
++		    (unsigned)FIELD_GET(MT_TXD0_Q_IDX_MASK, txd0),
++		    ring, slot, prod, cons, cpu, dma);
+ }
+ 
+ static uint64_t
+@@ -2627,7 +2678,7 @@
+ 		{
+ 			const auto serial = mwx_diag24_select(sc, ic->ic_bss);
+ 			mwx_diag24_channel channel = {};
+-			rv = mt7921_set_channel(sc, serial ? &channel : NULL);
++			rv = mt7921_set_channel(sc, serial ? &channel : NULL, serial);
+ 			mwx_diag24_switch(sc, serial, channel, rv);
+ 		}
+ #else
+@@ -5650,17 +5701,17 @@
+ 	desc->info = 0;
+ 	desc->ctrl = htole32(ctrl);
+ 
+-	idx = (idx + 1) % q->mq_count;
+-	KASSERT(idx != q->mq_cons);
++	const unsigned next = (idx + 1) % q->mq_count;
++	KASSERT(next != q->mq_cons);
+ 
+ 	bus_dmamap_sync(sc->sc_dmat, q->mq_map, 0, q->mq_map->dm_mapsize,
+ 	    BUS_DMASYNC_POSTWRITE);
+ 
+-	q->mq_prod = idx;
++	q->mq_prod = next;
+ 
+ #ifdef AIRPORT_WCL
+ 	if (auth.serial)
+-		mwx_diag25_doorbell(sc, q, mt, auth);
++		mwx_diag25_doorbell(sc, q, mt, auth, idx);
+ 	else
+ #endif
+ 	mwx_write(sc, q->mq_regbase + MT_DMA_CPU_IDX, q->mq_prod);
+@@ -9922,7 +9973,8 @@
+ }
+ 
+ int
+-mt7921_set_channel(struct mwx_softc *sc, mwx_diag24_channel *observed)
++mt7921_set_channel(struct mwx_softc *sc, mwx_diag24_channel *observed,
++    uint64_t join_serial)
+ {
+ 	int rv;
+ 
+@@ -9933,6 +9985,10 @@
+ 	if (rv)
+ 		return rv;
+ 	mt7921_mac_set_timing(sc);
++#ifdef AIRPORT_WCL
++	if (observed)
++		mwx_diag26_post_timing(sc, join_serial, *observed);
++#endif
+ 	mt7921_mac_reset_counters(sc);
+ 
+ 	/* restart queues */

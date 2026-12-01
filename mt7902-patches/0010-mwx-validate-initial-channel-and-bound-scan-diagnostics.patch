@@ -1,0 +1,362 @@
+From 9f690c069243a15e76fb382c2ab7e4610d66915b Mon Sep 17 00:00:00 2001
+From: Codex <codex@openai.com>
+Date: Fri, 13 Nov 2026 03:29:34 +0800
+Subject: [PATCH 0010] mwx: validate initial MT7902 channel and bound scan diagnostics
+
+0008 calls set_chan_info before the initial scan. A BSS exists at that
+point, but node_lateattach initialized ni_chan to CHAN_ANYC (NULL).
+The old station selector dereferences it instead of using ic_ibss_chan.
+0009 retains this path, matching the reported immediate off-to-on freeze.
+Hardware confirmation is still required; the null access is reproduced
+under UBSan using the actual 0009 channel builder.
+
+For MT7902 S_INIT, use the default channel and fixed 20 MHz width.
+Reject missing/empty channels before dereferencing or submitting them.
+Add an independent mtk7902nohome=1 switch for the experimental init tune,
+and stage breadcrumbs on enable, home-channel setup and scan submission.
+
+Clamp the firmware scan-done count to its 64-entry arrays. Guard snprintf
+advancement against truncation. Retain normal completion behavior.
+
+Add ASan/UBSan regressions for first enable, invalid channels, associated
+widths, other-chip behavior and all 256 firmware channel-count values.
+Refresh the existing scan test stubs for MT7902 and its zero-dwell path.
+Behavior changes are scoped to MT7902. No files are deleted.
+
+Base: 430c9a5 (0009)
+---
+diff --git a/SimpleMtkWlan/hal_mwx/MtkMwx.cpp b/SimpleMtkWlan/hal_mwx/MtkMwx.cpp
+index d6c12fa..05133fa 100644
+--- a/SimpleMtkWlan/hal_mwx/MtkMwx.cpp
++++ b/SimpleMtkWlan/hal_mwx/MtkMwx.cpp
+@@ -1195,21 +1195,22 @@ mwx_init_hw(struct ifnet *ifp)
+ 
+ 	if (sc->sc_hwtype == MWX_HW_MT7902) {
+ 		/*
+-		 * Give the WM a defined home channel before the first hardware
+-		 * scan. Linux always has one: mac80211 runs .config ->
+-		 * mt7921_set_channel -> MCU_EXT_CMD(CHANNEL_SWITCH) when the
+-		 * interface comes up, and only afterwards starts the first hw
+-		 * scan. mwx's equivalent call is #if 0'ed out ("no channel
+-		 * available yet"), so Run E's scans started with an untuned
+-		 * radio and no channel to restore at scan end - and the WM died
+-		 * probabilistically right after fetching the START_HW_SCAN
+-		 * descriptor (no interrupts, no events, no scan-done, frozen
+-		 * for minutes). This is the strongest remaining delta between
+-		 * mwx and the vendor's proven scan sequence. Non-fatal: a
+-		 * failure here must not abort init.
++		 * Initial tuning is an experiment, not a proven scan-wedge fix.
++		 * At S_INIT the BSS channel is still IEEE80211_CHAN_ANYC (NULL);
++		 * set_chan_info must use the validated default channel instead.
++		 * Allow this extra 0008 command to be bisected independently.
+ 		 */
+-		rv = mt7921_mcu_set_chan_info(sc, MCU_EXT_CMD_CHANNEL_SWITCH);
+-		MWX_DEV_LOG(sc, "init set home channel rv=%d\n", rv);
++		int nohome = 0;
++		PE_parse_boot_argn("mtk7902nohome", &nohome, sizeof(nohome));
++		if (nohome) {
++			IOLog("SimpleMtkWlan-mwx: 0010 init home channel skipped\n");
++		} else {
++			IOLog("SimpleMtkWlan-mwx: 0010 init home channel begin state=%d\n",
++			    ic->ic_state);
++			rv = mt7921_mcu_set_chan_info(sc, MCU_EXT_CMD_CHANNEL_SWITCH);
++			MWX_DEV_LOG(sc, "init set home channel rv=%d\n", rv);
++			IOLog("SimpleMtkWlan-mwx: 0010 init home channel done rv=%d\n", rv);
++		}
+ 	}
+ 
+ 	ifp->if_flags |= IFF_RUNNING;
+@@ -1570,7 +1571,12 @@ mwx_scan(struct mwx_softc *sc)
+ 		}
+ 	}
+ 
++	if (sc->sc_hwtype == MWX_HW_MT7902)
++		IOLog("SimpleMtkWlan-mwx: 0010 scan submit begin state=%d\n",
++		    ic->ic_state);
+ 	rv = mt7921_mcu_hw_scan(sc, 0);
++	if (sc->sc_hwtype == MWX_HW_MT7902)
++		IOLog("SimpleMtkWlan-mwx: 0010 scan submit done rv=%d\n", rv);
+ 	if (rv) {
+ 		printf("%s: could not initiate scan\n", DEVNAME(sc));
+ 		return rv;
+@@ -5864,18 +5870,28 @@ mt7921_mcu_scan_event(struct mwx_softc *sc, struct mbuf *m)
+ 			 * which channels actually heard the medium.
+ 			 */
+ 			char chs[400];
+-			int pos, k, lo, hi;
+-			uint8_t nch = event->complete_channel_num;
++			int k, lo, hi;
++			size_t pos;
++			unsigned int nch = event->complete_channel_num;
++
++			if (nch > MT76_HW_SCAN_DONE_MAX_CHANNEL_NUM)
++				nch = MT76_HW_SCAN_DONE_MAX_CHANNEL_NUM;
+ 
+ 			for (lo = 0; lo < nch; lo = hi) {
+ 				hi = lo + 32 > nch ? nch : lo + 32;
+ 				pos = 0;
+-				for (k = lo; k < hi; k++)
+-					pos += snprintf(chs + pos,
++				chs[0] = '\0';
++				for (k = lo; k < hi; k++) {
++					int n = snprintf(chs + pos,
+ 					    sizeof(chs) - pos, " %u/%u+%u",
+ 					    event->channel_num[k],
+ 					    event->beacon_probe_num[k],
+ 					    event->mdrdy_count[k]);
++					/* snprintf returns the size it wanted, even on truncation. */
++					if (n < 0 || (size_t)n >= sizeof(chs) - pos)
++						break;
++					pos += (size_t)n;
++				}
+ 				MWX_DEV_LOG(sc,
+ 				    "scan done chs[%u..%u] (ch/bcn+mdrdy):%s\n",
+ 				    lo, hi - 1, chs);
+@@ -6084,18 +6100,34 @@ mt7921_mcu_set_chan_info(struct mwx_softc *sc, int cmd)
+ 		.band_idx = 0,	/* XXX 0 or 1 */
+ 	};
+ 
+-	if (sc->sc_ic.ic_opmode == IEEE80211_M_STA && sc->sc_ic.ic_bss != NULL)
++	/* A newly allocated BSS has ni_chan == IEEE80211_CHAN_ANYC (NULL).
++	 * 0008 introduced a call here before ieee80211_begin_scan initializes it.
++	 * Linux uses the PHY chandef, not an unassociated BSS's channel. */
++	if (sc->sc_hwtype == MWX_HW_MT7902 &&
++	    sc->sc_ic.ic_state == IEEE80211_S_INIT)
++		channel = sc->sc_ic.ic_ibss_chan;
++	else if (sc->sc_ic.ic_opmode == IEEE80211_M_STA && sc->sc_ic.ic_bss != NULL)
+ 		channel = sc->sc_ic.ic_bss->ni_chan;
+ 	else
+ 		channel = sc->sc_ic.ic_ibss_chan;
+ 
++	if (sc->sc_hwtype == MWX_HW_MT7902 &&
++	    (channel == NULL || channel->ic_freq == 0 ||
++	    (channel->ic_flags & (IEEE80211_CHAN_2GHZ | IEEE80211_CHAN_5GHZ)) == 0)) {
++		IOLog("SimpleMtkWlan-mwx: 0010 channel command rejected cmd=0x%x state=%d\n",
++		    cmd, sc->sc_ic.ic_state);
++		return EINVAL;
++	}
++
+ 	req.control_ch = ieee80211_mhz2ieee(channel->ic_freq,
+ 		    channel->ic_flags);
+ 	req.center_ch = req.control_ch;
+ 	req.bw = CMD_CBW_20MHZ;
+ 	/* Use the negotiated operating width, not the channel capabilities. */
+ 	if (sc->sc_ic.ic_opmode == IEEE80211_M_STA && sc->sc_ic.ic_bss != NULL &&
+-	    channel == sc->sc_ic.ic_bss->ni_chan)
++	    channel == sc->sc_ic.ic_bss->ni_chan &&
++	    (sc->sc_hwtype != MWX_HW_MT7902 ||
++	    sc->sc_ic.ic_state != IEEE80211_S_INIT))
+ 		mwx_node_chan_width(sc->sc_ic.ic_bss, &req.bw, &req.center_ch);
+ 
+ 	req.ap_bw = req.bw;
+@@ -6131,6 +6163,9 @@ mt7921_mcu_set_chan_info(struct mwx_softc *sc, int cmd)
+ 	}
+ #endif
+ 
++	if (sc->sc_hwtype == MWX_HW_MT7902)
++		IOLog("SimpleMtkWlan-mwx: 0010 channel command cmd=0x%x control=%u center=%u bw=%u band=%u\n",
++		    cmd, req.control_ch, req.center_ch, req.bw, req.channel_band);
+ 	return mwx_mcu_send_wait(sc, cmd, &req, sizeof(req));
+ }
+ 
+@@ -8164,6 +8199,9 @@ MtkMwx::detach(IOPCIDevice *device)
+ IOReturn
+ MtkMwx::enable(IONetworkInterface *interface)
+ {
++	if (com != NULL && com->sc_hwtype == MWX_HW_MT7902)
++		IOLog("SimpleMtkWlan-mwx: 0010 HAL enable begin state=%d flags=0x%x\n",
++		    com->sc_ic.ic_state, com->sc_ic.ic_if.if_flags);
+ 	MWX_LOG("HAL enable begin interface=%p com=%p\n",
+ 	    (void *)interface, (void *)com);
+ 	if (com == NULL) {
+@@ -8178,6 +8216,8 @@ MtkMwx::enable(IONetworkInterface *interface)
+ 	}
+ 	ifp->if_flags |= IFF_UP;
+ 	int rv = mwx_init(ifp);
++	if (com->sc_hwtype == MWX_HW_MT7902)
++		IOLog("SimpleMtkWlan-mwx: 0010 HAL enable done rv=%d\n", rv);
+ 	MWX_DEV_LOG(com, "HAL enable done mwx_init=%d flags=0x%x\n",
+ 	    rv, ifp->if_flags);
+ 	return rv == 0 ? kIOReturnSuccess : kIOReturnError;
+diff --git a/tests/scan/generate.rb b/tests/scan/generate.rb
+index e8a6f72..9bd0bf5 100644
+--- a/tests/scan/generate.rb
++++ b/tests/scan/generate.rb
+@@ -23,6 +23,7 @@ print <<'CPP'
+ #define SCAN_FUNC_RANDOM_MAC 0x1
+ #define MWX_FLAG_SCANNING 1
+ #define MWX_FLAG_BGSCAN 2
++#define MWX_HW_MT7902 7902
+ #define MCU_CE_CMD_START_HW_SCAN 1
+ #define htole16(x) (x)
+ #define htole32(x) (x)
+@@ -34,7 +35,7 @@ puts structs
+ print <<'CPP'
+ struct ieee80211_channel {unsigned ic_flags,ic_freq;};
+ struct ieee80211com {ieee80211_channel ic_channels[256];};
+-struct mwx_softc {ieee80211com sc_ic;unsigned sc_flags;uint8_t sc_scan_seq_num;};
++struct mwx_softc {ieee80211com sc_ic;unsigned sc_flags;uint8_t sc_scan_seq_num;int sc_hwtype;};
+ struct mbuf {unsigned char bytes[sizeof(mt76_connac_hw_scan_req)];};
+ #define mtod(m,T) reinterpret_cast<T>((m)->bytes)
+ #define IEEE80211_IS_CHAN_2GHZ(c) ((c)->ic_freq<100)
+@@ -43,6 +44,7 @@ static unsigned char poison;
+ static char nmx_wifi_band;
+ static bool alloc_fail;
+ static int send_error;
++static bool PE_parse_boot_argn(const char*,void*,size_t){return false;}
+ static mt76_connac_hw_scan_req captured;
+ static mbuf storage;
+ static mbuf *mwx_mcu_alloc_msg(size_t n){if(alloc_fail)return nullptr;if(n!=sizeof(storage.bytes))std::abort();memset(storage.bytes,poison,n);return &storage;}
+@@ -54,8 +56,9 @@ static void check(bool ok,const char*reason){if(!ok){fprintf(stderr,"FAIL: %s\n"
+ static void zeros(const void*p,size_t n,const char*reason){auto b=static_cast<const unsigned char*>(p);for(size_t i=0;i<n;i++)check(b[i]==0,reason);}
+ int main(){
+  unsigned cases=0;
+- for(char band: {'2','\0'}) for(unsigned seed: {0x00,0xbd,0xfb,0xff}) for(unsigned n: {0,1,14,32,33,41,64,65}) for(int bg: {0,1}) {
++ for(int chip: {7921,MWX_HW_MT7902}) for(char band: {'2','\0'}) for(unsigned seed: {0x00,0xbd,0xfb,0xff}) for(unsigned n: {0,1,14,32,33,41,64,65}) for(int bg: {0,1}) {
+   nmx_wifi_band=band; poison=seed; mwx_softc sc={}; sc.sc_scan_seq_num=127;
++  sc.sc_hwtype=chip;
+   for(unsigned i=1;i<=n;i++){sc.sc_ic.ic_channels[i].ic_flags=1;sc.sc_ic.ic_channels[i].ic_freq=i<=14?i:100+i;}
+   check(mt7921_mcu_hw_scan(&sc,bg)==0,"scan return");
+   check(captured.scan_func==SCAN_FUNC_SPLIT_SCAN,"scan_func contains stale allocation bits");
+@@ -65,8 +68,9 @@ int main(){
+   check(captured.seq_num==0,"sequence wrap");
+   check(captured.channels_num==std::min(n,32u),"primary channel count");
+   check(captured.ext_channels_num==(n>32?std::min(n,64u)-32:0),"extra channel count");
+-  check(captured.timeout_value==std::min(n,64u)*120,"timeout");
+-  check(captured.channel_dwell_time==120 && captured.channel_min_dwell_time==120,"dwell");
++  unsigned dwell=chip==MWX_HW_MT7902?0:120;
++  check(captured.timeout_value==std::min(n,64u)*dwell,"timeout");
++  check(captured.channel_dwell_time==dwell && captured.channel_min_dwell_time==dwell,"dwell");
+   check(captured.channel_type==(n?4:0),"channel type");
+   check(captured.ssid_type==1 && captured.ssid_type_ext==0 && captured.ssids_num==0,"SSID mode");
+   check(captured.version==1 && captured.scan_type==0 && captured.probe_req_num==0,"scan mode");
+diff --git a/tests/mt7902/test-enable-safety.py b/tests/mt7902/test-enable-safety.py
+new file mode 100644
+--- /dev/null
++++ b/tests/mt7902/test-enable-safety.py
+@@ -0,0 +1,123 @@
++"""Exercise actual channel builder and scan diagnostics under ASan/UBSan.
++
++--baseline reproduces the 0009 defects (expected sanitizer failures).
++All generated sources, binaries and logs are retained; no files are deleted.
++"""
++from pathlib import Path
++import subprocess
++import sys
++
++root = Path(__file__).resolve().parents[2]
++baseline = '--baseline' in sys.argv
++source = (subprocess.check_output(['git', 'show', '430c9a5:SimpleMtkWlan/hal_mwx/MtkMwx.cpp'], cwd=root).decode()
++          if baseline else (root / 'SimpleMtkWlan/hal_mwx/MtkMwx.cpp').read_text())
++regs = (root / 'SimpleMtkWlan/hal_mwx/if_mwxreg.h').read_text()
++def function(text, name):
++    start = text.index('\n' + name + '(') + 1
++    end = text.index('\n}', start) + 2
++    return text[start:end]
++chan = 'int\n' + function(source, 'mt7921_mcu_set_chan_info')
++freq = 'unsigned int\n' + function((root / 'mtk80211/openbsd/net80211/ieee80211.c').read_text(), 'ieee80211_mhz2ieee')
++start = regs.index('struct mt76_connac_hw_scan_done {')
++event_struct = regs[start:regs.index('} __packed;', start) + len('} __packed;')]
++start = source.index('\t\t\tchar chs[400];')
++dump = source[start:source.index('\n\t\t}\n\t} else {', start)]
++pre = r'''
++#include <cstdint>
++#include <cstddef>
++#include <cstdio>
++#include <cstring>
++#include <cassert>
++#include <cerrno>
++#include <cstdlib>
++using u_int = unsigned int;
++#define __packed __attribute__((packed))
++#define MWX_HW_MT7902 7902
++#define IEEE80211_M_STA 1
++#define IEEE80211_S_INIT 0
++#define IEEE80211_S_RUN 4
++#define IEEE80211_CHAN_2GHZ 1
++#define IEEE80211_CHAN_5GHZ 2
++#define CMD_CBW_20MHZ 0
++#define MCU_EXT_CMD_CHANNEL_SWITCH 0x100
++#define CH_SWITCH_NORMAL 0
++#define MT76_HW_SCAN_DONE_MAX_CHANNEL_NUM 64
++#define IOLog(...) ((void)0)
++static int log_calls;
++#define MWX_DEV_LOG(...) (++log_calls)
++struct ieee80211_channel { unsigned int ic_freq, ic_flags; };
++struct ieee80211_node { ieee80211_channel *ni_chan; };
++struct ieee80211com { int ic_opmode, ic_state; ieee80211_node *ic_bss; ieee80211_channel *ic_ibss_chan; };
++struct mwx_softc { int sc_hwtype; struct { uint8_t num_streams, antenna_mask; } sc_capa; ieee80211com sc_ic; };
++struct mt76_connac_mcu_scan_channel { uint8_t band, channel_num; };
++static int sends, width_calls;
++static uint8_t payload[76];
++int mwx_mcu_send_wait(mwx_softc *, int, const void *p, size_t n) {
++ assert(n == sizeof(payload)); memcpy(payload,p,n); ++sends; return 0;
++}
++void mwx_node_chan_width(ieee80211_node *, uint8_t *bw, uint8_t *center) {
++ ++width_calls; *bw=2; *center=42;
++}
++'''
++main = r'''
++void dump_event(mt76_connac_hw_scan_done *event) {
++DUMP
++}
++int main(int argc, char **argv) {
++ if (argc > 1 && strcmp(argv[1], "dump") == 0) {
++  for (unsigned n=0; n<=255; ++n) {
++   mt76_connac_hw_scan_done event{};
++   memset(event.channel_num,255,sizeof(event.channel_num));
++   memset(event.beacon_probe_num,255,sizeof(event.beacon_probe_num));
++   memset(event.mdrdy_count,255,sizeof(event.mdrdy_count));
++   event.complete_channel_num=n; log_calls=0; dump_event(&event);
++   assert(log_calls <= 2);
++  }
++  puts("PASS scan dump counts 0..255, maximum byte values, bounded to 64 entries");
++  return 0;
++ }
++ ieee80211_channel home{2412,IEEE80211_CHAN_2GHZ}, peer{5180,IEEE80211_CHAN_5GHZ}, invalid{};
++ ieee80211_node node{nullptr};
++ mwx_softc sc{MWX_HW_MT7902,{1,1},{IEEE80211_M_STA,IEEE80211_S_INIT,&node,&home}};
++ // Off-at-boot first enable: a BSS exists, but ni_chan is CHAN_ANYC (NULL).
++ assert(mt7921_mcu_set_chan_info(&sc,MCU_EXT_CMD_CHANNEL_SWITCH)==0);
++ assert(sends==1 && payload[0]==1 && payload[1]==1 && payload[2]==CMD_CBW_20MHZ && width_calls==0);
++ // A stale scan sentinel must also use the initial default, not channel zero.
++ node.ni_chan=&invalid;
++ assert(mt7921_mcu_set_chan_info(&sc,MCU_EXT_CMD_CHANNEL_SWITCH)==0);
++ assert(payload[0]==1 && width_calls==0);
++ // Missing or empty default channel: no command may reach firmware.
++ sc.sc_ic.ic_ibss_chan=nullptr;
++ assert(mt7921_mcu_set_chan_info(&sc,MCU_EXT_CMD_CHANNEL_SWITCH)==EINVAL);
++ sc.sc_ic.ic_ibss_chan=&invalid;
++ assert(mt7921_mcu_set_chan_info(&sc,MCU_EXT_CMD_CHANNEL_SWITCH)==EINVAL);
++ assert(sends==2);
++ // Associated operation still uses the negotiated BSS width and center.
++ sc.sc_ic.ic_state=IEEE80211_S_RUN; node.ni_chan=&peer;
++ assert(mt7921_mcu_set_chan_info(&sc,MCU_EXT_CMD_CHANNEL_SWITCH)==0);
++ assert(payload[0]==36 && payload[1]==42 && payload[2]==2 && payload[10]==1 && width_calls==1);
++ node.ni_chan=nullptr;
++ assert(mt7921_mcu_set_chan_info(&sc,MCU_EXT_CMD_CHANNEL_SWITCH)==EINVAL);
++ // Other chip's valid initial-state behavior is preserved.
++ sc.sc_hwtype=7921; sc.sc_ic.ic_state=IEEE80211_S_INIT; node.ni_chan=&peer;
++ assert(mt7921_mcu_set_chan_info(&sc,MCU_EXT_CMD_CHANNEL_SWITCH)==0);
++ assert(payload[0]==36 && payload[1]==42 && width_calls==2);
++ puts("PASS first enable with NULL BSS channel, invalid defaults, RUN channel/width, other-chip behavior");
++}
++'''.replace('DUMP', dump)
++out = root / 'build/mt7902-host-safety' / ('0009-baseline' if baseline else '0010')
++out.mkdir(parents=True, exist_ok=True)
++cpp = out / 'enable-safety.cpp'
++cpp.write_text(pre + freq + '\n' + chan + '\n' + event_struct + '\n' + main)
++binary = out / 'enable-safety'
++subprocess.run(['clang++', '-std=c++14', '-O1', '-g', '-fsanitize=address,undefined',
++                '-fno-sanitize-recover=all', str(cpp), '-o', str(binary)], check=True)
++for mode in ['channel', 'dump']:
++    result = subprocess.run([str(binary), mode], text=True, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
++    (out / (mode + '.log')).write_text(result.stdout)
++    if baseline:
++        assert result.returncode != 0 and ('runtime error' in result.stdout or 'AddressSanitizer' in result.stdout), result.stdout
++        print('REPRODUCED 0009 ' + mode + ': ' + '\n'.join(result.stdout.splitlines()[:2]))
++    else:
++        assert result.returncode == 0, result.stdout
++        print(result.stdout.strip())
+-- 
+2.50.1

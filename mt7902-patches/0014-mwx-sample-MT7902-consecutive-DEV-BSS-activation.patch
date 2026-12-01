@@ -1,0 +1,649 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: MT7902 development <mt7902@localhost>
+Date: Sun, 22 Nov 2026 00:46:53 +0800
+Subject: [PATCH 0014] mwx: sample MT7902 consecutive DEV/BSS activation
+
+Run Q validated the chip-ID register query before DEV. The same query
+timed out after DEV acknowledged, with both WFDMA DMA enable bits clear.
+
+Add opt-in mtk7902mcudiag=3 to run the pre-DEV query, submit DEV and BSS
+consecutively, and run the post-activation query after BSS success. Sample
+WFDMA state after DMA enable, before DEV and after each command result.
+Count host DMA-disable and power operations and retain the first
+timeout snapshot before recovery. Keep the MT7902 ring and mask mapping
+and modes 0 through 2.
+
+Built and checked with host ASan/UBSan tests. Hardware validation is pending.
+Generated against retained 0013 files. The zero From ID is a placeholder.
+---
+diff --git a/SimpleMtkWlan/hal_mwx/MtkMwx.cpp b/SimpleMtkWlan/hal_mwx/MtkMwx.cpp
+--- a/SimpleMtkWlan/hal_mwx/MtkMwx.cpp
++++ b/SimpleMtkWlan/hal_mwx/MtkMwx.cpp
+@@ -610,8 +610,10 @@
+ #define	MWX_SKIP_CMD_MAX		16
+ 	uint32_t		sc_skip_cmd[MWX_SKIP_CMD_MAX];
+ 	int			sc_n_skip_cmd;
+-	int			sc_mcu_diag;	/* 1: capability, 2: register probes */
++	int			sc_mcu_diag;	/* 1: capability, 2: register, 3: activation */
+ 	uint32_t		sc_mcu_diag_snapshots;
++	uint32_t		sc_mcu_diag_samples;
++	uint32_t		sc_mcu_diag_host_changes;
+ 
+ 	/* phy / hw */
+ 	struct mwx_hw_capa	sc_capa;
+@@ -817,7 +819,8 @@
+ int	mwx_mcu_send_msg(struct mwx_softc *, uint32_t, void *, size_t, int *);
+ int	mwx_mcu_send_wait(struct mwx_softc *, uint32_t, void *, size_t);
+ int	mwx_mcu_send_mbuf_wait(struct mwx_softc *, uint32_t, struct mbuf *);
+-static int mwx_mcu_diag_probe(struct mwx_softc *, const char *);
++static int mwx_mcu_diag_probe(struct mwx_softc *, const char *,
++	    bool activation = false);
+ static void mwx_mcu_diag_snapshot(struct mwx_softc *, const char *);
+ static int mwx_mcu_diag_send_wait(struct mwx_softc *, const char *,
+ 	    uint32_t, void *, size_t);
+@@ -2706,8 +2709,15 @@
+ 	MWX_DEV_LOG(sc, "attach hardware type=%s\n", mwx_hw_name(sc->sc_hwtype));
+ 	/* MT7902 has no MCU-WA ring: never enable the WM2 (RX ring 4) done
+ 	 * bit, and route any stray WM2 event to the shared event ring. */
+-	if (sc->sc_hwtype == MWX_HW_MT7902)
++	if (sc->sc_hwtype == MWX_HW_MT7902) {
+ 		sc->sc_intr_mask &= ~MT_INT_RX_DONE_WM2;
++		/* DMA allocation enables WFDMA before firmware initialization. */
++		PE_parse_boot_argn("mtk7902mcudiag", &sc->sc_mcu_diag,
++		    sizeof(sc->sc_mcu_diag));
++		if (sc->sc_mcu_diag == 3)
++			MWX_DEV_LOG(sc, "0014 MCU diagnostics mode=3 consecutive-dev-bss addr=0x%08x\n",
++			    MT_HW_CHIPID);
++	}
+ 
+ 	memtype = pci_mapreg_type(pa->pa_pc, pa->pa_tag, PCI_MAPREG_START);
+ 	if (pci_mapreg_map(pa, PCI_MAPREG_START, memtype, 0,
+@@ -2835,8 +2845,6 @@
+ 	}
+ 
+ 	if (sc->sc_hwtype == MWX_HW_MT7902) {
+-		PE_parse_boot_argn("mtk7902mcudiag", &sc->sc_mcu_diag,
+-		    sizeof(sc->sc_mcu_diag));
+ 		MWX_DEV_LOG(sc, "0012 MCU phase diagnostics enabled=%d\n",
+ 		    sc->sc_mcu_diag != 0);
+ 		if (sc->sc_mcu_diag == 2)
+@@ -4314,6 +4322,56 @@
+ 	if (rv != 0)
+ 		return rv;
+ 	return mwx_mcu_wait_resp_int(sc, cmd, seq, NULL);
++}
++
++/* Count host operations that can affect DMA or ownership between samples. */
++static void
++mwx_mcu_diag_host_change(struct mwx_softc *sc, const char *operation)
++{
++	if (sc->sc_hwtype != MWX_HW_MT7902 || sc->sc_mcu_diag != 3)
++		return;
++
++	uint32_t change = __atomic_add_fetch(&sc->sc_mcu_diag_host_changes,
++	    1, __ATOMIC_RELAXED);
++	if (change <= 32)
++		MWX_DEV_LOG(sc, "0014 host transition #%u %s\n", change,
++		    operation);
++}
++
++/*
++ * Take a bounded set of sequential, fixed-map MMIO reads. Each row records
++ * the host transition counter so an intervening operation can be identified.
++ * The independent timeout budget preserves pre-recovery evidence.
++ */
++static void
++mwx_mcu_diag_activation_sample(struct mwx_softc *sc, const char *phase,
++    int rv)
++{
++	struct mwx_queue *tx = &sc->sc_txmcuq, *event = &sc->sc_rxfwdlq;
++	uint32_t sample, host, glo, own, dummy, sta, ena;
++	uint32_t tx_cpu, tx_dma, rx_cpu, rx_dma;
++
++	if (sc->sc_hwtype != MWX_HW_MT7902 || sc->sc_mcu_diag != 3 ||
++	    sc->sc_suspended)
++		return;
++	sample = __atomic_add_fetch(&sc->sc_mcu_diag_samples, 1, __ATOMIC_RELAXED);
++	if (sample > 16)
++		return;
++
++	host = __atomic_load_n(&sc->sc_mcu_diag_host_changes, __ATOMIC_RELAXED);
++	glo = mwx_read(sc, MT_WFDMA0_GLO_CFG);
++	own = mwx_read(sc, MT_CONN_ON_LPCTL);
++	dummy = mwx_read(sc, MT_WFDMA_DUMMY_CR);
++	sta = mwx_read(sc, MT_WFDMA0_HOST_INT_STA);
++	ena = mwx_read(sc, MT_WFDMA0_HOST_INT_ENA);
++	tx_cpu = mwx_read(sc, tx->mq_regbase + MT_DMA_CPU_IDX);
++	tx_dma = mwx_read(sc, tx->mq_regbase + MT_DMA_DMA_IDX);
++	rx_cpu = mwx_read(sc, event->mq_regbase + MT_DMA_CPU_IDX);
++	rx_dma = mwx_read(sc, event->mq_regbase + MT_DMA_DMA_IDX);
++	MWX_DEV_LOG(sc,
++	    "0014 DMA sample %s #%u rv=%d host=%u glo=0x%08x own=0x%08x dummy=0x%08x sta=0x%08x ena=0x%08x mask=0x%08x tx=%u/%u event=%u/%u cons=%u events=%u\n",
++	    phase, sample, rv, host, glo, own, dummy, sta, ena, sc->sc_intr_mask,
++	    tx_cpu, tx_dma, rx_cpu, rx_dma, event->mq_cons, sc->sc_rx_pkt_event);
+ }
+ 
+ /*
+@@ -4328,9 +4386,11 @@
+ {
+ 	struct mwx_queue *q = &sc->sc_rxfwdlq;
+ 	uint32_t sta, ena, glo, own, mcu, rx_cpu, rx_dma, tx_cpu, tx_dma;
++	uint32_t host = 0, dummy = 0;
+ 	uint32_t slot;
+ 
+-	if (sc->sc_hwtype != MWX_HW_MT7902 || sc->sc_mcu_diag != 2 ||
++	if (sc->sc_hwtype != MWX_HW_MT7902 ||
++	    (sc->sc_mcu_diag != 2 && sc->sc_mcu_diag != 3) ||
+ 	    sc->sc_suspended || sc->sc_mcu_diag_snapshots >= 4)
+ 		return;
+ 	sc->sc_mcu_diag_snapshots++;
+@@ -4338,6 +4398,10 @@
+ 	ena = mwx_read(sc, MT_WFDMA0_HOST_INT_ENA);
+ 	glo = mwx_read(sc, MT_WFDMA0_GLO_CFG);
+ 	own = mwx_read(sc, MT_CONN_ON_LPCTL);
++	if (sc->sc_mcu_diag == 3) {
++		host = __atomic_load_n(&sc->sc_mcu_diag_host_changes, __ATOMIC_RELAXED);
++		dummy = mwx_read(sc, MT_WFDMA_DUMMY_CR);
++	}
+ 	mcu = mwx_read(sc, MT_MCU_CMD);
+ 	rx_cpu = mwx_read(sc, q->mq_regbase + MT_DMA_CPU_IDX);
+ 	rx_dma = mwx_read(sc, q->mq_regbase + MT_DMA_DMA_IDX);
+@@ -4351,6 +4415,9 @@
+ 	    "0013 timeout rings tx=%u/%u host=%u/%u event=%u/%u host=%u/%u count=%u\n",
+ 	    tx_cpu, tx_dma, sc->sc_txmcuq.mq_prod, sc->sc_txmcuq.mq_cons,
+ 	    rx_cpu, rx_dma, q->mq_prod, q->mq_cons, q->mq_count);
++	if (sc->sc_mcu_diag == 3)
++		MWX_DEV_LOG(sc, "0014 timeout state %s #%u host=%u dummy=0x%08x\n",
++		    where, sc->sc_mcu_diag_snapshots, host, dummy);
+ 	/* Inspect only a validated host consumer slot. A missing/stale hardware
+ 	 * index must not become an array index in a diagnostic path. */
+ 	slot = q->mq_cons;
+@@ -4370,11 +4437,11 @@
+  * when DEV was omitted, but did not establish that this query is safe between
+  * DEV and BSS activation. Mode 2 uses mt76's read-only MCU register query.
+  * A valid echoed chip-ID reply before DEV is its hardware support control.
+- * Neither mode reparses capabilities/MAC or changes activation request bytes.
+- * Both change command ordering/timing and are diagnostic only.
++ * Mode 3 only uses the register probe on either side of DEV/BSS activation.
++ * The probes leave the capabilities, MAC and activation request bytes intact.
+  */
+ static int
+-mwx_mcu_diag_probe(struct mwx_softc *sc, const char *phase)
++mwx_mcu_diag_probe(struct mwx_softc *sc, const char *phase, bool activation)
+ {
+ 	struct mbuf *reply = NULL;
+ 	struct {
+@@ -4387,10 +4454,12 @@
+ 	size_t len = 0;
+ 	int rv, seq = 0;
+ 	size_t reply_len = 0;
++	bool reg_read = sc->sc_mcu_diag == 2 || sc->sc_mcu_diag == 3;
+ 
+-	if (sc->sc_hwtype != MWX_HW_MT7902 || !sc->sc_mcu_diag)
++	if (sc->sc_hwtype != MWX_HW_MT7902 || !sc->sc_mcu_diag ||
++	    (sc->sc_mcu_diag == 3 && !activation))
+ 		return 0;
+-	if (sc->sc_mcu_diag == 2) {
++	if (reg_read) {
+ 		cmd = MCU_CE_QUERY_REG_READ;
+ 		data = &req;
+ 		len = sizeof(req);
+@@ -4418,7 +4487,7 @@
+ 		rv = mwx_mcu_wait_resp_msg(sc, cmd, seq, &reply);
+ 	if (reply != NULL) {
+ 		reply_len = mbuf_len(reply);
+-		if (rv == 0 && sc->sc_mcu_diag == 2) {
++		if (rv == 0 && reg_read) {
+ 			if (reply_len < sizeof(struct mt7921_mcu_reg_event)) {
+ 				rv = EINVAL;
+ 			} else {
+@@ -4443,7 +4512,7 @@
+ 	    phase, rv, seq, reply_len, sc->sc_txmcuq.mq_prod,
+ 	    mwx_read(sc, sc->sc_txmcuq.mq_regbase + MT_DMA_DMA_IDX),
+ 	    sc->sc_rx_pkt_event);
+-	if (sc->sc_mcu_diag == 2)
++	if (reg_read)
+ 		MWX_DEV_LOG(sc,
+ 		    "0013 reg probe %s rv=%d cmd=0x%08x addr=0x%08x echo=0x%08x value=0x%08x expected=0x%08x\n",
+ 		    phase, rv, cmd, MT_HW_CHIPID, echoed, value, expected);
+@@ -4720,6 +4789,7 @@
+ {
+ 	int rv;
+ 
++	mwx_mcu_diag_host_change(sc, force ? "dma-disable-force" : "dma-disable");
+ 	/* disable WFDMA0 */
+ 	mwx_clear(sc, MT_WFDMA0_GLO_CFG,
+ 	    MT_WFDMA0_GLO_CFG_TX_DMA_EN | MT_WFDMA0_GLO_CFG_RX_DMA_EN |
+@@ -4819,6 +4889,7 @@
+ 	mwx_write(sc, MT_WFDMA0_HOST_INT_ENA, sc->sc_intr_mask);
+ 	mwx_set(sc, MT_MCU2HOST_SW_INT_ENA, MT_MCU_CMD_WAKE_RX_PCIE);
+ 	mwx_write(sc, MT_PCIE_MAC_INT_ENABLE, 0xff);
++	mwx_mcu_diag_activation_sample(sc, "dma-enable", 0);
+ }
+ 
+ /*
+@@ -4843,6 +4914,7 @@
+ 		MWX_DEV_LOG(sc, "FLR: not supported devcap=0x%08x\n", devcap);
+ 		return ENODEV;
+ 	}
++	mwx_mcu_diag_host_change(sc, "pcie-flr");
+ 	dev->saveDeviceState();
+ 	devctl = dev->configRead16(cap + 0x08);
+ 	dev->configWrite16(cap + 0x08, devctl | (1U << 15));
+@@ -4897,6 +4969,7 @@
+ {
+ 	int i;
+ 
++	mwx_mcu_diag_host_change(sc, "firmware-own-request");
+ 	for (i = 0; i < MWX_MCU_INIT_RETRY_COUNT; i++) {
+ 		mwx_write(sc, MT_CONN_ON_LPCTL, PCIE_LPCR_HOST_SET_OWN);
+ 		if (mwx_poll(sc, MT_CONN_ON_LPCTL, PCIE_LPCR_HOST_OWN_SYNC,
+@@ -4917,6 +4990,7 @@
+ {
+ 	int i;
+ 
++	mwx_mcu_diag_host_change(sc, "driver-own-request");
+ 	for (i = 0; i < MWX_MCU_INIT_RETRY_COUNT; i++) {
+ 		mwx_write(sc, MT_CONN_ON_LPCTL, PCIE_LPCR_HOST_CLR_OWN);
+ 		delay(3000);
+@@ -4938,6 +5012,7 @@
+ {
+ 	DPRINTF("%s: WFSYS reset\n", DEVNAME(sc));
+ 
++	mwx_mcu_diag_host_change(sc, "wfsys-reset");
+ 	mwx_clear(sc, MT_WFSYS_SW_RST_B, WFSYS_SW_RST_B);
+ 	delay(50 * 1000);
+ 	mwx_set(sc, MT_WFSYS_SW_RST_B, WFSYS_SW_RST_B);
+@@ -5092,6 +5167,7 @@
+ 	MWX_DEV_LOG(sc, "MCU init start\n");
+ 	/* this read is needed to make interrupts work */
+ 	(void) mwx_read(sc, MT_TOP_LPCR_HOST_BAND0);
++	mwx_mcu_diag_host_change(sc, "mcu-init-driver-own-request");
+ 	mwx_write(sc, MT_TOP_LPCR_HOST_BAND0, MT_TOP_LPCR_HOST_DRV_OWN);
+ 	if (mwx_poll(sc, MT_TOP_LPCR_HOST_BAND0, 0, MT_TOP_LPCR_HOST_FW_OWN,
+ 	    5000) != 0) {
+@@ -5744,6 +5820,8 @@
+ 
+ 	DPRINTF("%s: %s deep sleep\n", DEVNAME(sc), ena ? "enable" : "disable");
+ 	snprintf((char *)req.data, sizeof(req.data), "KeepFullPwr %d", !ena);
++	mwx_mcu_diag_host_change(sc, ena ? "deep-sleep-enable-request" :
++	    "deep-sleep-disable-request");
+ 	return mwx_mcu_send_msg(sc, MCU_CE_CMD_CHIP_CONFIG, &req,
+ 	     sizeof(req), NULL);
+ }
+@@ -6645,6 +6723,7 @@
+ 			.conn_state = 1,
+ 		},
+ 	};
++	bool consecutive = sc->sc_hwtype == MWX_HW_MT7902 && sc->sc_mcu_diag == 3;
+ 	int rv, idx, cmd, len;
+ 	void *data;
+ 
+@@ -6679,6 +6758,12 @@
+ 	    sc->sc_lladdr : sc->sc_ic.ic_myaddr, ETHER_ADDR_LEN);
+ 
+ 	if (enable) {
++		if (consecutive && (mwx_mcu_cmd_skipped(sc,
++		    MCU_UNI_CMD_DEV_INFO_UPDATE) || mwx_mcu_cmd_skipped(sc,
++		    MCU_UNI_CMD_BSS_INFO_UPDATE))) {
++			MWX_DEV_LOG(sc, "0014 activation blocked: DEV or BSS in mtk_skip\n");
++			return EINVAL;
++		}
+ 		cmd = MCU_UNI_CMD_DEV_INFO_UPDATE;
+ 		data = &dev_req;
+ 		len = sizeof(dev_req);
+@@ -6690,19 +6775,25 @@
+ 
+ printf("%s: %s cmd %x mvif idx %d omac %d band %d wmm %d\n", DEVNAME(sc), __func__, cmd, mvif->idx, mvif->omac_idx, mvif->band_idx, mvif->wmm_idx);
+ 	rv = mwx_mcu_diag_probe(sc, enable ? "before-dev-enable" :
+-	    "before-bss-disable");
++	    "before-bss-disable", enable != 0);
+ 	if (rv != 0)
+ 		return rv;
++	if (consecutive && enable)
++		mwx_mcu_diag_activation_sample(sc, "pre-dev", 0);
+ 	rv = mwx_mcu_diag_send_wait(sc, enable ? "dev-enable" : "bss-disable",
+ 	    cmd, data, len);
++	if (consecutive && enable)
++		mwx_mcu_diag_activation_sample(sc, "dev-result", rv);
+ 	/* Darwin wait failures are positive. Do not send the second command
+ 	 * after the first has timed out on MT7902. Preserve the other chips. */
+ 	if (rv < 0 || (sc->sc_hwtype == MWX_HW_MT7902 && rv != 0))
+ 		return rv;
+-	rv = mwx_mcu_diag_probe(sc, enable ? "after-dev-enable" :
+-	    "after-bss-disable");
+-	if (rv != 0)
+-		return rv;
++	if (!consecutive) {
++		rv = mwx_mcu_diag_probe(sc, enable ? "after-dev-enable" :
++		    "after-bss-disable");
++		if (rv != 0)
++			return rv;
++	}
+ 
+ 	if (enable) {
+ 		cmd = MCU_UNI_CMD_BSS_INFO_UPDATE;
+@@ -6717,10 +6808,12 @@
+ printf("%s: %s cmd %x wcid %d\n", DEVNAME(sc), __func__, cmd, mn->wcid);
+ 	rv = mwx_mcu_diag_send_wait(sc, enable ? "bss-enable" : "dev-disable",
+ 	    cmd, data, len);
++	if (consecutive && enable)
++		mwx_mcu_diag_activation_sample(sc, "bss-result", rv);
+ 	if (rv != 0)
+ 		return rv;
+ 	return mwx_mcu_diag_probe(sc, enable ? "after-bss-enable" :
+-	    "after-dev-disable");
++	    "after-dev-disable", enable != 0);
+ }
+ 
+ int
+@@ -9072,6 +9165,7 @@
+ 
+ 	if (sc == NULL || sc->sc_suspended)
+ 		return;
++	mwx_mcu_diag_host_change(sc, "suspend");
+ 	ifp = &sc->sc_ic.ic_if;
+ 	MWX_DEV_LOG(sc, "suspend flags=0x%x fw_loaded=%d\n", ifp->if_flags,
+ 	    sc->sc_fw_loaded);
+@@ -9095,6 +9189,7 @@
+ 
+ 	if (sc == NULL || !sc->sc_suspended)
+ 		return;
++	mwx_mcu_diag_host_change(sc, "resume");
+ 	MWX_DEV_LOG(sc, "resume lpctl=0x%08x\n", mwx_read(sc, MT_CONN_ON_LPCTL));
+ 	if (mwx_mcu_fw_pmctrl(sc) != 0 || mwx_mcu_drv_pmctrl(sc) != 0) {
+ 		MWX_DEV_LOG(sc, "resume: driver own failed, trying WFSYS reset\n");
+diff --git a/tests/mt7902/test-mcu-phase-diagnostics.py b/tests/mt7902/test-mcu-phase-diagnostics.py
+--- a/tests/mt7902/test-mcu-phase-diagnostics.py
++++ b/tests/mt7902/test-mcu-phase-diagnostics.py
+@@ -1,4 +1,4 @@
+-"""Run the actual 0012/0013 MCU helpers/callers with a controlled transport.
++"""Run the actual MCU diagnostic helpers/callers with a controlled transport.
+ 
+ Checks phase order, failed-query handling, positive Darwin errors, status errors,
+ reply ownership, payload parity with retained 0011, and scan gating. Outputs
+@@ -35,6 +35,7 @@
+ #include <vector>
+ #include <string>
+ #include <initializer_list>
++#include <tuple>
+ #define __packed __attribute__((packed))
+ #define IEEE80211_ADDR_LEN 6
+ #define ETHER_ADDR_LEN 6
+@@ -92,11 +93,13 @@
+ struct packet {uint32_t cmd;std::vector<uint8_t>bytes;};
+ static std::vector<packet> packets;
+ static std::vector<std::string> logs;
++using checkpoint = std::tuple<std::string, int, size_t>;
++static std::vector<checkpoint> checkpoints;
+ static uint32_t fail_cmd,fw_fail_cmd;
+ static int error_value,probe_no,fail_probe,send_fail_probe,empty_probe;
+ static int frees,scans,legacy_calls,wait_calls,send_calls;
+-static bool skip_cap;
+-static bool skip_reg;
++static bool skip_cap, skip_reg;
++static uint32_t skip_activation;
+ static uint32_t mmio_chipid=0x7902,reply_reg=MT_HW_CHIPID,reply_val=0x7902;
+ static mbuf reply{512};
+ void logger(mwx_softc*,const char*fmt,...) {
+@@ -111,8 +114,12 @@
+ void m_freem(mbuf*m){assert(m==&reply);++frees;}
+ int mwx_mcu_cmd_skipped(mwx_softc*,uint32_t cmd){
+     return (skip_cap&&cmd==MCU_CE_CMD_GET_NIC_CAPAB) ||
+-        (skip_reg&&cmd==MCU_CE_QUERY_REG_READ);
++        (skip_reg&&cmd==MCU_CE_QUERY_REG_READ) || cmd==skip_activation;
+ }
++static int mwx_mcu_diag_probe(mwx_softc*,const char*,bool activation=false);
++static void mwx_mcu_diag_activation_sample(mwx_softc*,const char* phase,int rv){
++    checkpoints.emplace_back(phase, rv, packets.size());
++}
+ void record(mwx_softc*sc,uint32_t cmd,void*p,size_t n){
+     packet item{cmd,{}};if(n)item.bytes.assign((uint8_t*)p,(uint8_t*)p+n);
+     packets.push_back(item);++sc->sc_txmcuq.mq_prod;
+@@ -145,7 +152,8 @@
+ void ieee80211_set_link_state(ieee80211com*,int){}
+ void ieee80211_node_cleanup(ieee80211com*,void*){}
+ void clear(){
+-    packets.clear();logs.clear();fail_cmd=fw_fail_cmd=0;error_value=35;
++    packets.clear();logs.clear();checkpoints.clear();
++    fail_cmd=fw_fail_cmd=skip_activation=0;error_value=35;
+     probe_no=fail_probe=send_fail_probe=empty_probe=0;
+     frees=scans=legacy_calls=wait_calls=send_calls=0;skip_cap=skip_reg=false;
+     mmio_chipid=reply_val=0x7902;reply_reg=MT_HW_CHIPID;reply.length=512;
+@@ -154,6 +162,9 @@
+     assert(packets.size()==expected.size());size_t i=0;
+     for(auto cmd:expected)assert(packets[i++].cmd==cmd);
+ }
++void samples(std::initializer_list<checkpoint> expected){
++    assert(checkpoints==std::vector<checkpoint>(expected));
++}
+ '''
+ old_function = function(baseline, "mt7921_mcu_uni_add_dev").replace(
+     "mt7921_mcu_uni_add_dev(", "baseline_add_dev(", 1)
+@@ -203,7 +214,7 @@
+     sequence({dev,bss});assert(legacy_calls==2 && probe_no==0);
+     // The actual request builders remain byte-identical to 0011.
+     int compared=0;
+-    for(int chip:{7902,7921,7922})for(int enabled:{0,1})for(int diag:{0,1,2})for(int priv:{0,1}){
++    for(int chip:{7902,7921,7922})for(int enabled:{0,1})for(int diag:{0,1,2,3})for(int priv:{0,1}){
+         sc.sc_hwtype=chip;sc.sc_mcu_diag=diag;sc.sc_ic.ic_myaddr[0]=priv?0xaa:0;
+         clear();assert(baseline_add_dev(&sc,&vif,&node,enabled)==0);auto reference=packets;
+         clear();assert(mt7921_mcu_uni_add_dev(&sc,&vif,&node,enabled)==0);
+@@ -211,6 +222,7 @@
+             if(p.cmd!=cap && p.cmd!=MCU_CE_QUERY_REG_READ)actual.push_back(p);
+         assert(actual.size()==reference.size());
+         for(size_t i=0;i<actual.size();i++)assert(actual[i].cmd==reference[i].cmd && actual[i].bytes==reference[i].bytes);
++        if(chip!=7902 || diag!=3 || !enabled)assert(checkpoints.empty());
+         ++compared;
+     }
+     // Actual scan entry checks liveness before submitting/scanning state.
+@@ -247,32 +259,61 @@
+     sc.sc_ic.ic_if.if_flags=IFF_RUNNING;sc.sc_flags=0;sc.sc_ic.ic_state=0;
+     clear();fail_probe=1;assert(mwx_scan(&sc)==35);assert(scans==0 && sc.sc_flags==0);
+     clear();assert(mwx_scan(&sc)==0);assert(scans==1);
++    // Mode 3 sends DEV and BSS consecutively and samples both results.
++    sc.sc_mcu_diag=3;
++    clear();assert(mt7921_mcu_uni_add_dev(&sc,&vif,&node,1)==0);
++    sequence({reg,dev,bss,reg});assert(frees==2);
++    samples({{"pre-dev",0,1},{"dev-result",0,2},{"bss-result",0,3}});
++    clear();fail_probe=1;assert(mt7921_mcu_uni_add_dev(&sc,&vif,&node,1)==35);
++    sequence({reg});assert(checkpoints.empty());
++    clear();fail_cmd=dev;assert(mt7921_mcu_uni_add_dev(&sc,&vif,&node,1)==35);
++    sequence({reg,dev});samples({{"pre-dev",0,1},{"dev-result",35,2}});
++    clear();fail_cmd=bss;assert(mt7921_mcu_uni_add_dev(&sc,&vif,&node,1)==35);
++    sequence({reg,dev,bss});samples({{"pre-dev",0,1},{"dev-result",0,2},{"bss-result",35,3}});
++    clear();fw_fail_cmd=bss;assert(mt7921_mcu_uni_add_dev(&sc,&vif,&node,1)==EIO);
++    sequence({reg,dev,bss});samples({{"pre-dev",0,1},{"dev-result",0,2},{"bss-result",EIO,3}});
++    clear();fail_probe=2;assert(mt7921_mcu_uni_add_dev(&sc,&vif,&node,1)==35);
++    sequence({reg,dev,bss,reg});samples({{"pre-dev",0,1},{"dev-result",0,2},{"bss-result",0,3}});
++    for(auto skip:{dev,bss}){
++        clear();skip_activation=skip;assert(mt7921_mcu_uni_add_dev(&sc,&vif,&node,1)==EINVAL);
++        assert(packets.empty() && checkpoints.empty());
++    }
++    clear();assert(mt7921_mcu_uni_add_dev(&sc,&vif,&node,0)==0);
++    sequence({bss,dev});assert(checkpoints.empty());
++    sc.sc_flags=0;sc.sc_ic.ic_state=0;
++    clear();assert(mwx_mcu_diag_probe(&sc,"after-rx-setup")==0);
++    assert(mwx_scan(&sc)==0 && scans==1 && packets.empty() && checkpoints.empty());
+     // Payload dump is bounded and rejects invalid null input.
+     sc.sc_mcu_diag=1;uint8_t large[1000]{};
+     clear();assert(mwx_mcu_diag_send_wait(&sc,"large",dev,large,sizeof(large))==0);
+     assert(logs[0].substr(logs[0].find("payload=")+8).size()==129); // 128 hex chars + newline
+     clear();assert(mwx_mcu_diag_send_wait(&sc,"bad",dev,nullptr,1)==EINVAL);assert(packets.empty());
+-    assert(compared==36);
+-    puts("PASS: capability/register phase probes, failures/status, reply ownership, 36 baseline payload comparisons, register identity/query bit, scan gating and bounded dumps");
++    assert(compared==48);
++    puts("PASS: mode 1/2 probes, consecutive mode 3 DEV/BSS, failure samples and skip guard, 48 payload comparisons, register identity, scan gating and bounded dumps");
+ }
+ ''')
+ out = root / "build/mt7902-mcu-phase-diagnostics" / datetime.now().strftime("%Y%m%d-%H%M%S-%f")
+ out.mkdir(parents=True, exist_ok=False)
+-cpp, binary = out / "mcu-phase-check.cpp", out / "mcu-phase-check"
++cpp, obj, binary = (out / name for name in
++                    ("mcu-phase-check.cpp", "mcu-phase-check.o", "mcu-phase-check"))
+ cpp.write_text("\n".join(parts))
+-cmd = ["clang++", "-std=c++14", "-Wno-macro-redefined", "-fsanitize=address,undefined",
+-       str(cpp), "-o", str(binary)]
+-compiled = subprocess.run(cmd, capture_output=True, text=True)
+-(out / "compile.log").write_text(compiled.stdout + compiled.stderr)
+-if compiled.returncode:
+-    raise SystemExit(compiled.stderr)
++commands = [
++    ["clang++", "-std=c++14", "-Wno-macro-redefined", "-fsanitize=address,undefined",
++     "-c", str(cpp), "-o", str(obj)],
++    ["clang++", "-fsanitize=address,undefined", str(obj), "-o", str(binary)],
++]
++for label, cmd in zip(("compile", "link"), commands):
++    result = subprocess.run(cmd, capture_output=True, text=True)
++    (out / f"{label}.log").write_text(result.stdout + result.stderr)
++    if result.returncode:
++        raise SystemExit(result.stderr)
+ ran = subprocess.run([str(binary)], capture_output=True, text=True)
+ (out / "result.log").write_text(ran.stdout + ran.stderr)
+ (out / "inputs.json").write_text(json.dumps({
+     "source_sha256": hashlib.sha256(source.encode()).hexdigest(),
+     "baseline_file": str(baseline_path),
+     "baseline_sha256": hashlib.sha256(baseline.encode()).hexdigest(),
+-    "compile_command": cmd, "exit_code": ran.returncode,
++    "build_commands": commands, "exit_code": ran.returncode,
+ }, indent=2) + "\n")
+ print(ran.stdout, end="")
+ print("Retained:", out)
+diff --git a/tests/mt7902/test-mcu-timeout-snapshot.py b/tests/mt7902/test-mcu-timeout-snapshot.py
+--- a/tests/mt7902/test-mcu-timeout-snapshot.py
++++ b/tests/mt7902/test-mcu-timeout-snapshot.py
+@@ -1,4 +1,4 @@
+-"""Exercise the actual 0013 timeout snapshot and wait-hook ordering.
++"""Exercise actual DMA samples, timeout snapshots and host hook ordering.
+ 
+ The mock MMIO has no write API: a mutating diagnostic cannot link. Generated
+ sources, object, executable and sanitizer logs remain in a fresh directory.
+@@ -24,6 +24,28 @@
+     body = function(name, "int")
+     assert body.index("mwx_mcu_diag_snapshot(sc,") < body.index("mwx_reset(sc);")
+ 
++attach = function("mwx_attach", "bool")
++assert attach.index('PE_parse_boot_argn("mtk7902mcudiag"') < attach.index("mwx_dma_alloc(sc)")
++assert "mwx_dma_enable(sc);" in function("mwx_dma_alloc", "int")
++assert "mwx_dma_enable(sc);" in function("mwx_dma_reset", "int")
++enable = function("mwx_dma_enable", "void")
++assert enable.index("MT_WFDMA0_GLO_CFG_TX_DMA_EN") < enable.index("MT_WFDMA_DUMMY_CR")
++assert enable.index("MT_WFDMA_DUMMY_CR") < enable.index('mwx_mcu_diag_activation_sample(sc, "dma-enable"')
++
++for name, result, operation in (
++    ("mwx_dma_disable", "int", "mwx_clear(sc, MT_WFDMA0_GLO_CFG"),
++    ("mwx_pci_flr", "int", "dev->saveDeviceState()"),
++    ("mwx_mcu_fw_pmctrl", "int", "mwx_write(sc, MT_CONN_ON_LPCTL"),
++    ("mwx_mcu_drv_pmctrl", "int", "mwx_write(sc, MT_CONN_ON_LPCTL"),
++    ("mwx_wfsys_reset", "int", "mwx_clear(sc, MT_WFSYS_SW_RST_B"),
++    ("mt7921_mcu_init", "int", "mwx_write(sc, MT_TOP_LPCR_HOST_BAND0"),
++    ("mwx_mcu_set_deep_sleep", "int", "mwx_mcu_send_msg(sc,"),
++    ("MtkMwx::suspend", "void", "mwx_stop(ifp)"),
++    ("MtkMwx::resume", "void", "mwx_mcu_fw_pmctrl(sc)"),
++):
++    body = function(name, result)
++    assert body.index("mwx_mcu_diag_host_change(sc,") < body.index(operation)
++
+ pre = r'''
+ #include <cassert>
+ #include <cstdint>
+@@ -40,6 +62,7 @@
+ #define MT_WFDMA0_HOST_INT_STA 0xd4200
+ #define MT_WFDMA0_HOST_INT_ENA 0xd4204
+ #define MT_WFDMA0_GLO_CFG 0xd4208
++#define MT_WFDMA_DUMMY_CR 0x54000120
+ #define MT_CONN_ON_LPCTL 0x7c060010
+ #define MT_MCU_CMD 0xd41f0
+ #define MT_DMA_CPU_IDX 8
+@@ -54,7 +77,8 @@
+ };
+ struct mwx_softc {
+     int sc_hwtype,sc_mcu_diag,sc_suspended;
+-    uint32_t sc_mcu_diag_snapshots,sc_intr_mask,sc_rx_pkt_event;
++    uint32_t sc_mcu_diag_snapshots,sc_mcu_diag_samples,sc_mcu_diag_host_changes;
++    uint32_t sc_intr_mask,sc_rx_pkt_event;
+     mwx_queue sc_rxfwdlq,sc_txmcuq;
+     struct {mbuf *mcu_m;uint32_t mcu_cmd,mcu_int;uint8_t mcu_done;}sc_mcu_wait[16];
+ };
+@@ -86,6 +110,7 @@
+     sc.sc_txmcuq={0x300,39,39,256,nullptr,nullptr};
+     mmio={{MT_WFDMA0_HOST_INT_STA,1},{MT_WFDMA0_HOST_INT_ENA,0x55},
+           {MT_WFDMA0_GLO_CFG,5},{MT_CONN_ON_LPCTL,0},{MT_MCU_CMD,0},
++          {MT_WFDMA_DUMMY_CR,2},
+           {0x508,12},{0x50c,13},{0x308,39},{0x30c,39}};
+     clear();mwx_mcu_diag_snapshot(&sc,"first");
+     assert(sc.sc_mcu_diag_snapshots==1 && reads.size()==9 && logs.size()==3);
+@@ -102,11 +127,17 @@
+     clear();mwx_mcu_diag_snapshot(&sc,"null-desc");assert(logs.size()==2);
+     assert(sc.sc_mcu_diag_snapshots==4);
+     clear();mwx_mcu_diag_snapshot(&sc,"budget");assert(reads.empty() && logs.empty());
+-    for(int chip:{7902,7921,7922})for(int mode:{0,1,2})for(int suspended:{0,1}){
++    for(int chip:{7902,7921,7922})for(int mode:{0,1,2,3})for(int suspended:{0,1}){
+         sc.sc_mcu_diag_snapshots=0;sc.sc_hwtype=chip;sc.sc_mcu_diag=mode;
+         sc.sc_suspended=suspended;clear();mwx_mcu_diag_snapshot(&sc,"gates");
+-        bool enabled=chip==7902 && mode==2 && !suspended;
++        bool enabled=chip==7902 && (mode==2 || mode==3) && !suspended;
+         assert(reads.empty()!=enabled);
++        clear();sc.sc_mcu_diag_samples=sc.sc_mcu_diag_host_changes=0;
++        mwx_mcu_diag_host_change(&sc,"test-transition");
++        assert(sc.sc_mcu_diag_host_changes==(chip==7902 && mode==3));
++        assert(reads.empty());
++        clear();mwx_mcu_diag_activation_sample(&sc,"test-sample",0);
++        assert(reads.empty()!=(chip==7902 && mode==3 && !suspended));
+     }
+     sc.sc_hwtype=7902;sc.sc_mcu_diag=2;sc.sc_suspended=0;
+     sc.sc_mcu_diag_snapshots=0;sc.sc_rxfwdlq.mq_desc=desc;
+@@ -123,6 +154,35 @@
+         assert(logs[0].find("0013 timeout snapshot")!=std::string::npos);
+         assert(response==nullptr);
+     }
++    sc.sc_mcu_diag=3;sc.sc_mcu_diag_samples=0;sc.sc_mcu_diag_host_changes=1;
++    mmio[0x50c]=13;
++    clear();mwx_mcu_diag_activation_sample(&sc,"dma-enable",0);
++    const std::vector<uint32_t> expected_reads = {
++        MT_WFDMA0_GLO_CFG, MT_CONN_ON_LPCTL, MT_WFDMA_DUMMY_CR,
++        MT_WFDMA0_HOST_INT_STA, MT_WFDMA0_HOST_INT_ENA,
++        0x308, 0x30c, 0x508, 0x50c,
++    };
++    assert(reads==expected_reads && logs.size()==1);
++    assert(logs[0].find("host=1 glo=0x00000005 own=0x00000000 dummy=0x00000002")!=std::string::npos);
++    assert(logs[0].find("tx=39/39 event=12/13 cons=0 events=13")!=std::string::npos);
++    clear();mwx_mcu_diag_host_change(&sc,"dma-disable-force");
++    assert(reads.empty() && logs[0].find("transition #2 dma-disable-force")!=std::string::npos);
++    mmio[MT_WFDMA0_GLO_CFG]=0x5030b870;
++    clear();mwx_mcu_diag_activation_sample(&sc,"dev-result",0);
++    assert(logs[0].find("host=2 glo=0x5030b870")!=std::string::npos);
++    sc.sc_mcu_diag_host_changes=32;sc.sc_mcu_diag_samples=16;
++    clear();mwx_mcu_diag_host_change(&sc,"late-transition");
++    mwx_mcu_diag_activation_sample(&sc,"bss-result",35);
++    assert(sc.sc_mcu_diag_host_changes==33 && reads.empty() && logs.empty());
++    for(int which:{0,1}){
++        sc.sc_mcu_diag_snapshots=0;clear();
++        int rv=which?mwx_mcu_wait_resp_msg(&sc,0x500c0,1,nullptr):
++            mwx_mcu_wait_resp_int(&sc,0x20002,1,nullptr);
++        assert(rv==35 && resets==1 && reads.size()==12 && logs.size()==5 && logs.back()=="RESET");
++        assert(logs[0].find("glo=0x5030b870")!=std::string::npos);
++        assert(logs[2].find("host=33 dummy=0x00000002")!=std::string::npos);
++    }
++    sc.sc_mcu_diag=2;
+     // Normal replies and old mode do not acquire diagnostic state.
+     mbuf reply;sc.sc_mcu_wait[1].mcu_done=1;sc.sc_mcu_wait[1].mcu_m=&reply;
+     sc.sc_mcu_wait[1].mcu_int=123;uint32_t value=0;clear();
+@@ -135,13 +195,15 @@
+     sc.sc_mcu_diag=1;sc.sc_mcu_diag_snapshots=0;clear();
+     assert(mwx_mcu_wait_resp_int(&sc,0x20001,1,nullptr)==35);
+     assert(reads.size()==2 && logs.size()==1 && logs[0]=="RESET");
+-    puts("PASS: actual snapshot and both wait timeouts, bounds/gates/four-dump cap, read-only MMIO, reply ownership and snapshot-before-reset ordering");
++    puts("PASS: bounded read-only mode 3 samples, host transition hooks, original timeout budgets, both pre-recovery wait paths and reply ownership");
+ }
+ '''
+ out = root / "build/mt7902-timeout-snapshot" / datetime.now().strftime("%Y%m%d-%H%M%S-%f")
+ out.mkdir(parents=True, exist_ok=False)
+ cpp, obj, exe = out / "snapshot.cpp", out / "snapshot.o", out / "snapshot"
+-cpp.write_text(pre + function("mwx_mcu_diag_snapshot", "static void") +
++cpp.write_text(pre + function("mwx_mcu_diag_host_change", "static void") +
++               function("mwx_mcu_diag_activation_sample", "static void") +
++               function("mwx_mcu_diag_snapshot", "static void") +
+                function("mwx_mcu_wait_resp_int", "int") +
+                function("mwx_mcu_wait_resp_msg", "int") + main)
+ commands = [
