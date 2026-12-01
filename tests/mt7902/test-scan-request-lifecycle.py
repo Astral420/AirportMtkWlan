@@ -44,7 +44,10 @@ void task_add(void*,int*){++scheduled;}
 int mwx_mcu_set_deep_sleep(mwx_softc*,int){return 0;}
 int mt7921_mcu_set_associated_bss(mwx_softc*,int){return 0;}
 int mt7921_mac_sta_update(mwx_softc*,ieee80211_node*,int,int){return 0;}
-int mt7921_set_channel(mwx_softc*){return 0;}
+struct mwx_diag24_channel { uint8_t control, center, bw, band; };
+uint64_t mwx_diag24_select(mwx_softc*, ieee80211_node*){return 0;}
+void mwx_diag24_switch(mwx_softc*, uint64_t, mwx_diag24_channel, int){}
+int mt7921_set_channel(mwx_softc*, mwx_diag24_channel* = nullptr, uint64_t = 0){return 0;}
 int mt7921_mcu_hw_scan_cancel(mwx_softc*){return 0;}
 int mt7921_mcu_set_chan_info(mwx_softc*,int){return 0;}
 void mt7921_mac_set_timing(mwx_softc*){}

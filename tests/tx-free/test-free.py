@@ -2,13 +2,14 @@ from pathlib import Path
 import subprocess,sys,tempfile
 b=Path(__file__).resolve().parent
 src=Path(sys.argv[1]) if len(sys.argv)>1 else b.parents[1]/'SimpleMtkWlan/hal_mwx/MtkMwx.cpp'
-s=src.read_text();f=s[s.index('void\nmwx_mac_tx_free('):s.index('\nint\nmt7921_set_channel(')]
+s=src.read_text();start=s.index('void\nmwx_mac_tx_free(');f=s[start:s.index('\n}\n',start)+2];f=f.replace('const struct mwx_diag21_irq &irq)', 'const struct mwx_diag21_irq &irq = {})')
 pre=r'''
 #include <cassert>
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
 #include <cstdio>
+struct mwx_diag21_irq {};
 struct mbuf {unsigned char* raw;size_t len,off;};
 struct mwx_txwi {int mt_busy;};
 struct mwx_softc {int sc_txq;struct {int mt_count;mwx_txwi mt_data[16];}sc_txwi;};

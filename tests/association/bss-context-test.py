@@ -4,7 +4,7 @@ base=Path(__file__).resolve().parents[2]
 source=(base/'SimpleMtkWlan/hal_mwx/MtkMwx.cpp').read_text()
 wire=(base/'SimpleMtkWlan/hal_mwx/if_mwxreg.h').read_text()
 a=source.index('int\nmt7921_mcu_set_associated_bss(');fn=source[a:source.index('\n}\n',a)+3]
-struct=re.search(r'struct mt76_connac_bss_basic_tlv \{.*?\} __packed;',wire,re.S).group()
+struct='\n'.join(re.search(r'struct ' + name + r' \{.*?\} __packed;',wire,re.S).group() for name in ('mt76_connac_bss_basic_tlv', 'bss_info_uni_bss_color', 'bss_info_uni_he'))
 code=r'''
 #include <cstdint>
 #include <cstring>
@@ -33,11 +33,24 @@ code=r'''
 #define htole16(x) (x)
 #define htole32(x) (x)
 struct ieee80211_channel { int ic_freq; int width; };
-struct ieee80211_node { ieee80211_channel *ni_chan; uint8_t ni_bssid[6]; uint16_t ni_intval; uint8_t ni_dtimperiod; uint32_t ni_flags = 0; };
+struct ieee80211_node { ieee80211_channel *ni_chan; uint8_t ni_bssid[6]; uint16_t ni_intval; uint8_t ni_dtimperiod; uint32_t ni_flags = 0; uint32_t ni_he_oper_params = 0; };
+#define IEEE80211_NODE_HE 0x200000
+#define IEEE80211_HE_OPERATION_DFLT_PE_DURATION_MASK 0x00000007
+#define IEEE80211_HE_OPERATION_RTS_THRESHOLD_MASK 0x00003ff0
+#define IEEE80211_HE_OPERATION_RTS_THRESHOLD_OFFSET 4
+#define IEEE80211_HE_OPERATION_BSS_COLOR_MASK 0x3f000000
+#define IEEE80211_HE_OPERATION_BSS_COLOR_OFFSET 24
+#define IEEE80211_HE_OPERATION_BSS_COLOR_DISABLED 0x80000000
+#define UNI_BSS_INFO_HE_BASIC 5
+#define UNI_BSS_INFO_BSS_COLOR 4
+#define CMD_HE_MCS_BW80 0
+#define CMD_HE_MCS_BW160 1
+#define CMD_HE_MCS_BW8080 2
+#define CMD_HE_MCS_BW_NUM 3
 #define IEEE80211_NODE_HT 0x0400
 #define IEEE80211_NODE_VHT 0x2000
 #define CMD_CBW_80MHZ 2
-struct ieee80211com { int ic_opmode; ieee80211_node *ic_bss; };
+struct ieee80211com { int ic_opmode; ieee80211_node *ic_bss; struct {uint16_t tx_mcs_80,tx_mcs_160,tx_mcs_80p80;} ic_he_mcs_nss_supp; };
 struct mwx_vif { uint8_t idx,omac_idx,band_idx,wmm_idx; struct {uint16_t wcid;} vif_mn; };
 struct mwx_softc { ieee80211com sc_ic; mwx_vif sc_vif; struct {uint8_t num_streams,antenna_mask;} sc_capa; };
 int ieee80211_mhz2ieee(int f,int) {return f==2484?14:f<3000?(f-2407)/5:(f-5000)/5;}

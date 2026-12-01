@@ -16,7 +16,7 @@ def function(text, name):
     start = text.index('\n' + name + '(') + 1
     end = text.index('\n}', start) + 2
     return text[start:end]
-chan = 'int\n' + function(source, 'mt7921_mcu_set_chan_info')
+chan = ('int\n' + function(source, 'mt7921_mcu_set_chan_info')).replace('mwx_diag24_channel *observed)', 'mwx_diag24_channel *observed = nullptr)')
 freq = 'unsigned int\n' + function((root / 'mtk80211/openbsd/net80211/ieee80211.c').read_text(), 'ieee80211_mhz2ieee')
 start = regs.index('struct mt76_connac_hw_scan_done {')
 event_struct = regs[start:regs.index('} __packed;', start) + len('} __packed;')]
@@ -45,6 +45,7 @@ using u_int = unsigned int;
 #define IOLog(...) ((void)0)
 static int log_calls;
 #define MWX_DEV_LOG(...) (++log_calls)
+struct mwx_diag24_channel { uint8_t control, center, bw, band; };
 struct ieee80211_channel { unsigned int ic_freq, ic_flags; };
 struct ieee80211_node { ieee80211_channel *ni_chan; };
 struct ieee80211com { int ic_opmode, ic_state; ieee80211_node *ic_bss; ieee80211_channel *ic_ibss_chan; };

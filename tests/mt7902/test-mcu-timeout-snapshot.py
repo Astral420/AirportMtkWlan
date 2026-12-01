@@ -144,6 +144,9 @@ pre = r'''
 #include <string>
 #include <vector>
 #include <unordered_map>
+using IOReturn = int;
+#define MT_PACKET_ID_MASK 0x7f
+#define MT_PACKET_ID_FIRST 3
 #define KASSERT(x) assert(x)
 #define nitems(x) (sizeof(x)/sizeof((x)[0]))
 #define SEC_TO_NSEC(x) (x)

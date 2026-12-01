@@ -23,6 +23,8 @@ void taskq_quiesce(void *q) { if(q) events.push_back(2); }
 void timeout_del(void**) {events.push_back(1);}
 void timeout_free(void**) {events.push_back(4);}
 void mwx_stop(ifnet*) {events.push_back(3);}
+void mwx_diag17_invalidate(Soft*, bool) {}
+void mwx_diag17_fini(Soft*) {}
 void pci_intr_disestablish(int,void*) {events.push_back(5);}
 void mwx_write(Soft*,int,int) {events.push_back(6);}
 void mwx_dma_disable(Soft*,int) {events.push_back(6);}
