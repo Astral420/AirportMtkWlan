@@ -9,6 +9,7 @@
 #ifdef AIRPORT_WCL
 #include "../AirportItlwmV2.hpp"
 #include "../AirportItlwmSkywalkInterface.hpp"
+#include "../../SimpleMtkWlan/hal_mwx/MtkMwx.hpp"
 #include <kern/thread_call.h>
 #include <kern/clock.h>
 #include <net80211/ieee80211_node.h>
@@ -103,6 +104,7 @@ void AirportItlwmSkywalkInterface::stopWCL()
     explicit_bzero(&deferredJoin, sizeof(deferredJoin));
     if (fHalService) {
         ieee80211com *ic = fHalService->get80211Controller();
+        mwx_diag24_wcl_end(ic, "wcl-stop", kIOReturnOffline, 0);
         ic->ic_wcl_join_requested = false;
         ic->ic_wcl_scan_requested = false;
         explicit_bzero(ic->ic_psk, sizeof(ic->ic_psk));
@@ -189,11 +191,16 @@ IOReturn AirportItlwmSkywalkInterface::wclCommand(OSObject *, void *a0, void *a1
         case 2: return self->abortWCLJoin();
         case 3: return self->leaveWCLNetwork();
         case 6: return self->copyWCLExtendedBss(a2);
-        case 7:
-            if (!a2 || !self->wclBssValid || !self->wclAssociatedBeacons)
-                return kIOReturnNotReady;
-            memcpy(a2, self->wclBeaconInfo, sizeof(self->wclBeaconInfo));
-            return kIOReturnSuccess;
+        case 7: {
+            const IOReturn result = a2 && self->wclBssValid && self->wclAssociatedBeacons
+                ? kIOReturnSuccess : kIOReturnNotReady;
+            if (result == kIOReturnSuccess)
+                memcpy(a2, self->wclBeaconInfo, sizeof(self->wclBeaconInfo));
+            if (self->fHalService)
+                mwx_diag24_wcl_beacon_info(self->fHalService->get80211Controller(),
+                    result, a2, self->wclBssValid);
+            return result;
+        }
         case 5:
             if (!a2 || !self->wclBssValid)
                 return kIOReturnNotReady;
@@ -573,6 +580,7 @@ IOReturn AirportItlwmSkywalkInterface::startWCLJoin(AirportWCL::JoinRequest &joi
     ic->ic_wcl_scan_requested = false;
     current_authtype_lower = join.lowerAuth;
     current_authtype_upper = join.upperAuth;
+    const auto chanspec = join.channelSpec;
     explicit_bzero(&join, sizeof(join));
     wclBssValid = false;
     joinPending = true;
@@ -580,6 +588,7 @@ IOReturn AirportItlwmSkywalkInterface::startWCLJoin(AirportWCL::JoinRequest &joi
     wclAssociatedBeacons = 0;
     bzero(wclBeaconInfo, sizeof(wclBeaconInfo));
     disassocIsVoluntary = false;
+    mwx_diag24_wcl_begin(ic, chanspec);
     joinTimer->setTimeoutMS(30000);
     if (ic->ic_state == IEEE80211_S_SCAN && ic->ic_wcl_scan_idle) {
         // The stack waits for us between scans (ieee80211_end_scan).
@@ -593,6 +602,7 @@ IOReturn AirportItlwmSkywalkInterface::startWCLJoin(AirportWCL::JoinRequest &joi
         clearWCLPMKSA();
         ic->ic_wcl_enterprise = false;
         explicit_bzero(ic->ic_psk, sizeof(ic->ic_psk));
+        mwx_diag24_wcl_end(ic, "start-error", kIOReturnError, 0);
         return kIOReturnError;
     }
     return kIOReturnSuccess;
@@ -618,6 +628,8 @@ void AirportItlwmSkywalkInterface::finishWCLJoin(uint16_t status, uint16_t reaso
 {
     if (!joinPending)
         return;
+    ieee80211com *ic = fHalService->get80211Controller();
+    mwx_diag24_wcl_end(ic, "complete", driverStatus, reason, status == 0);
     AirportWCL::ConnectionEvent event = {};
     event.status = status;
     event.reason = reason;
@@ -631,7 +643,6 @@ void AirportItlwmSkywalkInterface::finishWCLJoin(uint16_t status, uint16_t reaso
     if (status) {
         portAuthorized = false;
         updateWCLLinkQuality(true);
-        ieee80211com *ic = fHalService->get80211Controller();
         ic->ic_wcl_join_requested = false;
         clearWCLPMKSA();
         ic->ic_wcl_enterprise = false;
@@ -651,6 +662,7 @@ void AirportItlwmSkywalkInterface::wclJoinTimeout(OSObject *owner, IOTimerEventS
 IOReturn AirportItlwmSkywalkInterface::leaveWCLNetwork()
 {
     ieee80211com *ic = fHalService->get80211Controller();
+    mwx_diag24_wcl_end(ic, "leave", kIOReturnSuccess, 0);
     portAuthorized = false;
     updateWCLLinkQuality(true);
     joinPending = false;
@@ -733,6 +745,7 @@ void AirportItlwmSkywalkInterface::handleWCLEvent(int code, void *data)
             if (!ready) {
                 finishWCLScan(ic->ic_wcl_mac_reconfig ? kIOReturnAborted : kIOReturnOffline);
                 finishWCLJoin(1, 0, kIOReturnOffline);
+                mwx_diag24_wcl_end(ic, "driver-stopped", kIOReturnOffline, 0);
                 portAuthorized = false;
                 updateWCLLinkQuality(true);
                 ic->ic_wcl_join_requested = false;
@@ -778,6 +791,7 @@ void AirportItlwmSkywalkInterface::handleWCLEvent(int code, void *data)
                 memcpy(wclBeaconInfo + 4, beacon->frame, length);
                 ++wclAssociatedBeacons;
                 ++wclLqmBeacons;
+                mwx_diag24_wcl_beacon(ic, beacon->frame, beacon->frame_length, true);
                 // WCL has no legacy LQMData instance at createLQMData().
                 // Send the snapshot consumed by WCL instead of legacy 227/229.
                 if (portAuthorized && (wclLqmBeacons % 8 == 0)) {
@@ -801,6 +815,8 @@ void AirportItlwmSkywalkInterface::handleWCLEvent(int code, void *data)
 #endif
                     updateWCLLinkQuality();
                 }
+            } else {
+                mwx_diag24_wcl_beacon(ic, beacon->frame, beacon->frame_length, false);
             }
             if (scanPending || joinPending || ic->ic_state == IEEE80211_S_SCAN ||
                 (portAuthorized && IEEE80211_ADDR_EQ(beacon->node->ni_bssid, joinBSSID)))
@@ -818,6 +834,7 @@ void AirportItlwmSkywalkInterface::handleWCLEvent(int code, void *data)
                 link.reason = 255;
                 wclLinkIndicated = true;
                 instance->postMessage(this, AirportWCL::LinkStatus, &link, sizeof(link), true);
+                mwx_diag24_wcl_first_beacon(ic, beacon->frame, beacon->frame_length);
                 instance->postMessage(this, AirportWCL::FirstBeacon, &event, sizeof(event), true);
                 if (portAuthorized)
                     finishWCLJoin(0, 0, kIOReturnSuccess);

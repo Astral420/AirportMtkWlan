@@ -1,0 +1,604 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Codex <codex@openai.com>
+Date: Sat, 14 Nov 2026 02:22:11 +0800
+Subject: [PATCH 0012] mwx: trace MT7902 MCU phases and stop on Darwin errors
+
+Run N confirms command progress still stops when EDCA and RX-filter setup
+are both omitted. BSS activation replies, while later scan commands remain
+unfetched and scan-free BSS deactivation can time out. The initial trigger
+is unproven.
+
+Add opt-in mtk7902mcudiag=1 probes using the existing GET_NIC_CAPAB query
+around device/BSS setup, after RX setup and before scan submission. Log
+actual device/BSS payloads and distinguish host errors from firmware status.
+The query reply is freed without changing MAC addresses or parsed capabilities.
+These probes affect timing and are diagnostic, not a firmware fix.
+
+Stop the MT7902 device/BSS pair after a positive Darwin error from its first
+command. Preserve other chips and leave probes disabled by default. Keep
+existing firmware blobs, payload builders, reset machinery and RX layout.
+
+Add tests executing the actual helpers and callers under ASan/UBSan,
+including phase failures, status errors, reply ownership, scan gating, and
+24 payload comparisons against retained 0011.
+
+Base: current 0011 source SHA-256 72fe0c202f43dd8018b86fc37161290f9acd9fc05f35694116f18287aeb947a1.
+Generated from retained working-tree snapshots; no commit was created.
+---
+diff --git a/SimpleMtkWlan/hal_mwx/MtkMwx.cpp b/SimpleMtkWlan/hal_mwx/MtkMwx.cpp
+index fdae57ca5a69db67da7796cb86ce021249a69885..21299ba6e4eee4054f2f9d7c4433270353dacb93 100644
+--- a/SimpleMtkWlan/hal_mwx/MtkMwx.cpp
++++ b/SimpleMtkWlan/hal_mwx/MtkMwx.cpp
+@@ -610,6 +610,7 @@
+ #define	MWX_SKIP_CMD_MAX		16
+ 	uint32_t		sc_skip_cmd[MWX_SKIP_CMD_MAX];
+ 	int			sc_n_skip_cmd;
++	int			sc_mcu_diag;	/* opt-in MT7902 phase probes */
+ 
+ 	/* phy / hw */
+ 	struct mwx_hw_capa	sc_capa;
+@@ -815,6 +816,9 @@
+ int	mwx_mcu_send_msg(struct mwx_softc *, uint32_t, void *, size_t, int *);
+ int	mwx_mcu_send_wait(struct mwx_softc *, uint32_t, void *, size_t);
+ int	mwx_mcu_send_mbuf_wait(struct mwx_softc *, uint32_t, struct mbuf *);
++static int mwx_mcu_diag_probe(struct mwx_softc *, const char *);
++static int mwx_mcu_diag_send_wait(struct mwx_softc *, const char *,
++	    uint32_t, void *, size_t);
+ void	mwx_mcu_rx_event(struct mwx_softc *, struct mbuf *);
+ int	mwx_mcu_wait_resp_int(struct mwx_softc *, uint32_t, int, uint32_t *);
+ int	mwx_mcu_wait_resp_msg(struct mwx_softc *, uint32_t, int,
+@@ -1193,6 +1197,10 @@
+ 		MWX_DEV_LOG(sc, "init rxfilter set 0x%08x\n", sc->sc_rxfilter);
+ 	}
+ 
++	rv = mwx_mcu_diag_probe(sc, "after-rx-setup");
++	if (rv != 0)
++		return rv;
++
+ 	if (sc->sc_hwtype == MWX_HW_MT7902) {
+ 		/*
+ 		 * Initial tuning is an experiment, not a proven scan-wedge fix.
+@@ -1573,6 +1581,10 @@
+ 			return rv;
+ 		}
+ 	}
++
++	rv = mwx_mcu_diag_probe(sc, "before-scan");
++	if (rv != 0)
++		return rv;
+ 
+ 	if (sc->sc_hwtype == MWX_HW_MT7902)
+ 		IOLog("SimpleMtkWlan-mwx: 0010 scan submit begin state=%d\n",
+@@ -2817,6 +2829,13 @@
+ 				p = end;
+ 			}
+ 		}
++	}
++
++	if (sc->sc_hwtype == MWX_HW_MT7902) {
++		PE_parse_boot_argn("mtk7902mcudiag", &sc->sc_mcu_diag,
++		    sizeof(sc->sc_mcu_diag));
++		MWX_DEV_LOG(sc, "0012 MCU phase diagnostics enabled=%d\n",
++		    sc->sc_mcu_diag != 0);
+ 	}
+ 
+ 	ic->ic_phytype = IEEE80211_T_OFDM;	/* not only, but not used */
+@@ -4289,6 +4308,87 @@
+ 	if (rv != 0)
+ 		return rv;
+ 	return mwx_mcu_wait_resp_int(sc, cmd, seq, NULL);
++}
++
++/*
++ * Run N still stalled with EDCA and RX-filter setup both omitted. Use the
++ * already-supported, read-only capability query to locate the first phase
++ * that loses command progress. Never re-parse its MAC/capabilities here.
++ * These probes change command ordering/timing and are diagnostic only.
++ */
++static int
++mwx_mcu_diag_probe(struct mwx_softc *sc, const char *phase)
++{
++	struct mbuf *reply = NULL;
++	int rv, seq = 0;
++	size_t reply_len = 0;
++
++	if (sc->sc_hwtype != MWX_HW_MT7902 || !sc->sc_mcu_diag)
++		return 0;
++	if (mwx_mcu_cmd_skipped(sc, MCU_CE_CMD_GET_NIC_CAPAB)) {
++		MWX_DEV_LOG(sc, "0012 probe %s blocked: capability query skipped\n",
++		    phase);
++		return EINVAL;
++	}
++	MWX_DEV_LOG(sc,
++	    "0012 probe %s begin tx=%u/%u event=%u/%u cons=%u events=%u\n",
++	    phase, sc->sc_txmcuq.mq_prod,
++	    mwx_read(sc, sc->sc_txmcuq.mq_regbase + MT_DMA_DMA_IDX),
++	    mwx_read(sc, sc->sc_rxfwdlq.mq_regbase + MT_DMA_CPU_IDX),
++	    mwx_read(sc, sc->sc_rxfwdlq.mq_regbase + MT_DMA_DMA_IDX),
++	    sc->sc_rxfwdlq.mq_cons, sc->sc_rx_pkt_event);
++	rv = mwx_mcu_send_msg(sc, MCU_CE_CMD_GET_NIC_CAPAB, NULL, 0, &seq);
++	if (rv == 0)
++		rv = mwx_mcu_wait_resp_msg(sc, MCU_CE_CMD_GET_NIC_CAPAB,
++		    seq, &reply);
++	if (reply != NULL) {
++		reply_len = mbuf_len(reply);
++		/* A capability reply starts with the four-byte TLV-count header. */
++		if (rv == 0 && reply_len < 2 * sizeof(uint16_t))
++			rv = EINVAL;
++		m_freem(reply);
++	} else if (rv == 0) {
++		rv = ENOENT;
++	}
++	MWX_DEV_LOG(sc,
++	    "0012 probe %s end rv=%d seq=%d reply_len=%zu tx=%u/%u events=%u\n",
++	    phase, rv, seq, reply_len, sc->sc_txmcuq.mq_prod,
++	    mwx_read(sc, sc->sc_txmcuq.mq_regbase + MT_DMA_DMA_IDX),
++	    sc->sc_rx_pkt_event);
++	return rv;
++}
++
++/* Expose actual request bytes and firmware status at the device/BSS boundary. */
++static int
++mwx_mcu_diag_send_wait(struct mwx_softc *sc, const char *phase,
++    uint32_t cmd, void *data, size_t len)
++{
++	uint32_t fw_status = UINT32_MAX;
++	char payload[129] = { 0 };
++	size_t i, n;
++	int rv, seq = 0;
++
++	if (sc->sc_hwtype != MWX_HW_MT7902 || !sc->sc_mcu_diag)
++		return mwx_mcu_send_wait(sc, cmd, data, len);
++	if (len != 0 && data == NULL)
++		return EINVAL;
++	n = len < (sizeof(payload) - 1) / 2 ?
++	    len : (sizeof(payload) - 1) / 2;
++	for (i = 0; i < n; i++)
++		snprintf(payload + 2 * i, 3, "%02x", ((uint8_t *)data)[i]);
++	MWX_DEV_LOG(sc,
++	    "0012 command %s cmd=0x%08x len=%zu payload=%s\n",
++	    phase, cmd, len, payload);
++	rv = mwx_mcu_send_msg(sc, cmd, data, len, &seq);
++	if (rv == 0)
++		rv = mwx_mcu_wait_resp_int(sc, cmd, seq, &fw_status);
++	MWX_DEV_LOG(sc,
++	    "0012 command %s end rv=%d fw_status=0x%08x seq=%d tx=%u/%u\n",
++	    phase, rv, fw_status, seq, sc->sc_txmcuq.mq_prod,
++	    mwx_read(sc, sc->sc_txmcuq.mq_regbase + MT_DMA_DMA_IDX));
++	if (rv != 0)
++		return rv;
++	return fw_status == 0 ? 0 : EIO;
+ }
+ 
+ void
+@@ -6495,8 +6595,19 @@
+ 	}
+ 
+ printf("%s: %s cmd %x mvif idx %d omac %d band %d wmm %d\n", DEVNAME(sc), __func__, cmd, mvif->idx, mvif->omac_idx, mvif->band_idx, mvif->wmm_idx);
+-	rv = mwx_mcu_send_wait(sc, cmd, data, len);
+-	if (rv < 0)
++	rv = mwx_mcu_diag_probe(sc, enable ? "before-dev-enable" :
++	    "before-bss-disable");
++	if (rv != 0)
++		return rv;
++	rv = mwx_mcu_diag_send_wait(sc, enable ? "dev-enable" : "bss-disable",
++	    cmd, data, len);
++	/* Darwin wait failures are positive. Do not send the second command
++	 * after the first has timed out on MT7902. Preserve the other chips. */
++	if (rv < 0 || (sc->sc_hwtype == MWX_HW_MT7902 && rv != 0))
++		return rv;
++	rv = mwx_mcu_diag_probe(sc, enable ? "after-dev-enable" :
++	    "after-bss-disable");
++	if (rv != 0)
+ 		return rv;
+ 
+ 	if (enable) {
+@@ -6510,7 +6621,12 @@
+ 	}
+ 
+ printf("%s: %s cmd %x wcid %d\n", DEVNAME(sc), __func__, cmd, mn->wcid);
+-	return mwx_mcu_send_wait(sc, cmd, data, len);
++	rv = mwx_mcu_diag_send_wait(sc, enable ? "bss-enable" : "dev-disable",
++	    cmd, data, len);
++	if (rv != 0)
++		return rv;
++	return mwx_mcu_diag_probe(sc, enable ? "after-bss-enable" :
++	    "after-dev-disable");
+ }
+ 
+ int
+diff --git a/tests/mt7902/test-mcu-phase-diagnostics.py b/tests/mt7902/test-mcu-phase-diagnostics.py
+new file mode 100644
+index 0000000000000000000000000000000000000000..9a5ac78955eb3d27709078452f289955378cf508
+--- /dev/null
++++ b/tests/mt7902/test-mcu-phase-diagnostics.py
+@@ -0,0 +1,237 @@
++"""Run the actual 0012 MCU helpers/callers with a controlled transport.
++
++Checks phase order, failed-query handling, positive Darwin errors, status errors,
++reply ownership, payload parity with retained 0011, and scan gating. Outputs
++are retained in a fresh directory on every run. No files are deleted.
++"""
++from datetime import datetime
++from pathlib import Path
++import hashlib
++import json
++import subprocess
++
++root = Path(__file__).resolve().parents[2]
++source = (root / "SimpleMtkWlan/hal_mwx/MtkMwx.cpp").read_text()
++baseline_path = root / "tests/mt7902/fixtures/0011-mcu-add-dev.cpp"
++baseline = baseline_path.read_text()
++regs = (root / "SimpleMtkWlan/hal_mwx/if_mwxreg.h").read_text()
++
++
++def function(text, name, result="int"):
++    start = text.index("\n" + name + "(") + 1
++    return result + "\n" + text[start:text.index("\n}", start) + 2]
++
++
++start = regs.index("struct mt76_connac_bss_basic_tlv {")
++bss = regs[start:regs.index("} __packed;", start) + len("} __packed;")]
++pre = r'''
++#include <cstdint>
++#include <cstdio>
++#include <cstdlib>
++#include <cstring>
++#include <cstdarg>
++#include <cassert>
++#include <cerrno>
++#include <vector>
++#include <string>
++#include <initializer_list>
++#define __packed __attribute__((packed))
++#define IEEE80211_ADDR_LEN 6
++#define ETHER_ADDR_LEN 6
++#define IEEE80211_STA_ONLY 1
++#define MWX_HW_MT7902 7902
++#define IEEE80211_M_STA 1
++#define IEEE80211_M_MONITOR 2
++#define IEEE80211_S_SCAN 1
++#define IEEE80211_MODE_AUTO 0
++#define LINK_STATE_DOWN 0
++#define IFF_RUNNING 0x40
++#define IFF_DEBUG 4
++#define MWX_FLAG_SCANNING 1
++#define MWX_FLAG_BGSCAN 2
++#define IFM_MODE(x) (x)
++#define IFM_AUTO 0
++#define STA_TYPE_STA (1U << 0)
++#define STA_TYPE_AP (1U << 1)
++#define NETWORK_INFRA (1U << 16)
++#define DEV_INFO_ACTIVE 0
++#define UNI_BSS_INFO_BASIC 0
++#define EXT_BSSID_START 0x10
++#define HW_BSSID_0 0
++#define MCU_UNI_CMD_DEV_INFO_UPDATE 0x20001
++#define MCU_UNI_CMD_BSS_INFO_UPDATE 0x20002
++#define MCU_CE_CMD_GET_NIC_CAPAB 0x4008a
++#define MT_DMA_CPU_IDX 8
++#define MT_DMA_DMA_IDX 12
++#define htole16(x) (x)
++#define htole32(x) (x)
++#define IEEE80211_ADDR_EQ(a,b) (memcmp(a,b,6)==0)
++#define DEVNAME(sc) "mwx-test"
++#define IOLog(...) ((void)0)
++static const uint8_t etheranyaddr[6]{};
++static const char *ieee80211_state_name[] = {"INIT", "SCAN"};
++struct mbuf { size_t length; };
++struct mwx_queue {unsigned mq_prod,mq_regbase,mq_cons;};
++struct ifnet {unsigned if_flags; char if_xname[16];};
++struct media_entry {int ifm_media;};
++struct ieee80211com {
++    ifnet ic_if;int ic_opmode,ic_state;uint8_t ic_myaddr[6];
++    struct {media_entry *ifm_cur;}ic_media;void *ic_bss;
++};
++struct mwx_softc {
++    int sc_hwtype,sc_mcu_diag;unsigned sc_flags,sc_rx_pkt_event;
++    mwx_queue sc_txmcuq,sc_rxfwdlq;ieee80211com sc_ic;uint8_t sc_lladdr[6];
++};
++struct mwx_vif {uint8_t idx,omac_idx,band_idx,wmm_idx;};
++struct mwx_node {uint16_t wcid;};
++struct packet {uint32_t cmd;std::vector<uint8_t>bytes;};
++static std::vector<packet> packets;
++static std::vector<std::string> logs;
++static uint32_t fail_cmd,fw_fail_cmd;
++static int error_value,probe_no,fail_probe,send_fail_probe,empty_probe;
++static int frees,scans,legacy_calls,wait_calls,send_calls;
++static bool skip_cap;
++static mbuf reply{512};
++void logger(mwx_softc*,const char*fmt,...) {
++    char buf[2048];va_list ap;va_start(ap,fmt);vsnprintf(buf,sizeof(buf),fmt,ap);
++    va_end(ap);logs.emplace_back(buf);
++}
++#define MWX_DEV_LOG(...) logger(__VA_ARGS__)
++#define printf(...) ((void)0)
++[[noreturn]] void panic(const char*,...){abort();}
++uint32_t mwx_read(mwx_softc*,uint32_t){return 42;}
++size_t mbuf_len(mbuf*m){return m->length;}
++void m_freem(mbuf*m){assert(m==&reply);++frees;}
++int mwx_mcu_cmd_skipped(mwx_softc*,uint32_t cmd){return skip_cap&&cmd==MCU_CE_CMD_GET_NIC_CAPAB;}
++void record(mwx_softc*sc,uint32_t cmd,void*p,size_t n){
++    packet item{cmd,{}};if(n)item.bytes.assign((uint8_t*)p,(uint8_t*)p+n);
++    packets.push_back(item);++sc->sc_txmcuq.mq_prod;
++}
++int mwx_mcu_send_wait(mwx_softc*sc,uint32_t cmd,void*p,size_t n){
++    ++legacy_calls;record(sc,cmd,p,n);return cmd==fail_cmd?error_value:0;
++}
++int mwx_mcu_send_msg(mwx_softc*sc,uint32_t cmd,void*p,size_t n,int*seq){
++    ++send_calls;record(sc,cmd,p,n);*seq=static_cast<int>(packets.size());
++    if(cmd==MCU_CE_CMD_GET_NIC_CAPAB){++probe_no;if(probe_no==send_fail_probe)return ENOMEM;}
++    return 0;
++}
++int mwx_mcu_wait_resp_int(mwx_softc*,uint32_t cmd,int,uint32_t*status){
++    ++wait_calls;*status=cmd==fw_fail_cmd?1:0;return cmd==fail_cmd?error_value:0;
++}
++int mwx_mcu_wait_resp_msg(mwx_softc*,uint32_t,int,mbuf**m){
++    ++wait_calls;
++    if(probe_no==fail_probe)return 35;
++    if(probe_no!=empty_probe)*m=&reply;
++    return 0;
++}
++int mt7921_mcu_hw_scan_cancel(mwx_softc*){return 0;}
++int mt7921_mcu_hw_scan(mwx_softc*,int){++scans;return 0;}
++void ieee80211_setmode(ieee80211com*,int){}
++void ieee80211_set_link_state(ieee80211com*,int){}
++void ieee80211_node_cleanup(ieee80211com*,void*){}
++void clear(){
++    packets.clear();logs.clear();fail_cmd=fw_fail_cmd=0;error_value=35;
++    probe_no=fail_probe=send_fail_probe=empty_probe=0;
++    frees=scans=legacy_calls=wait_calls=send_calls=0;skip_cap=false;
++}
++void sequence(std::initializer_list<uint32_t> expected){
++    assert(packets.size()==expected.size());size_t i=0;
++    for(auto cmd:expected)assert(packets[i++].cmd==cmd);
++}
++'''
++old_function = function(baseline, "mt7921_mcu_uni_add_dev").replace(
++    "mt7921_mcu_uni_add_dev(", "baseline_add_dev(", 1)
++parts = [pre, bss, function(source, "mwx_mcu_diag_probe", "static int"),
++         function(source, "mwx_mcu_diag_send_wait", "static int"),
++         function(source, "mt7921_mcu_uni_add_dev"), old_function,
++         function(source, "mwx_scan")]
++parts.append(r'''
++int main(){
++    static_assert(sizeof(mt76_connac_bss_basic_tlv)==32,"BSS wire layout");
++    const uint32_t cap=MCU_CE_CMD_GET_NIC_CAPAB;
++    const uint32_t dev=MCU_UNI_CMD_DEV_INFO_UPDATE,bss=MCU_UNI_CMD_BSS_INFO_UPDATE;
++    mwx_softc sc{};sc.sc_hwtype=MWX_HW_MT7902;sc.sc_mcu_diag=1;
++    sc.sc_ic.ic_opmode=IEEE80211_M_STA;sc.sc_lladdr[0]=0x50;
++    mwx_vif vif{};mwx_node node{19};
++    clear();assert(mt7921_mcu_uni_add_dev(&sc,&vif,&node,1)==0);
++    sequence({cap,dev,cap,bss,cap});assert(frees==3);
++    assert(packets[1].bytes.size()==16 && packets[3].bytes.size()==36);
++    clear();assert(mt7921_mcu_uni_add_dev(&sc,&vif,&node,0)==0);
++    sequence({cap,bss,cap,dev,cap});assert(frees==3);
++    // A failed checkpoint stops the actual caller at that phase.
++    clear();fail_probe=1;assert(mt7921_mcu_uni_add_dev(&sc,&vif,&node,1)==35);
++    sequence({cap});assert(frees==0);
++    clear();fail_probe=2;assert(mt7921_mcu_uni_add_dev(&sc,&vif,&node,1)==35);
++    sequence({cap,dev,cap});assert(frees==1);
++    clear();fail_probe=3;assert(mt7921_mcu_uni_add_dev(&sc,&vif,&node,1)==35);
++    sequence({cap,dev,cap,bss,cap});assert(frees==2);
++    // Missing reply and send failure must not become successful liveness.
++    clear();empty_probe=1;assert(mwx_mcu_diag_probe(&sc,"empty")==ENOENT);assert(frees==0);
++    clear();reply.length=1;assert(mwx_mcu_diag_probe(&sc,"short")==EINVAL);assert(frees==1);reply.length=512;
++    clear();send_fail_probe=1;assert(mwx_mcu_diag_probe(&sc,"send")==ENOMEM);assert(wait_calls==0);
++    clear();skip_cap=true;assert(mwx_mcu_diag_probe(&sc,"skip")==EINVAL);assert(packets.empty());
++    // Firmware status failure is distinct from a missing host reply.
++    clear();fw_fail_cmd=dev;assert(mt7921_mcu_uni_add_dev(&sc,&vif,&node,1)==EIO);
++    sequence({cap,dev});assert(frees==1);
++    clear();fw_fail_cmd=bss;assert(mt7921_mcu_uni_add_dev(&sc,&vif,&node,1)==EIO);
++    sequence({cap,dev,cap,bss});assert(frees==2);
++    // Check the diagnosed Darwin error bug with probes disabled too.
++    sc.sc_mcu_diag=0;
++    clear();fail_cmd=bss;assert(mt7921_mcu_uni_add_dev(&sc,&vif,&node,0)==35);
++    sequence({bss});
++    clear();fail_cmd=dev;assert(mt7921_mcu_uni_add_dev(&sc,&vif,&node,1)==35);
++    sequence({dev});
++    // Preserve the other chips' historical positive-error handling.
++    sc.sc_hwtype=7921;sc.sc_mcu_diag=1;
++    clear();fail_cmd=dev;assert(mt7921_mcu_uni_add_dev(&sc,&vif,&node,1)==0);
++    sequence({dev,bss});assert(legacy_calls==2 && probe_no==0);
++    // The actual request builders remain byte-identical to 0011.
++    int compared=0;
++    for(int chip:{7902,7921,7922})for(int enabled:{0,1})for(int diag:{0,1})for(int priv:{0,1}){
++        sc.sc_hwtype=chip;sc.sc_mcu_diag=diag;sc.sc_ic.ic_myaddr[0]=priv?0xaa:0;
++        clear();assert(baseline_add_dev(&sc,&vif,&node,enabled)==0);auto reference=packets;
++        clear();assert(mt7921_mcu_uni_add_dev(&sc,&vif,&node,enabled)==0);
++        std::vector<packet> actual;for(auto&p:packets)if(p.cmd!=cap)actual.push_back(p);
++        assert(actual.size()==reference.size());
++        for(size_t i=0;i<actual.size();i++)assert(actual[i].cmd==reference[i].cmd && actual[i].bytes==reference[i].bytes);
++        ++compared;
++    }
++    // Actual scan entry checks liveness before submitting/scanning state.
++    media_entry media{};sc.sc_ic.ic_media.ifm_cur=&media;
++    sc.sc_hwtype=7902;sc.sc_mcu_diag=1;sc.sc_ic.ic_if.if_flags=IFF_RUNNING;
++    sc.sc_flags=0;sc.sc_ic.ic_state=0;
++    clear();fail_probe=1;assert(mwx_scan(&sc)==35);assert(scans==0 && sc.sc_flags==0 && sc.sc_ic.ic_state==0);
++    clear();assert(mwx_scan(&sc)==0);assert(scans==1 && sc.sc_flags==MWX_FLAG_SCANNING && sc.sc_ic.ic_state==IEEE80211_S_SCAN);
++    sc.sc_flags=0;sc.sc_ic.ic_if.if_flags=0;
++    clear();assert(mwx_scan(&sc)==0);assert(scans==0 && packets.empty());
++    // Payload dump is bounded and rejects invalid null input.
++    sc.sc_mcu_diag=1;uint8_t large[1000]{};
++    clear();assert(mwx_mcu_diag_send_wait(&sc,"large",dev,large,sizeof(large))==0);
++    assert(logs[0].substr(logs[0].find("payload=")+8).size()==129); // 128 hex chars + newline
++    clear();assert(mwx_mcu_diag_send_wait(&sc,"bad",dev,nullptr,1)==EINVAL);assert(packets.empty());
++    assert(compared==24);
++    puts("PASS: MCU phase ordering, failures/status, positive Darwin errors, reply ownership, 24 baseline payload comparisons, scan gating and bounded dumps");
++}
++''')
++out = root / "build/mt7902-mcu-phase-diagnostics" / datetime.now().strftime("%Y%m%d-%H%M%S-%f")
++out.mkdir(parents=True, exist_ok=False)
++cpp, binary = out / "mcu-phase-check.cpp", out / "mcu-phase-check"
++cpp.write_text("\n".join(parts))
++cmd = ["clang++", "-std=c++14", "-Wno-macro-redefined", "-fsanitize=address,undefined",
++       str(cpp), "-o", str(binary)]
++compiled = subprocess.run(cmd, capture_output=True, text=True)
++(out / "compile.log").write_text(compiled.stdout + compiled.stderr)
++if compiled.returncode:
++    raise SystemExit(compiled.stderr)
++ran = subprocess.run([str(binary)], capture_output=True, text=True)
++(out / "result.log").write_text(ran.stdout + ran.stderr)
++(out / "inputs.json").write_text(json.dumps({
++    "source_sha256": hashlib.sha256(source.encode()).hexdigest(),
++    "baseline_file": str(baseline_path),
++    "baseline_sha256": hashlib.sha256(baseline.encode()).hexdigest(),
++    "compile_command": cmd, "exit_code": ran.returncode,
++}, indent=2) + "\n")
++print(ran.stdout, end="")
++print("Retained:", out)
++if ran.returncode:
++    raise SystemExit(ran.stderr or ran.returncode)
+diff --git a/tests/mt7902/fixtures/0011-mcu-add-dev.cpp b/tests/mt7902/fixtures/0011-mcu-add-dev.cpp
+new file mode 100644
+index 0000000000000000000000000000000000000000..717bc5cc230db08d1cb3fb176ddd414ce7aee10d
+--- /dev/null
++++ b/tests/mt7902/fixtures/0011-mcu-add-dev.cpp
+@@ -0,0 +1,144 @@
++//
++//  MtkMwx.cpp
++//  SimpleMtkWlan
++//
++//  Created by laobamac (王孝慈) on 2026/5/5.
++//  Copyright © 2026 laobamac (王孝慈). All rights reserved.
++//
++
++/*	$OpenBSD: if_mwx.c,v 1.9 2026/05/09 12:13:15 claudio Exp $ */
++/*
++ * Copyright (c) 2022 Claudio Jeker <claudio@openbsd.org>
++ * Copyright (c) 2021 MediaTek Inc.
++ * Copyright (c) 2021 Lorenzo Bianconi <lorenzo.bianconi83@gmail.com>
++ * Copyright (c) 2017 Stefan Sperling <stsp@openbsd.org>
++ * Copyright (c) 2016 Felix Fietkau <nbd@nbd.name>
++ * Copyright (c) 2007-2010 Damien Bergamini <damien.bergamini@free.fr>
++ *
++ * Permission to use, copy, modify, and/or distribute this software for any
++ * purpose with or without fee is hereby granted, provided that the above
++ * copyright notice and this permission notice appear in all copies.
++ *
++ * THE SOFTWARE IS PROVIDED "AS IS" AND THE AUTHOR DISCLAIMS ALL WARRANTIES
++ * WITH REGARD TO THIS SOFTWARE INCLUDING ALL IMPLIED WARRANTIES OF
++ * MERCHANTABILITY AND FITNESS. IN NO EVENT SHALL THE AUTHOR BE LIABLE FOR
++ * ANY SPECIAL, DIRECT, INDIRECT, OR CONSEQUENTIAL DAMAGES OR ANY DAMAGES
++ * WHATSOEVER RESULTING FROM LOSS OF USE, DATA OR PROFITS, WHETHER IN AN
++ * ACTION OF CONTRACT, NEGLIGENCE OR OTHER TORTIOUS ACTION, ARISING OUT OF
++ * OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.
++ */
++
++/* Exact 0011 request builder, retained for wire-payload regression checks. */
++
++int
++mt7921_mcu_uni_add_dev(struct mwx_softc *sc, struct mwx_vif *mvif,
++    struct mwx_node *mn, int enable)
++{
++	struct {
++		struct {
++			uint8_t		omac_idx;
++			uint8_t		band_idx;
++			uint16_t	pad;
++		} __packed hdr;
++		struct req_tlv {
++			uint16_t	tag;
++			uint16_t	len;
++			uint8_t		active;
++			uint8_t		pad;
++			uint8_t		omac_addr[ETHER_ADDR_LEN];
++		} __packed tlv;
++	} dev_req = {
++		.hdr = {
++			.omac_idx = mvif->omac_idx,
++			.band_idx = mvif->band_idx,
++		},
++		.tlv = {
++			.tag = htole16(DEV_INFO_ACTIVE),
++			.len = htole16(sizeof(dev_req.tlv)),
++			.active = (uint8_t)enable,
++		},
++	};
++	struct {
++		struct {
++			uint8_t		bss_idx;
++			uint8_t		pad[3];
++		} __packed hdr;
++		struct mt76_connac_bss_basic_tlv basic;
++	} basic_req = {
++		.hdr = {
++			.bss_idx = mvif->idx,
++		},
++		.basic = {
++			.tag = htole16(UNI_BSS_INFO_BASIC),
++			.len = htole16(
++			    sizeof(struct mt76_connac_bss_basic_tlv)),
++			.omac_idx = mvif->omac_idx,
++			.band_idx = mvif->band_idx,
++			.wmm_idx = mvif->wmm_idx,
++			.active = (uint8_t)enable,
++			.bmc_tx_wlan_idx = htole16(mn->wcid),
++			.sta_idx = htole16(mn->wcid),
++			.conn_state = 1,
++		},
++	};
++	int rv, idx, cmd, len;
++	void *data;
++
++	switch (sc->sc_ic.ic_opmode) {
++	case IEEE80211_M_MONITOR:
++#ifndef IEEE80211_STA_ONLY
++	case IEEE80211_M_HOSTAP:
++#endif
++		basic_req.basic.conn_type =
++		    htole32(STA_TYPE_AP | NETWORK_INFRA);
++		break;
++	case IEEE80211_M_STA:
++		basic_req.basic.conn_type =
++		    htole32(STA_TYPE_STA | NETWORK_INFRA);
++		break;
++#ifndef IEEE80211_STA_ONLY
++	case IEEE80211_M_IBSS:
++		basic_req.basic.conn_type =
++		    htole32(STA_TYPE_ADHOC | NETWORK_IBSS);
++		break;
++#endif
++	default:
++		panic("%s: unknown operation mode", DEVNAME(sc));
++	}
++
++	idx = mvif->omac_idx > EXT_BSSID_START ? HW_BSSID_0 : mvif->omac_idx;
++	basic_req.basic.hw_bss_idx = idx;
++
++	/* The address the vif answers to: the current one, not the factory one. */
++	memcpy(dev_req.tlv.omac_addr,
++	    IEEE80211_ADDR_EQ(sc->sc_ic.ic_myaddr, etheranyaddr) ?
++	    sc->sc_lladdr : sc->sc_ic.ic_myaddr, ETHER_ADDR_LEN);
++
++	if (enable) {
++		cmd = MCU_UNI_CMD_DEV_INFO_UPDATE;
++		data = &dev_req;
++		len = sizeof(dev_req);
++	} else {
++		cmd = MCU_UNI_CMD_BSS_INFO_UPDATE;
++		data = &basic_req;
++		len = sizeof(basic_req);
++	}
++
++printf("%s: %s cmd %x mvif idx %d omac %d band %d wmm %d\n", DEVNAME(sc), __func__, cmd, mvif->idx, mvif->omac_idx, mvif->band_idx, mvif->wmm_idx);
++	rv = mwx_mcu_send_wait(sc, cmd, data, len);
++	if (rv < 0)
++		return rv;
++
++	if (enable) {
++		cmd = MCU_UNI_CMD_BSS_INFO_UPDATE;
++		data = &basic_req;
++		len = sizeof(basic_req);
++	} else {
++		cmd = MCU_UNI_CMD_DEV_INFO_UPDATE;
++		data = &dev_req;
++		len = sizeof(dev_req);
++	}
++
++printf("%s: %s cmd %x wcid %d\n", DEVNAME(sc), __func__, cmd, mn->wcid);
++	return mwx_mcu_send_wait(sc, cmd, data, len);
++}
+-- 
+2.50.1

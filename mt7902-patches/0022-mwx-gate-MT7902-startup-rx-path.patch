@@ -1,0 +1,522 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: MT7902 development <mt7902@localhost>
+Date: Tue, 24 Nov 2026 22:28:47 +0800
+Subject: [PATCH 0022] mwx: gate initial MT7902 station SET_RX_PATH
+
+With mtk7902rxpath=1 on MT7902 in station mode, set the firmware RX
+path after the channel domain and before rate TX power. Serialize the
+primary PHY's initial 20 MHz channel with the pinned mt76 wire layout.
+Check the legacy command result and stop initialization on failure.
+Keep the BSS observation and existing enqueue sample budgets intact.
+
+Prepared against the retained 0021 working files. The zero From ID is
+a placeholder.
+---
+diff --git a/SimpleMtkWlan/hal_mwx/MtkMwx.cpp b/SimpleMtkWlan/hal_mwx/MtkMwx.cpp
+--- a/SimpleMtkWlan/hal_mwx/MtkMwx.cpp
++++ b/SimpleMtkWlan/hal_mwx/MtkMwx.cpp
+@@ -615,6 +615,18 @@
+ 	struct mwx_diag21_bss bss;
+ };
+ 
++enum mwx_rx_path_reply : uint8_t {
++	MWX_RX_PATH_NONE,
++	MWX_RX_PATH_PENDING,
++	MWX_RX_PATH_CLOSED,
++};
++
++struct mwx_rx_path_result {
++	uint8_t ext_cid;
++	uint8_t reserved[3];
++	uint32_t status;
++} __packed;
++
+ struct mwx_softc {
+ 	struct device		sc_dev;
+ 	struct ieee80211com	sc_ic;
+@@ -699,6 +711,7 @@
+ 		uint32_t	 mcu_cmd;
+ 		uint32_t	 mcu_int;
+ 		uint8_t		 mcu_done;
++		enum mwx_rx_path_reply mcu_rx_path_reply;
+ 	}			sc_mcu_wait[16];
+ 	uint8_t			sc_scan_seq_num;
+ 
+@@ -961,9 +974,10 @@
+ void	mwx_mcu_set_len(struct mbuf *, void *);
+ int	mwx_mcu_send_mbuf(struct mwx_softc *, uint32_t, struct mbuf *, int *,
+ 	    const char *phase = NULL, const struct mwx_mcu_diag_scan *scan = NULL,
+-	    struct mwx_diag21_request *bss = NULL);
++	    struct mwx_diag21_request *bss = NULL, bool check_rx_path = false);
+ int	mwx_mcu_send_msg(struct mwx_softc *, uint32_t, void *, size_t, int *,
+-	    const char *phase = NULL, struct mwx_diag21_request *bss = NULL);
++	    const char *phase = NULL, struct mwx_diag21_request *bss = NULL,
++	    bool check_rx_path = false);
+ int	mwx_mcu_send_wait(struct mwx_softc *, uint32_t, void *, size_t);
+ int	mwx_mcu_send_mbuf_wait(struct mwx_softc *, uint32_t, struct mbuf *);
+ static int mwx_mcu_diag_probe(struct mwx_softc *, const char *,
+@@ -1027,6 +1041,7 @@
+ int		mt7921_mcu_set_channel_domain(struct mwx_softc *);
+ uint8_t		mt7921_mcu_chan_bw(struct ieee80211_channel *channel);
+ int		mt7921_mcu_set_chan_info(struct mwx_softc *, int);
++static int	mwx_mt7902_start_rx_path(struct mwx_softc *, uint32_t);
+ void		mt7921_mcu_build_sku(struct mwx_softc *, int, int8_t *);
+ int		mt7921_mcu_rate_txpower_band(struct mwx_softc *, int,
+ 		    const uint8_t *, int, int);
+@@ -1293,12 +1308,9 @@
+ 	}
+ 	MWX_DEV_LOG(sc, "init channel domain ok\n");
+ 
+-#if 0
+-	/* XXX no channel available yet */
+-	rv = mt7921_mcu_set_chan_info(sc, MCU_EXT_CMD_SET_RX_PATH);
++	rv = mwx_mt7902_start_rx_path(sc, diag_generation);
+ 	if (rv)
+ 		return rv;
+-#endif
+ 
+ 	rv = mt7921_mcu_set_rate_txpower(sc);
+ 	if (rv) {
+@@ -5237,7 +5249,8 @@
+ 
+ int
+ mwx_mcu_send_mbuf(struct mwx_softc *sc, uint32_t cmd, struct mbuf *m, int *seqp,
+-    const char *phase, const struct mwx_mcu_diag_scan *scan, struct mwx_diag21_request *bss)
++    const char *phase, const struct mwx_mcu_diag_scan *scan, struct mwx_diag21_request *bss,
++    bool check_rx_path)
+ {
+ 	struct mwx_uni_txd *uni_txd;
+ 	struct mwx_mcu_txd *mcu_txd;
+@@ -5355,11 +5368,14 @@
+ 	if (seqp != NULL) {
+ 		memset(&sc->sc_mcu_wait[seq], 0, sizeof(sc->sc_mcu_wait[0]));
+ 		sc->sc_mcu_wait[seq].mcu_cmd = cmd;
++		if (check_rx_path)
++			sc->sc_mcu_wait[seq].mcu_rx_path_reply = MWX_RX_PATH_PENDING;
+ 		*seqp = seq;
+ 	}
+ 	q = &sc->sc_txmcuq;
+ enqueue:
+-	if (sc->sc_hwtype == MWX_HW_MT7902 && mwx_mcu_diag_mmio_only(sc) &&
++	/* Reserve the existing enqueue samples for the same commands in both arms. */
++	if (!check_rx_path && sc->sc_hwtype == MWX_HW_MT7902 && mwx_mcu_diag_mmio_only(sc) &&
+ 	    q == &sc->sc_txmcuq && !sc->sc_suspended)
+ 		sample_enqueue = phase != NULL ||
+ 		    __atomic_load_n(&sc->sc_mcu_diag_tx_armed, __ATOMIC_RELAXED);
+@@ -5410,7 +5426,7 @@
+ 
+ int
+ mwx_mcu_send_msg(struct mwx_softc *sc, uint32_t cmd, void *data, size_t len,
+-    int *seqp, const char *phase, struct mwx_diag21_request *bss)
++    int *seqp, const char *phase, struct mwx_diag21_request *bss, bool check_rx_path)
+ {
+ 	struct mbuf *m;
+ 
+@@ -5423,7 +5439,7 @@
+ 	if (len != 0)
+ 		memcpy(mtod(m, caddr_t), data, len);
+ 
+-	return mwx_mcu_send_mbuf(sc, cmd, m, seqp, phase, NULL, bss);
++	return mwx_mcu_send_mbuf(sc, cmd, m, seqp, phase, NULL, bss, check_rx_path);
+ }
+ 
+ int
+@@ -5817,7 +5833,26 @@
+ 
+ 		cmd = sc->sc_mcu_wait[rxd_seq].mcu_cmd;
+ 
+-		if (cmd == MCU_CMD_PATCH_SEM_CONTROL ||
++		if (sc->sc_mcu_wait[rxd_seq].mcu_rx_path_reply != MWX_RX_PATH_NONE) {
++			const struct mwx_rx_path_result *event =
++			    mtod(m, const struct mwx_rx_path_result *);
++
++			if (sc->sc_mcu_wait[rxd_seq].mcu_rx_path_reply != MWX_RX_PATH_PENDING)
++				break;
++			/* Legacy EXT result 0; correlate it to the pending SET_RX_PATH. */
++			if (!shared_ring || rxd_eid != MCU_EVENT_EXT || rxd_ext_eid != 0 ||
++			    (observed.option & MCU_UNI_CMD_UNSOLICITED_EVENT) ||
++			    len < sizeof(*rxd) + sizeof(*event) ||
++			    mbuf_len(m) < sizeof(*event) || event->ext_cid != MCU_GET_EXT_CMD(cmd)) {
++				MWX_DEV_LOG(sc, "0022 RX path ignored reply seq=%u eid=0x%02x ext=0x%02x option=0x%02x len=%d shared=%u\n",
++				    rxd_seq, rxd_eid, rxd_ext_eid, observed.option, len, shared_ring);
++				break;
++			}
++			mcu_int = le32toh(event->status);
++			sc->sc_mcu_wait[rxd_seq].mcu_rx_path_reply = MWX_RX_PATH_CLOSED;
++			MWX_DEV_LOG(sc, "0022 RX path reply seq=%u eid=0x%02x ext=0x%02x cid=0x%02x status=0x%08x\n",
++			    rxd_seq, rxd_eid, rxd_ext_eid, event->ext_cid, mcu_int);
++		} else if (cmd == MCU_CMD_PATCH_SEM_CONTROL ||
+ 		    cmd == MCU_CMD_PATCH_FINISH_REQ) {
+ 			mcu_int = rxd_ext_eid;
+ 			MWX_DEV_LOG(sc, "MCU patch response cmd=0x%08x seq=%u status=0x%x\n",
+@@ -7570,6 +7605,97 @@
+ 		*center = ieee80211_mhz2ieee(ni->ni_chan->ic_center_freq1,
+ 		    ni->ni_chan->ic_flags);
+ 	}
++}
++
++static int
++mwx_mt7902_start_rx_path(struct mwx_softc *sc, uint32_t setup)
++{
++	const uint32_t cmd = MCU_EXT_CMD_SET_RX_PATH;
++	struct ieee80211com *ic = &sc->sc_ic;
++	if (sc->sc_hwtype != MWX_HW_MT7902 || ic->ic_opmode != IEEE80211_M_STA)
++		return 0;
++	int enabled = 0;
++	PE_parse_boot_argn("mtk7902rxpath", &enabled, sizeof(enabled));
++	if (enabled != 1) {
++		MWX_DEV_LOG(sc, "0022 RX path disabled setup=%u boot_arg=%d\n", setup, enabled);
++		return 0;
++	}
++	if (mwx_mcu_cmd_skipped(sc, cmd)) {
++		MWX_DEV_LOG(sc, "0022 RX path rejected setup=%u reason=mtk_skip cmd=0x%08x\n",
++		    setup, cmd);
++		return EINVAL;
++	}
++
++	/* The initial PHY default lives in the channel table; the BSS may be empty. */
++	const struct ieee80211_channel *channel = ic->ic_ibss_chan;
++	const auto find_channel = [ic, channel](const auto &channels) -> unsigned {
++		for (uint8_t number : channels)
++			if (channel == &ic->ic_channels[number])
++				return number;
++		return 0;
++	};
++	unsigned band = IEEE80211_CHAN_2GHZ;
++	unsigned control = sc->sc_capa.has_2ghz ? find_channel(mwx_channels_2ghz) : 0;
++	if (control == 0 && sc->sc_capa.has_5ghz) {
++		band = IEEE80211_CHAN_5GHZ;
++		control = find_channel(mwx_channels_5ghz);
++	}
++	if (control == 0 ||
++	    (channel->ic_flags & (IEEE80211_CHAN_2GHZ | IEEE80211_CHAN_5GHZ)) != band ||
++	    channel->ic_freq != ieee80211_ieee2mhz(control, band)) {
++		MWX_DEV_LOG(sc, "0022 RX path rejected setup=%u reason=initial-channel index=%u\n",
++		    setup, control);
++		return EINVAL;
++	}
++	const uint8_t mask = sc->sc_capa.antenna_mask;
++	const unsigned streams = __builtin_popcount(mask);
++	if (streams == 0 || streams != sc->sc_capa.num_streams) {
++		MWX_DEV_LOG(sc, "0022 RX path rejected setup=%u reason=stream-mask mask=0x%02x streams=%u nss=%u\n",
++		    setup, mask, streams, sc->sc_capa.num_streams);
++		return EINVAL;
++	}
++
++	/* mt76 mt7921_mcu_set_chan_info(): primary PHY, initial 20 MHz chandef. */
++	struct {
++		uint8_t control_ch, center_ch, bw, tx_streams_num, rx_streams;
++		uint8_t switch_reason, band_idx, center_ch2;
++		uint16_t cac_case;
++		uint8_t channel_band, rsv0;
++		uint32_t outband_freq;
++		uint8_t txpower_drop, ap_bw, ap_center_ch, rsv1[57];
++	} __packed req = {};
++	static_assert(sizeof(req) == 76, "SET_RX_PATH ABI");
++	req.control_ch = req.center_ch = control;
++	req.bw = CMD_CBW_20MHZ;
++	req.tx_streams_num = streams;
++	req.rx_streams = mask;
++	req.switch_reason = CH_SWITCH_NORMAL;
++	req.channel_band = band == IEEE80211_CHAN_5GHZ ? 1 : 0;
++
++	MWX_DEV_LOG(sc, "0022 RX path begin setup=%u cmd=0x%08x len=%zu freq=%u control=%u center=%u bw=%u tx_streams=%u rx_mask=0x%02x band=%u\n",
++	    setup, cmd, sizeof(req), channel->ic_freq, req.control_ch, req.center_ch,
++	    req.bw, req.tx_streams_num, req.rx_streams, req.channel_band);
++	const uint64_t started = mach_absolute_time();
++	int seq = 0;
++	int rv = mwx_mcu_send_msg(sc, cmd, &req, sizeof(req), &seq, NULL, NULL, true);
++	if (rv != 0) {
++		MWX_DEV_LOG(sc, "0022 RX path result setup=%u seq=%d stage=send rv=%d\n", setup, seq, rv);
++		return rv;
++	}
++	struct mbuf *reply = NULL;
++	rv = mwx_mcu_wait_resp_msg(sc, cmd, seq, &reply);
++	sc->sc_mcu_wait[seq].mcu_rx_path_reply = MWX_RX_PATH_CLOSED;
++	if (rv != 0) {
++		MWX_DEV_LOG(sc, "0022 RX path result setup=%u seq=%d stage=wait rv=%d elapsed_us=%llu\n",
++		    setup, seq, rv, mwx_diag21_elapsed_us(started, mach_absolute_time()));
++		return rv;
++	}
++	const uint32_t status = le32toh(mtod(reply, const struct mwx_rx_path_result *)->status);
++	m_freem(reply);
++	rv = status == 0 ? 0 : EIO;
++	MWX_DEV_LOG(sc, "0022 RX path result setup=%u seq=%d stage=firmware rv=%d status=0x%08x elapsed_us=%llu\n",
++	    setup, seq, rv, status, mwx_diag21_elapsed_us(started, mach_absolute_time()));
++	return rv;
+ }
+ 
+ int
+diff --git a/tests/mt7902/test-mcu-timeout-snapshot.py b/tests/mt7902/test-mcu-timeout-snapshot.py
+--- a/tests/mt7902/test-mcu-timeout-snapshot.py
++++ b/tests/mt7902/test-mcu-timeout-snapshot.py
+@@ -30,7 +30,7 @@
+                 "MT_DMA_CTL_LAST_SEC", "MCU_CE_CMD_SET_EDCA_PARMS", "MCU_CE_CMD_START_HW_SCAN",
+                 "MCU_CE_CMD_CANCEL_HW_SCAN", "MCU_UNI_CMD_", "MCU_CE_QUERY_REG_READ",
+                 "MCU_CE_CMD_REG_READ", "MCU_CMD_PATCH_SEM_CONTROL", "MCU_CMD_PATCH_FINISH_REQ",
+-                "MCU_EXT_CMD_THERMAL_CTRL", "MCU_EXT_CMD_EFUSE_ACCESS",
++                "MCU_EXT_CMD_THERMAL_CTRL", "MCU_EXT_CMD_EFUSE_ACCESS", "MCU_EXT_CMD_SET_RX_PATH",
+                 "MCU_UNI_CMD_UNSOLICITED_EVENT", "MCU_UNI_EVENT_RESULT",
+                 "MCU_EVENT_", "MCU_EXT_EVENT_RATE_REPORT", "MCU_EXT_EVENT_ASSERT_DUMP")
+     definitions = []
+@@ -106,6 +106,10 @@
+ 
+ init_hw = function("mwx_init_hw", "int")
+ assert init_hw.index("mwx_diag17_invalidate(sc)") < init_hw.index("mwx_preinit(sc)")
++assert init_hw.index("mt7921_mcu_set_channel_domain(sc)") < init_hw.index("mwx_mt7902_start_rx_path")
++assert re.search(r"rv = mwx_mt7902_start_rx_path\(sc, diag_generation\);\s+if \(rv\)\s+return rv;\s+"
++                 r"rv = mt7921_mcu_set_rate_txpower\(sc\);", init_hw)
++assert init_hw.count("mt7921_mcu_set_chan_info(sc, MCU_EXT_CMD_SET_RX_PATH)") == 1
+ assert init_hw.index("ifp->if_flags |= IFF_RUNNING") < init_hw.index("MWX_DIAG17_SETUP_END")
+ assert init_hw.index("MWX_DIAG17_SETUP_END") < init_hw.index("ieee80211_begin_scan(ifp)")
+ assert "MWX_DIAG17_SCAN_DEFERRED" in function("mwx_newstate_task", "void")
+@@ -150,7 +154,12 @@
+ #define IEEE80211_ADDR_LEN 6
+ #define ETHER_ADDR_LEN 6
+ #define IEEE80211_NWID_LEN 32
+-#define IEEE80211_CHAN_MAX 64
++#define IEEE80211_CHAN_MAX 255
++#define IEEE80211_M_STA 1
++#define IEEE80211_CHAN_2GHZ 0x0080
++#define IEEE80211_CHAN_5GHZ 0x0100
++#define CMD_CBW_20MHZ 0
++#define CH_SWITCH_NORMAL 0
+ #define MWX_FLAG_SCANNING 1
+ #define MWX_FLAG_BGSCAN 2
+ #define MT_WFDMA0_HOST_INT_STA 0xd4200
+@@ -187,6 +196,8 @@
+     unsigned ic_wcl_scan_ssid_length,ic_wcl_scan_channels;
+     uint8_t ic_wcl_scan_ssid[IEEE80211_NWID_LEN];
+     ieee80211_channel ic_channels[IEEE80211_CHAN_MAX+1];
++    ieee80211_channel *ic_ibss_chan;
++    int ic_opmode;
+ };
+ struct IOSimpleLock {bool held;};
+ IOSimpleLock *IOSimpleLockAlloc(){return new IOSimpleLock{};}
+@@ -244,7 +255,13 @@
+     uint8_t sc_scan_seq_num;
+     int sc_dmat,sc_n_skip_cmd,sc_st,sc_memh;
+     ieee80211com sc_ic;
+-    struct {mbuf *mcu_m;uint32_t mcu_cmd,mcu_int;uint8_t mcu_done;}sc_mcu_wait[16];
++    struct {bool has_2ghz,has_5ghz;uint8_t num_streams,antenna_mask;} sc_capa;
++    struct {
++        mbuf *mcu_m;
++        uint32_t mcu_cmd,mcu_int;
++        uint8_t mcu_done;
++        mwx_rx_path_reply mcu_rx_path_reply;
++    } sc_mcu_wait[16];
+ };
+ struct mwx_mcu_diag_tx;
+ static void mwx_mcu_diag_snapshot(mwx_softc*,const char*,uint32_t=0,int=0);
+@@ -308,6 +325,7 @@
+ static unsigned doorbells;
+ static uint32_t glo_after_doorbell;
+ static bool allocation_error;
++static std::function<void()> tx_doorbell_hook;
+ static mbuf tx_frame;
+ void bus_space_write_4(int,int,uint32_t reg,uint32_t val){
+     actions.emplace_back('w',reg);
+@@ -318,6 +336,8 @@
+         mmio[MT_WFDMA0_GLO_CFG]=glo_after_doorbell;
+     else
+         mmio[reg-MT_DMA_CPU_IDX+MT_DMA_DMA_IDX]=val;
++    if(tx_doorbell_hook)
++        tx_doorbell_hook();
+ }
+ int bus_dmamap_load_mbuf(int,dma_map*,mbuf*,int){return load_error;}
+ void bus_dmamap_sync(int,dma_map*,int,int,int){}
+@@ -349,16 +369,31 @@
+ }
+ struct mwx_mcu_diag_scan;
+ int mwx_mcu_send_mbuf(mwx_softc*,uint32_t,mbuf*,int*,const char* = nullptr,
+-    const mwx_mcu_diag_scan* = nullptr, mwx_diag21_request* = nullptr);
++    const mwx_mcu_diag_scan* = nullptr, mwx_diag21_request* = nullptr, bool = false);
+ int mwx_mcu_send_msg(mwx_softc*,uint32_t,void*,size_t,int*,const char* = nullptr,
+-    mwx_diag21_request* = nullptr);
++    mwx_diag21_request* = nullptr, bool = false);
+ void mt7921_mcu_scan_event(mwx_softc*,mbuf*);
+ void mt7921_mcu_low_power_event(mwx_softc*,mbuf*){}
+ void mt7921_mcu_tx_done_event(mwx_softc*,mbuf*){}
+ char nmx_wifi_band='2';
+ bool IEEE80211_IS_CHAN_2GHZ(ieee80211_channel*c){return c->ic_freq<5000;}
+ uint8_t ieee80211_mhz2ieee(unsigned freq,int){return (freq-2407)/5;}
+-void PE_parse_boot_argn(const char*,void*,size_t){}
++unsigned ieee80211_ieee2mhz(unsigned channel,unsigned band){
++    if(band==IEEE80211_CHAN_5GHZ)
++        return 5000+5*channel;
++    return channel==14 ? 2484 : 2407+5*channel;
++}
++static bool rx_path_arg_present;
++static int rx_path_arg;
++static unsigned rx_path_arg_reads;
++void PE_parse_boot_argn(const char *key,void *value,size_t size){
++    if(strcmp(key,"mtk7902rxpath")!=0)
++        return;
++    ++rx_path_arg_reads;
++    assert(size==sizeof(rx_path_arg));
++    if(rx_path_arg_present)
++        memcpy(value,&rx_path_arg,size);
++}
+ namespace AirportWCL {
+ bool scanUsesProbes(bool requested,bool active){return requested && active;}
+ bool scanChannelSelected(unsigned,bool,uint8_t){return true;}
+@@ -1033,6 +1068,149 @@
+     }
+     mwx_diag17_invalidate(&sc,true);mwx_diag17_fini(&sc);
+     puts("PASS: BSS slow/fast dispatch, one read-only MMIO sample with true elapsed time, IRQ and unsolicited correlation, strict reply matching, skips, errors, sequence reuse, stale setup, firmware rollover, suspend, detach and bounded output");
++
++    mwx_softc rx{};
++    rx.sc_hwtype=7902;rx.sc_ic.ic_opmode=IEEE80211_M_STA;
++    rx.sc_capa={true,true,1,1};
++    rx.sc_ic.ic_channels[1]={IEEE80211_CHAN_2GHZ,2412};
++    rx.sc_ic.ic_channels[36]={IEEE80211_CHAN_5GHZ|0x4000,5180};
++    rx.sc_ic.ic_ibss_chan=&rx.sc_ic.ic_channels[1];
++    rx.sc_txmcuq={0x300,0,0,40,tx_desc,tx_data,&map,0};
++    rx.sc_rxfwdlq={0x500,0,0,2,desc,data};
++    const auto before_rx=doorbells;
++    assert(mwx_mt7902_start_rx_path(&rx,10)==0 && rx_path_arg_reads==1);
++    assert(contains("RX path disabled") && doorbells==before_rx);
++    rx_path_arg_present=true;
++    for(int disabled:{0,2,-1}){
++        rx_path_arg=disabled;clear();
++        assert(mwx_mt7902_start_rx_path(&rx,10)==0);
++        assert(contains("RX path disabled") && doorbells==before_rx);
++    }
++    rx_path_arg=1;
++    for(int chip:{7902,7921,7922})for(int mode:{1,2,3}){
++        if(chip==7902 && mode==IEEE80211_M_STA)
++            continue;
++        rx.sc_hwtype=chip;rx.sc_ic.ic_opmode=mode;clear();
++        const auto reads_before=rx_path_arg_reads;
++        assert(mwx_mt7902_start_rx_path(&rx,10)==0 && doorbells==before_rx);
++        assert(rx_path_arg_reads==reads_before && logs.empty());
++    }
++    rx.sc_hwtype=7902;rx.sc_ic.ic_opmode=IEEE80211_M_STA;
++    ieee80211_channel foreign{IEEE80211_CHAN_2GHZ,2412};
++    for(auto *invalid:{static_cast<ieee80211_channel *>(nullptr),&foreign,
++        &rx.sc_ic.ic_channels[0],&rx.sc_ic.ic_channels[2]}){
++        rx.sc_ic.ic_ibss_chan=invalid;clear();
++        assert(mwx_mt7902_start_rx_path(&rx,11)==EINVAL);
++        assert(contains("reason=initial-channel") && doorbells==before_rx);
++    }
++    auto &ch1=rx.sc_ic.ic_channels[1];
++    rx.sc_ic.ic_ibss_chan=&ch1;
++    ch1.ic_freq=2413;clear();
++    assert(mwx_mt7902_start_rx_path(&rx,11)==EINVAL && contains("reason=initial-channel"));
++    ch1.ic_freq=2412;ch1.ic_flags|=IEEE80211_CHAN_5GHZ;clear();
++    assert(mwx_mt7902_start_rx_path(&rx,11)==EINVAL && contains("reason=initial-channel"));
++    ch1.ic_flags=IEEE80211_CHAN_2GHZ;rx.sc_capa.has_2ghz=false;clear();
++    assert(mwx_mt7902_start_rx_path(&rx,11)==EINVAL && contains("reason=initial-channel"));
++    rx.sc_capa.has_2ghz=true;
++    rx.sc_ic.ic_channels[37]={IEEE80211_CHAN_5GHZ,5185};
++    rx.sc_ic.ic_ibss_chan=&rx.sc_ic.ic_channels[37];clear();
++    assert(mwx_mt7902_start_rx_path(&rx,11)==EINVAL && contains("reason=initial-channel"));
++    rx.sc_ic.ic_ibss_chan=&ch1;
++    for(uint8_t mask:{0,3,255}){
++        rx.sc_capa.antenna_mask=mask;clear();
++        assert(mwx_mt7902_start_rx_path(&rx,11)==EINVAL);
++        assert(contains("reason=stream-mask") && doorbells==before_rx);
++    }
++    rx.sc_capa.antenna_mask=1;
++    rx.sc_n_skip_cmd=1;rx.sc_skip_cmd[0]=MCU_EXT_CMD_SET_RX_PATH;clear();
++    assert(mwx_mt7902_start_rx_path(&rx,11)==EINVAL && contains("reason=mtk_skip"));
++    rx.sc_n_skip_cmd=0;
++    allocation_error=true;clear();
++    assert(mwx_mt7902_start_rx_path(&rx,12)==ENOMEM && contains("stage=send"));
++    allocation_error=false;load_error=EIO;clear();
++    assert(mwx_mt7902_start_rx_path(&rx,12)==EIO && contains("stage=send"));
++    load_error=0;
++    assert(doorbells==before_rx && rx.sc_mcu_wait[rx.sc_mcu_seq].mcu_rx_path_reply==MWX_RX_PATH_NONE);
++    rx.sc_mcu_diag=6;
++    rx.sc_mcu_diag_tx_armed=true;
++
++    mbuf valid_reply{};
++    auto ext_result=[&](mbuf &message,uint8_t seq,uint8_t eid,uint8_t ext,
++        uint8_t option,uint8_t cid,uint32_t status,bool shared,size_t size){
++        message={};
++        auto *hdr=reinterpret_cast<mwx_mcu_rxd *>(message.data+MT7921_MCU_RXD_SIZE);
++        hdr->seq=seq;hdr->eid=eid;hdr->ext_eid=ext;hdr->option=option;
++        const uint8_t bytes[]={cid,0,0,0,static_cast<uint8_t>(status),
++            static_cast<uint8_t>(status>>8),static_cast<uint8_t>(status>>16),
++            static_cast<uint8_t>(status>>24)};
++        memcpy(hdr+1,bytes,size);
++        hdr->len=sizeof(*hdr)+size;
++        message.len=MT7921_MCU_RXD_SIZE+hdr->len;
++        mwx_mcu_rx_event(&rx,&message,{},shared);
++    };
++    const uint8_t linux_2ghz[76]={1,1,0,1,1,0,0,0,0,0,0};
++    const uint8_t linux_5ghz[76]={36,36,0,2,5,0,0,0,0,0,1};
++    auto check_tx=[&](const uint8_t *expected){
++        const auto *tx=reinterpret_cast<const mwx_mcu_txd *>(tx_frame.data);
++        assert(sizeof(*tx)==64 && tx_frame.len==140 && tx->len==108);
++        assert(tx->cid==0xed && tx->ext_cid==0x4e && tx->ext_cid_ack==1);
++        assert(tx->set_query==MCU_Q_SET && tx->pkt_type==MCU_PKT_ID);
++        assert(tx->s2d_index==CMD_S2D_IDX_H2N && tx->seq==(rx.sc_mcu_seq&15));
++        assert(tx->pq_id==MCU_PQ_ID(MT_TX_PORT_IDX_MCU,MT_TX_MCU_PORT_RX_Q0));
++        assert(memcmp(tx_frame.data+sizeof(*tx),expected,76)==0);
++    };
++    tx_doorbell_hook=[&](){
++        check_tx(linux_2ghz);
++        uint8_t seq=rx.sc_mcu_seq&15;
++        ext_result(valid_reply,seq,0xed,0,0,0x4e,0,true,8);
++        mbuf duplicate{};
++        auto wakes=wakeups;
++        ext_result(duplicate,seq,0xed,0,0,0x4e,1,true,8);
++        assert(wakeups==wakes && rx.sc_mcu_wait[seq].mcu_m==&valid_reply);
++    };
++    clear();
++    assert(mwx_mt7902_start_rx_path(&rx,13)==0 && sleeps==0 && doorbells==before_rx+1);
++    assert(contains("stage=firmware rv=0 status=0x00000000") && frees==2);
++    tx_doorbell_hook=nullptr;
++
++    rx.sc_ic.ic_ibss_chan=&rx.sc_ic.ic_channels[36];
++    rx.sc_capa.num_streams=2;rx.sc_capa.antenna_mask=5;
++    clear();mcu_wait_hook=[&](){
++        check_tx(linux_5ghz);
++        uint8_t seq=rx.sc_mcu_seq&15;
++        mbuf wrong{};
++        auto wakes=wakeups;
++        ext_result(wrong,seq-1,0xed,0,0,0x4e,0,true,8);
++        ext_result(wrong,seq,0xed,0,0,0x46,0,true,8);
++        ext_result(wrong,seq,0xed,0,0,0x4e,0,true,7);
++        ext_result(wrong,seq,0xed,1,0,0x4e,0,true,8);
++        ext_result(wrong,seq,0x01,0,0,0x4e,0,true,8);
++        ext_result(wrong,seq,0xed,0,MCU_UNI_CMD_UNSOLICITED_EVENT,0x4e,0,true,8);
++        ext_result(wrong,seq,0xed,0,0,0x4e,0,false,8);
++        assert(wakeups==wakes && !rx.sc_mcu_wait[seq].mcu_m);
++        ext_result(valid_reply,seq,0xed,0,0,0x4e,0x10203040,true,8);
++        assert(wakeups==wakes+1);
++        return 0;
++    };
++    assert(mwx_mt7902_start_rx_path(&rx,14)==EIO && sleeps==1 && resets==0);
++    assert(contains("ignored reply") && contains("stage=firmware rv=5 status=0x10203040"));
++    mcu_wait_hook=nullptr;
++    clear();assert(mwx_mt7902_start_rx_path(&rx,15)==35 && resets==1);
++    assert(contains("stage=wait rv=35") && !contains("stage=firmware") && doorbells==before_rx+3);
++    auto wakes=wakeups;
++    ext_result(valid_reply,rx.sc_mcu_seq&15,0xed,0,0,0x4e,0,true,8);
++    assert(wakeups==wakes);
++    assert(rx.sc_mcu_diag_phase_tx==0 && rx.sc_mcu_diag_ordinary_tx==0);
++    rx.sc_mcu_diag=0;
++
++    int legacy_seq=0;
++    rx.sc_mcu_seq=(rx.sc_mcu_seq&15)+15;
++    assert(mwx_mcu_send_msg(&rx,MCU_EXT_CMD_SET_RX_PATH,nullptr,0,&legacy_seq)==0);
++    assert(rx.sc_mcu_wait[legacy_seq].mcu_rx_path_reply==MWX_RX_PATH_NONE);
++    ext_result(valid_reply,legacy_seq,0xed,0,0,0x4e,1,true,8);
++    uint32_t legacy=1;
++    assert(mwx_mcu_wait_resp_int(&rx,MCU_EXT_CMD_SET_RX_PATH,legacy_seq,&legacy)==0 && legacy==0);
++    puts("PASS: opt-in MT7902 startup, Linux legacy TX descriptor and 76-byte payload, guarded PHY channel and stream mask, matching ACK, and failure handling");
+ }
+ '''
+ out = root / "build/mt7902-timeout-snapshot" / datetime.now().strftime("%Y%m%d-%H%M%S-%f")
+@@ -1063,6 +1241,9 @@
+                function("mwx_mcu_send_mbuf", "int") +
+                function("mwx_mcu_send_msg", "int") +
+                function("mwx_mcu_rx_event", "void") +
++               "\n".join(re.findall(r"const uint8_t mwx_channels_[25]ghz\[\] = \{.*?\};",
++                                    source, re.S)) + "\n" +
++               function("mwx_mt7902_start_rx_path", "static int") +
+                function("mt7921_mcu_hw_scan", "int") +
+                function("mt7921_mcu_hw_scan_cancel", "int") +
+                function("mt7921_mcu_scan_event", "void") + main)

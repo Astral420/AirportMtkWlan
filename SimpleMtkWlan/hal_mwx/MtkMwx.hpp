@@ -24,6 +24,15 @@
 struct mwx_softc;
 struct pci_attach_args;
 
+#ifdef AIRPORT_WCL
+void mwx_diag24_wcl_begin(struct ieee80211com *, uint32_t);
+void mwx_diag24_wcl_end(struct ieee80211com *, const char *, IOReturn, uint16_t,
+    bool keep_active = false);
+void mwx_diag24_wcl_beacon(struct ieee80211com *, const uint8_t *, size_t, bool);
+void mwx_diag24_wcl_first_beacon(struct ieee80211com *, const uint8_t *, size_t);
+void mwx_diag24_wcl_beacon_info(struct ieee80211com *, IOReturn, const void *, bool);
+#endif
+
 class MtkMwx : public MtkHalService, MtkDriverInfo, MtkDriverController {
     OSDeclareDefaultStructors(MtkMwx)
 

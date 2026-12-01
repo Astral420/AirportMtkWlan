@@ -1,0 +1,31 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: MT7902 development <mt7902@localhost>
+Date: Thu, 26 Nov 2026 10:54:16 +0800
+Subject: [PATCH 0023] mwx: use the actual MT7902 rate TX power channel count
+
+Match the MT7902 rate-power header count to the records serialized in each
+batch, including the short tail of each band. Keep the existing count
+for the other chips.
+
+Prepared against the retained cumulative 0022 source.
+---
+diff --git a/SimpleMtkWlan/hal_mwx/MtkMwx.cpp b/SimpleMtkWlan/hal_mwx/MtkMwx.cpp
+--- a/SimpleMtkWlan/hal_mwx/MtkMwx.cpp
++++ b/SimpleMtkWlan/hal_mwx/MtkMwx.cpp
+@@ -7851,7 +7851,6 @@
+ 		if (m == NULL)
+ 			return ENOMEM;
+ 		tx_power_tlv = mtod(m, struct mt76_connac_tx_power_limit_tlv *);
+-		tx_power_tlv->n_chan = num_ch;
+ 		tx_power_tlv->band = band;
+ 		memcpy(tx_power_tlv->alpha2, sc->sc_alpha2,
+ 		    sizeof(sc->sc_alpha2));
+@@ -7861,6 +7860,8 @@
+ 			if (is_last)
+ 				tx_power_tlv->last_msg = 1;
+ 		}
++		tx_power_tlv->n_chan = sc->sc_hwtype == MWX_HW_MT7902 ?
++		    num_ch : batch_size;
+ 
+ 		sku_tlv = (struct mt76_connac_sku_tlv *)(tx_power_tlv + 1);
+ 

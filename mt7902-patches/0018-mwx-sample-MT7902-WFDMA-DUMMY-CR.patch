@@ -1,0 +1,221 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: MT7902 development <mt7902@localhost>
+Date: Sun, 22 Nov 2026 13:55:22 +0800
+Subject: [PATCH 0018] mwx: sample MT7902 WFDMA DUMMY CR during setup
+
+Read WFDMA_DUMMY_CR once per existing bounded mode 6 setup checkpoint
+and asynchronous setup sample. Retain the raw register on each side of
+the DMA transition and distinguish an all-ones read from an unsampled
+endpoint. Keep scan doorbell and overdue snapshot MMIO unchanged.
+
+Prepared against the exact retained 0017 working files. The zero From
+ID is a placeholder.
+---
+diff --git a/SimpleMtkWlan/hal_mwx/MtkMwx.cpp b/SimpleMtkWlan/hal_mwx/MtkMwx.cpp
+--- a/SimpleMtkWlan/hal_mwx/MtkMwx.cpp
++++ b/SimpleMtkWlan/hal_mwx/MtkMwx.cpp
+@@ -539,9 +539,10 @@
+ 
+ struct mwx_diag17_dma {
+ 	uint64_t sample_time;
+-	uint32_t glo, own, host, writes;
++	uint32_t glo, own, host, writes, dummy;
+ 	enum mwx_diag17_stage stage;
+ 	uint16_t target_ms;
++	bool dummy_sampled;
+ };
+ 
+ struct mwx_diag17_rings {
+@@ -2893,7 +2894,7 @@
+ 		else if (sc->sc_mcu_diag == 5)
+ 			MWX_DEV_LOG(sc, "0016 MCU diagnostics mode=5 requested-scan MMIO\n");
+ 		else if (sc->sc_mcu_diag == 6)
+-			MWX_DEV_LOG(sc, "0017 MCU diagnostics mode=6 scan lifecycle and DMA timeline\n");
++			MWX_DEV_LOG(sc, "0017 MCU diagnostics mode=6 scan lifecycle and DMA timeline (0018 DUMMY_CR sampling)\n");
+ 	}
+ 
+ 	memtype = pci_mapreg_type(pa->pa_pc, pa->pa_tag, PCI_MAPREG_START);
+@@ -3948,7 +3949,7 @@
+  * Reads of live DMA and interrupt state are sequential. */
+ static void
+ mwx_diag17_observe(struct mwx_softc *sc, struct mwx_diag17_observation *obs,
+-    enum mwx_diag17_stage stage, uint16_t target_ms = 0)
++    enum mwx_diag17_stage stage, bool sample_dummy = false, uint16_t target_ms = 0)
+ {
+ 	struct mwx_diag17 &diag = sc->sc_diag17;
+ 	struct mwx_diag17_dma &d = obs->sample;
+@@ -3963,6 +3964,10 @@
+ 	d.own = mwx_read(sc, MT_CONN_ON_LPCTL);
+ 	d.host = __atomic_load_n(&sc->sc_mcu_diag_host_changes, __ATOMIC_RELAXED);
+ 	d.writes = __atomic_load_n(&sc->sc_mcu_diag_glo_writes, __ATOMIC_RELAXED);
++	if (sample_dummy) {
++		d.dummy = mwx_read(sc, MT_WFDMA_DUMMY_CR);
++		d.dummy_sampled = true;
++	}
+ 	if (!diag.capture_setup || diag.first_disabled.sample_time || d.glo == UINT32_MAX)
+ 		return;
+ 	if ((d.glo & enables) == enables) {
+@@ -3974,6 +3979,14 @@
+ 	}
+ }
+ 
++static const char *
++mwx_diag17_dummy_status(const struct mwx_diag17_dma &d)
++{
++	if (!d.dummy_sampled)
++		return "unsampled";
++	return d.dummy == UINT32_MAX ? "invalid" : "valid";
++}
++
+ static void
+ mwx_diag17_dma_log(struct mwx_softc *sc, const struct mwx_diag17_observation *obs,
+     bool timeline)
+@@ -3982,17 +3995,21 @@
+ 	const struct mwx_diag17_dma &prev = obs->preceding_enabled;
+ 	if (timeline)
+ 		MWX_DEV_LOG(sc,
+-		    "0017 DMA setup=%u stage=%s ticks=%llu target_ms=%u since_setup_ms=%llu glo=0x%08x own=0x%08x host=%u glo_writes=%u\n",
++		    "0017 DMA setup=%u stage=%s ticks=%llu target_ms=%u since_setup_ms=%llu glo=0x%08x own=0x%08x host=%u glo_writes=%u"
++		    " dummy=0x%08x dummy_status=%s\n",
+ 		    obs->generation, mwx_diag17_stage_name(d.stage), (unsigned long long)d.sample_time,
+ 		    d.target_ms, (unsigned long long)(obs->start ?
+-		    mwx_diag17_ms(d.sample_time - obs->start) : 0), d.glo, d.own, d.host, d.writes);
++		    mwx_diag17_ms(d.sample_time - obs->start) : 0), d.glo, d.own, d.host, d.writes,
++		    d.dummy, mwx_diag17_dummy_status(d));
+ 	if (obs->first_disable)
+ 		MWX_DEV_LOG(sc,
+-		    "0017 DMA first-disabled setup=%u ticks=%llu stage=%s glo=0x%08x own=0x%08x host=%u glo_writes=%u last_enabled_ticks=%llu stage=%s glo=0x%08x own=0x%08x host=%u glo_writes=%u\n",
++		    "0017 DMA first-disabled setup=%u ticks=%llu stage=%s glo=0x%08x own=0x%08x host=%u glo_writes=%u last_enabled_ticks=%llu stage=%s glo=0x%08x own=0x%08x host=%u glo_writes=%u"
++		    " dummy=0x%08x dummy_status=%s last_enabled_dummy=0x%08x last_enabled_dummy_status=%s\n",
+ 		    obs->generation, (unsigned long long)d.sample_time, mwx_diag17_stage_name(d.stage),
+ 		    d.glo, d.own, d.host, d.writes, (unsigned long long)prev.sample_time,
+ 		    prev.sample_time ? mwx_diag17_stage_name(prev.stage) : "none",
+-		    prev.glo, prev.own, prev.host, prev.writes);
++		    prev.glo, prev.own, prev.host, prev.writes, d.dummy, mwx_diag17_dummy_status(d),
++		    prev.dummy, mwx_diag17_dummy_status(prev));
+ }
+ 
+ static void
+@@ -4102,7 +4119,7 @@
+ 				diag.idle_samples++;
+ 		}
+ 		if (record)
+-			mwx_diag17_observe(sc, &obs, stage);
++			mwx_diag17_observe(sc, &obs, stage, true);
+ 		if (stage == MWX_DIAG17_SETUP_END)
+ 			mwx_diag17_arm(diag);
+ 	}
+@@ -4195,7 +4212,8 @@
+ 		/* Coalesce targets missed by a delayed callback. */
+ 		if (diag.capture_setup && due != diag.sample) {
+ 			diag.sample = due;
+-			mwx_diag17_observe(sc, &obs, MWX_DIAG17_ASYNC, mwx_diag17_targets_ms[due - 1]);
++			mwx_diag17_observe(sc, &obs, MWX_DIAG17_ASYNC, true,
++			    mwx_diag17_targets_ms[due - 1]);
+ 		}
+ 		if (!diag.overdue) {
+ 			const struct mwx_diag17_scan_record *oldest = NULL;
+diff --git a/tests/mt7902/test-mcu-timeout-snapshot.py b/tests/mt7902/test-mcu-timeout-snapshot.py
+--- a/tests/mt7902/test-mcu-timeout-snapshot.py
++++ b/tests/mt7902/test-mcu-timeout-snapshot.py
+@@ -625,6 +625,12 @@
+         for(auto action:actions)if(action.first=='w')++count;
+         return count;
+     };
++    auto count_dummy_reads=[](){
++        unsigned count=0;
++        for(auto reg:reads)if(reg==MT_WFDMA_DUMMY_CR)++count;
++        return count;
++    };
++    const std::vector<uint32_t> setup_reads{glo,MT_CONN_ON_LPCTL,MT_WFDMA_DUMMY_CR};
+     auto setup=[](mwx_softc &device){
+         auto generation=mwx_diag17_invalidate(&device);
+         mwx_diag17_checkpoint(&device,MWX_DIAG17_BSS_RESULT,generation);
+@@ -646,7 +652,7 @@
+     sc.sc_scan_seq_num=0;sc.sc_mcu_seq=8;
+     sc.sc_rxfwdlq.mq_desc=desc;sc.sc_rxfwdlq.mq_cons=1;
+     sc.sc_txmcuq.mq_cons=sc.sc_txmcuq.mq_prod=38;
+-    glo_after_doorbell=0;mmio[glo]=0x5030b875;
++    glo_after_doorbell=0;mmio[glo]=0x5030b875;mmio[MT_WFDMA_DUMMY_CR]=2;
+     simulated_time=ms(1000);
+     fail_timer=true;clear();mwx_diag17_init(&sc);
+     assert(!sc.sc_diag17.lock && reads.empty() && contains("diagnostics unavailable"));
+@@ -658,12 +664,24 @@
+     uint32_t first_setup=setup(sc);
+     assert(call->pending && call->deadline==ms(1002));
+     assert(contains("stage=bss-result") && contains("stage=setup-end") &&
+-        contains("stage=scan-deferred") && count_writes()==0);
++        contains("stage=scan-deferred") && contains("dummy=0x00000002 dummy_status=valid") &&
++        reads.size()==9 && count_dummy_reads()==3 && count_writes()==0);
++    clear();mwx_diag17_checkpoint(&sc,MWX_DIAG17_SCAN_DEFERRED);
++    assert(reads.empty());
++    for(unsigned i=0;i<3;i++){
++        clear();mwx_diag17_checkpoint(&sc,MWX_DIAG17_SCAN_IDLE);
++        assert(i<2 ? reads==setup_reads && contains("stage=scan-idle") : reads.empty());
++        assert(count_writes()==0);
++    }
+     clear();expire(call,ms(1002));
+-    assert(contains("target_ms=2 since_setup_ms=2") && diag.inflight==1);
++    assert(contains("target_ms=2 since_setup_ms=2") && reads==setup_reads &&
++        diag.inflight==1 && count_writes()==0);
++    mmio[MT_WFDMA_DUMMY_CR]=UINT32_MAX;
+     clear();expire(call,ms(1027));
+-    assert(contains("target_ms=20 since_setup_ms=27") && reads.size()==2 &&
++    assert(contains("target_ms=20 since_setup_ms=27") && reads==setup_reads &&
++        contains("dummy=0xffffffff dummy_status=invalid") &&
+         call->deadline==ms(1050) && diag.inflight==1);
++    mmio[MT_WFDMA_DUMMY_CR]=2;
+     clear();expire(call,ms(1252));
+     assert(!call->pending && diag.inflight==0 && contains("target_ms=250 since_setup_ms=252"));
+ 
+@@ -682,6 +700,9 @@
+         simulated_time=ms(1300+i*3000);
+         clear();assert(mt7921_mcu_hw_scan(&sc,0)==0);
+         assert(diag.serial==i+1 && count_writes()==1 && !diag.overdue);
++        // Only the original first-scan triplet reads DUMMY at the doorbell.
++        assert(count_dummy_reads()==(i==0 ? 3 : 0) &&
++            contains("dummy=0x00000000 dummy_status=unsampled"));
+         if(i==0){
+             assert(sleeps==1 && diag.history[0].slot==38 && diag.history[0].next==39);
+             assert(reference==std::vector<uint8_t>(tx_frame.data,tx_frame.data+tx_frame.len));
+@@ -716,7 +737,7 @@
+     desc[1].ctrl=MT_DMA_CTL_DMA_DONE;
+     mmio[MT_WFDMA0_HOST_INT_STA]=5;mmio[MT_MCU_CMD]=0x40;
+     clear();expire(call,join.submitted+ms(6004));
+-    assert(diag.overdue && !call->pending && count_writes()==0 && resets==0);
++    assert(diag.overdue && !call->pending && count_writes()==0 && count_dummy_reads()==0 && resets==0);
+     assert(contains("0017 overdue id=7") && contains("desc_valid=1 ctrl=0x80000000 done=1") &&
+         contains("int_sta=0x00000005") && contains("mcu=0x00000040"));
+     assert(contains("0017 scan history-done id=6") && contains("0017 scan history-submit id=7"));
+@@ -739,14 +760,20 @@
+     second_setup=setup(sc);
+     clear();call->fn(call->arg,nullptr);call->running=false;
+     assert(reads.empty() && diag.inflight==1); // stale callback cannot read
++    mmio[MT_WFDMA_DUMMY_CR]=0x80000002;
+     clear();expire(call,diag.start+ms(151));
+-    assert(contains("target_ms=150 since_setup_ms=151"));
++    assert(contains("target_ms=150 since_setup_ms=151") && reads==setup_reads);
+     uint64_t last_enabled=diag.last_enabled.sample_time;
+     mmio[glo]=glo_after_doorbell=0x5030b870;
++    mmio[MT_WFDMA_DUMMY_CR]=0;
+     clear();expire(call,diag.start+ms(201));
+     assert(diag.first_disabled.sample_time==simulated_time &&
++        diag.last_enabled.dummy==0x80000002 && diag.last_enabled.dummy_sampled &&
++        diag.first_disabled.dummy==0 && diag.first_disabled.dummy_sampled &&
+         contains("last_enabled_ticks="+std::to_string(last_enabled)) &&
+-        contains("host=8 glo_writes=5") && count_writes()==0);
++        contains("host=8 glo_writes=5") &&
++        contains("dummy=0x00000000 dummy_status=valid last_enabled_dummy=0x80000002 last_enabled_dummy_status=valid") &&
++        reads==setup_reads && count_writes()==0);
+     mmio[0x30c]=sc.sc_txmcuq.mq_prod;
+     sc.sc_txmcuq.mq_cons=sc.sc_txmcuq.mq_prod;
+     clear();assert(mt7921_mcu_hw_scan(&sc,0)==0 && count_writes()==1 && sleeps==0);
+@@ -802,7 +829,7 @@
+     call->pending=false;call->running=true;dequeued_call=call;
+     clear();mwx_diag17_invalidate(&sc,true);mwx_diag17_fini(&sc);
+     assert(reads.empty() && count_writes()==0 && !diag.lock && diag.inflight==0 && !dequeued_call);
+-    puts("PASS: actual mode 6 scan/MCU writes, completion and cancel paths, setup clock samples, enabled-to-disabled bracket, retained browse-to-join history, read-only overdue snapshot and stale timer/retry teardown");
++    puts("PASS: actual mode 6 scan/MCU paths, bounded DUMMY reads, raw enabled-to-disabled pair and read validity, retained browse-to-join history, read-only overdue snapshot and stale timer/retry teardown");
+ }
+ '''
+ out = root / "build/mt7902-timeout-snapshot" / datetime.now().strftime("%Y%m%d-%H%M%S-%f")

@@ -815,6 +815,17 @@ struct mt76_txwi {
 #define	MT_TXD5_TX_STATUS_FMT			(1U << 8)
 #define	MT_TXD5_PID				0x000000ff
 
+/* Connac2 host TX status record fields. */
+#define	MT_TXS0_TXS_FORMAT			0x01800000
+#define	MT_TXS0_TXOP_TIMEOUT			(1U << 20)
+#define	MT_TXS0_QUEUE_TIMEOUT			(1U << 18)
+#define	MT_TXS0_RTS_TIMEOUT			(1U << 17)
+#define	MT_TXS0_ACK_TIMEOUT			(1U << 16)
+#define	MT_TXS0_ACK_ERROR_MASK			0x00070000
+#define	MT_TXS0_TX_STATUS_HOST			(1U << 15)
+#define	MT_TXS2_WCID				0x03ff0000
+#define	MT_TXS3_PID				0xff000000
+
 #define	MT_TXD6_TX_IBF				(1U << 31)
 #define	MT_TXD6_TX_EBF				(1U << 30)
 #define	MT_TXD6_TX_RATE_MASK			0x3fff0000

@@ -1,0 +1,493 @@
+diff --git a/SimpleMtkWlan/hal_mwx/MtkMwx.cpp b/SimpleMtkWlan/hal_mwx/MtkMwx.cpp
+--- a/SimpleMtkWlan/hal_mwx/MtkMwx.cpp
++++ b/SimpleMtkWlan/hal_mwx/MtkMwx.cpp
+@@ -739,6 +739,83 @@
+ 	bool attempted;
+ };
+ 
++/*
++ * 0029: bounded observations of the MCU_EVENT_TX_DONE (eid 0x0f) payload.
++ * This path records the outer completion and any usable embedded status
++ * independently of the 0028 direct tracker. The txs[] array is 28 bytes (seven
++ * dwords); only words 0..6 are read and rsv1 is never borrowed as an
++ * eighth word.
++ */
++static constexpr unsigned mwx_diag29_capacity = 24;
++static constexpr unsigned mwx_diag29_txs_words = 7;
++static constexpr size_t mwx_diag29_event_size = 88;
++static constexpr size_t mwx_diag29_txs_offset = 28;
++static constexpr size_t mwx_diag29_prefix_size = mwx_diag29_txs_offset +
++    mwx_diag29_txs_words * sizeof(uint32_t);
++
++struct mwx_diag29_wire {
++	uint8_t		pid;
++	uint8_t		status;
++	uint16_t	seq;
++	uint8_t		wlan_idx;
++	uint8_t		tx_cnt;
++	uint16_t	tx_rate;
++	uint8_t		flag;
++	uint8_t		tid;
++	uint8_t		rsp_rate;
++	uint8_t		mcs;
++	uint8_t		bw;
++	uint8_t		tx_pwr;
++	uint8_t		reason;
++	uint8_t		rsv0[1];
++	uint32_t	delay;
++	uint32_t	timestamp;
++	uint32_t	applied_flag;
++	uint8_t		txs[28];
++	uint8_t		rsv1[32];
++} __packed;
++
++static_assert(sizeof(mwx_diag29_wire) == mwx_diag29_event_size,
++    "MT7902 MCU TX_DONE event size must match the pinned Linux layout");
++static_assert(__builtin_offsetof(mwx_diag29_wire, txs) ==
++    mwx_diag29_txs_offset, "MT7902 MCU TX_DONE embedded txs offset");
++static_assert(sizeof(((mwx_diag29_wire *)0)->txs) ==
++    mwx_diag29_txs_words * sizeof(uint32_t),
++    "MT7902 MCU TX_DONE embedded txs is seven dwords");
++
++enum class mwx_diag29_state : uint8_t {
++	matched, short_payload, all_zero, unissued, wrong_wcid, stale, duplicate
++};
++
++enum class mwx_diag29_inner : uint8_t {
++	truncated, all_zero, unsupported, conflict, valid
++};
++
++struct mwx_diag29_entry {
++	uint64_t at_ms, submit_ms, start_ms, epoch;
++	uint32_t join, peer, token;
++	int32_t outer_pid, outer_wcid, outer_status, outer_seq, tx_rate, tx_cnt;
++	int32_t tid, bw, tx_pwr, outer_reason;
++	uint32_t delay, timestamp, applied_flag;
++	uint32_t len, avail, inner_words;
++	int32_t inner_format, inner_pid, inner_wcid;
++	uint32_t raw[mwx_diag29_txs_words];
++	mwx_diag29_state state;
++	mwx_diag29_inner inner;
++	bool late;
++};
++
++struct mwx_diag29 {
++	/* Latest relevant observations form a ring so post-leave events win. */
++	mwx_diag29_entry entries[mwx_diag29_capacity];
++	bool seen[MT_PACKET_ID_MASK + 1];
++	unsigned used, next, samples;
++	uint32_t events, matched, late, duplicate, conflict, stale, unissued;
++	uint32_t wrong_wcid, unsupported, inner_empty, short_payload, empty;
++	uint32_t ignored, wrapped;
++	uint64_t revision, published_revision;
++};
++
+ struct mwx_diag27 : mwx_diag27_summary {
+ 	uint64_t revision, published_revision;
+ 	struct mwx_diag27_chan chan[mwx_diag27_channels];
+@@ -855,6 +932,7 @@
+ 	struct mwx_diag25_history sc_diag25;
+ 	struct mwx_diag27	sc_diag27;
+ 	struct mwx_diag28	sc_diag28;
++	struct mwx_diag29	sc_diag29;
+ #endif
+ 
+ 	/* phy / hw */
+@@ -2707,6 +2785,7 @@
+ 	history.epoch++;
+ 	history.resetting = begin;
+ 	sc->sc_diag28.revision++;
++	sc->sc_diag29.revision++;
+ 	if (begin) {
+ 		history.reset_floor = history.issued;
+ 		const auto now = mwx_diag24_now_ms();
+@@ -3033,6 +3112,370 @@
+ 	    sc->sc_tag->setProperty("Mtk7902AuthTxStatus", text)) {
+ 		IOSimpleLockLock(lock);
+ 		txs.published_revision = snap->revision;
++		IOSimpleLockUnlock(lock);
++	}
++	free(snap, M_DEVBUF, snapshot_size);
++}
++
++static const char *
++mwx_diag29_name(mwx_diag29_state state)
++{
++	switch (state) {
++	case mwx_diag29_state::matched:		return "matched";
++	case mwx_diag29_state::short_payload:	return "short";
++	case mwx_diag29_state::all_zero:		return "all-zero";
++	case mwx_diag29_state::unissued:		return "unissued-pid";
++	case mwx_diag29_state::wrong_wcid:		return "wrong-wcid";
++	case mwx_diag29_state::stale:		return "stale-epoch";
++	case mwx_diag29_state::duplicate:	return "duplicate";
++	}
++	return "unknown";
++}
++
++static const char *
++mwx_diag29_inner_name(mwx_diag29_inner state)
++{
++	switch (state) {
++	case mwx_diag29_inner::truncated:	return "truncated";
++	case mwx_diag29_inner::all_zero:		return "all-zero";
++	case mwx_diag29_inner::unsupported:	return "unsupported";
++	case mwx_diag29_inner::conflict:		return "conflict";
++	case mwx_diag29_inner::valid:		return "valid";
++	}
++	return "unknown";
++}
++
++/*
++ * Decode an MCU_EVENT_TX_DONE payload that the caller already stripped of
++ * its MCU RXD header. Mode 6 is the only gate, and only MT7902 WCL builds
++ * reach this code. Every field is read from bytes actually present in the
++ * mbuf; missing bytes stay unknown rather than being zero-filled and
++ * mistaken for evidence.
++ */
++static void
++mwx_diag29_tx_done(struct mwx_softc *sc, struct mbuf *m)
++{
++	auto lock = mwx_diag24_lock(sc);
++	if (!lock || sc->sc_hwtype != MWX_HW_MT7902 || sc->sc_mcu_diag != 6 ||
++	    sc->sc_ic.ic_opmode != IEEE80211_M_STA)
++		return;
++
++	const auto at_ms = mwx_diag24_now_ms();
++	const size_t len = mbuf_len(m);
++	uint8_t buf[mwx_diag29_prefix_size];
++	const size_t avail = len < sizeof(buf) ? len : sizeof(buf);
++	if (avail && mbuf_copydata(m, 0, avail, buf) != 0)
++		return;
++	if (avail < sizeof(buf))
++		memset(buf + avail, 0, sizeof(buf) - avail);
++
++	mwx_diag29_entry e = {};
++	e.at_ms = at_ms;
++	e.len = (uint32_t)len;
++	e.avail = (uint32_t)avail;
++	e.outer_pid = e.outer_wcid = e.outer_status = e.outer_seq = -1;
++	e.tx_rate = e.tx_cnt = e.tid = e.bw = e.tx_pwr = -1;
++	e.outer_reason = -1;
++	e.inner_format = e.inner_pid = e.inner_wcid = -1;
++
++	bool all_zero = true;
++	for (size_t i = 0; i < avail; i++) {
++		if (buf[i]) {
++			all_zero = false;
++			break;
++		}
++	}
++
++	if (avail >= 1)
++		e.outer_pid = buf[0];
++	if (avail >= 2)
++		e.outer_status = buf[1];
++	if (avail >= 4) {
++		uint16_t v;
++		memcpy(&v, buf + 2, sizeof(v));
++		e.outer_seq = le16toh(v);
++	}
++	if (avail >= 5)
++		e.outer_wcid = buf[4];
++	if (avail >= 6)
++		e.tx_cnt = buf[5];
++	if (avail >= 8) {
++		uint16_t v;
++		memcpy(&v, buf + 6, sizeof(v));
++		e.tx_rate = le16toh(v);
++	}
++	if (avail >= 10)
++		e.tid = buf[9];
++	if (avail >= 13)
++		e.bw = buf[12];
++	if (avail >= 14)
++		e.tx_pwr = buf[13];
++	if (avail >= 15)
++		e.outer_reason = buf[14];
++	if (avail >= 20) {
++		uint32_t v;
++		memcpy(&v, buf + 16, sizeof(v));
++		e.delay = le32toh(v);
++	}
++	if (avail >= 24) {
++		uint32_t v;
++		memcpy(&v, buf + 20, sizeof(v));
++		e.timestamp = le32toh(v);
++	}
++	if (avail >= 28) {
++		uint32_t v;
++		memcpy(&v, buf + 24, sizeof(v));
++		e.applied_flag = le32toh(v);
++	}
++
++	if (avail > mwx_diag29_txs_offset) {
++		const size_t bytes = avail - mwx_diag29_txs_offset;
++		const unsigned words = (unsigned)(bytes / sizeof(uint32_t));
++		e.inner_words = words < mwx_diag29_txs_words ? words :
++		    mwx_diag29_txs_words;
++	}
++	for (unsigned i = 0; i < e.inner_words; i++) {
++		uint32_t v;
++		memcpy(&v, buf + mwx_diag29_txs_offset + i * sizeof(v),
++		    sizeof(v));
++		e.raw[i] = le32toh(v);
++	}
++
++	bool inner_zero = true;
++	for (unsigned i = 0; i < e.inner_words; i++) {
++		if (e.raw[i]) {
++			inner_zero = false;
++			break;
++		}
++	}
++	if (e.inner_words >= 1)
++		e.inner_format = FIELD_GET(MT_TXS0_TXS_FORMAT, e.raw[0]);
++	if (e.inner_words >= 3)
++		e.inner_wcid = FIELD_GET(MT_TXS2_WCID, e.raw[2]);
++	if (e.inner_words >= 4)
++		e.inner_pid = FIELD_GET(MT_TXS3_PID, e.raw[3]);
++
++	/* The pinned decoder interprets PID and WCID in formats 0 and 1. */
++	if (e.inner_words < mwx_diag29_txs_words)
++		e.inner = mwx_diag29_inner::truncated;
++	else if (inner_zero)
++		e.inner = mwx_diag29_inner::all_zero;
++	else if (e.inner_format > 1)
++		e.inner = mwx_diag29_inner::unsupported;
++	else if (e.outer_wcid >= 0 &&
++	    (e.inner_pid != e.outer_pid || e.inner_wcid != e.outer_wcid))
++		e.inner = mwx_diag29_inner::conflict;
++	else if (e.inner_pid < MT_PACKET_ID_FIRST || e.inner_wcid >= MWX_WTBL_SIZE)
++		e.inner = mwx_diag29_inner::unsupported;
++	else
++		e.inner = mwx_diag29_inner::valid;
++
++	IOSimpleLockLock(lock);
++	auto &d = sc->sc_diag29;
++	mwx_diag27_bump(d.events);
++	switch (e.inner) {
++	case mwx_diag29_inner::truncated:	mwx_diag27_bump(d.short_payload); break;
++	case mwx_diag29_inner::all_zero:		mwx_diag27_bump(d.inner_empty); break;
++	case mwx_diag29_inner::unsupported:	mwx_diag27_bump(d.unsupported); break;
++	case mwx_diag29_inner::conflict:		mwx_diag27_bump(d.conflict); break;
++	case mwx_diag29_inner::valid:		break;
++	}
++
++	const auto &history = sc->sc_diag25;
++	const auto issued = sc->sc_diag28.issued;
++	if (e.outer_wcid < 0) {
++		e.state = mwx_diag29_state::short_payload;
++	} else if (all_zero) {
++		e.state = mwx_diag29_state::all_zero;
++		mwx_diag27_bump(d.empty);
++	} else if (e.outer_pid < MT_PACKET_ID_FIRST ||
++	    e.outer_pid >= MT_PACKET_ID_FIRST + (int)issued) {
++		e.state = mwx_diag29_state::unissued;
++		mwx_diag27_bump(d.unissued);
++	} else {
++		const auto &ref = sc->sc_diag28.entries[e.outer_pid - MT_PACKET_ID_FIRST];
++		if (history.resetting || ref.epoch != history.epoch ||
++		    e.at_ms < ref.submit_ms) {
++			e.state = mwx_diag29_state::stale;
++			mwx_diag27_bump(d.stale);
++		} else if (e.outer_wcid != ref.wcid) {
++			e.state = mwx_diag29_state::wrong_wcid;
++			mwx_diag27_bump(d.wrong_wcid);
++		} else if (d.seen[e.outer_pid]) {
++			e.state = mwx_diag29_state::duplicate;
++			mwx_diag27_bump(d.duplicate);
++		} else {
++			const auto &join = sc->sc_diag24;
++			e.state = mwx_diag29_state::matched;
++			e.join = ref.join;
++			e.peer = ref.peer;
++			e.start_ms = ref.start_ms;
++			e.epoch = ref.epoch;
++			e.token = ref.token;
++			e.submit_ms = ref.submit_ms;
++			e.late = !join.active || join.join != e.join ||
++			    join.started_ms != e.start_ms || join.peer != e.peer;
++			/* 0028 PIDs are never reused, including across reset. */
++			d.seen[e.outer_pid] = true;
++			mwx_diag27_bump(d.matched);
++			if (e.late)
++				mwx_diag27_bump(d.late);
++		}
++	}
++
++	const bool relevant = (e.outer_pid >= MT_PACKET_ID_FIRST &&
++	    e.outer_pid < MT_PACKET_ID_FIRST + (int)issued) ||
++	    (e.inner_pid >= MT_PACKET_ID_FIRST &&
++	    e.inner_pid < MT_PACKET_ID_FIRST + (int)issued);
++	if (e.state != mwx_diag29_state::duplicate &&
++	    (relevant || e.state != mwx_diag29_state::unissued)) {
++		d.entries[d.next] = e;
++		d.next = (d.next + 1) % mwx_diag29_capacity;
++		if (d.used < mwx_diag29_capacity)
++			d.used++;
++		else
++			mwx_diag27_bump(d.wrapped);
++	} else {
++		mwx_diag27_bump(d.ignored);
++	}
++	const bool sample = d.samples < 24;
++	if (sample)
++		d.samples++;
++	d.revision++;
++	IOSimpleLockUnlock(lock);
++
++	if (sample)
++		MWX_DEV_LOG(sc,
++		    "0029 txdone at_ms=%llu len=%u avail=%u state=%s outer_pid=%d outer_wcid=%d "
++		    "outer_status=%d tx_cnt=%d reason=%d inner_words=%u inner_pid=%d inner_wcid=%d "
++		    "inner_format=%d matched_pid=%u\n",
++		    e.at_ms, e.len, e.avail, mwx_diag29_name(e.state), e.outer_pid,
++		    e.outer_wcid, e.outer_status, e.tx_cnt, e.outer_reason,
++		    e.inner_words, e.inner_pid, e.inner_wcid, e.inner_format,
++		    e.state == mwx_diag29_state::matched ? (unsigned)e.outer_pid : 0);
++}
++
++static constexpr size_t mwx_diag29_line_size = 640;
++
++static bool
++mwx_diag29_format(char *text, size_t size, const mwx_diag29 &d, uint64_t epoch)
++{
++	int n = snprintf(text, size,
++	    "0029 txdone epoch=%llu events=%u matched=%u late=%u duplicate=%u conflict=%u "
++	    "stale=%u unissued=%u wrong_wcid=%u unsupported=%u inner_empty=%u short=%u "
++	    "empty=%u ignored=%u wrapped=%u samples=%u\n",
++	    epoch, d.events, d.matched, d.late, d.duplicate, d.conflict, d.stale,
++	    d.unissued, d.wrong_wcid, d.unsupported, d.inner_empty,
++	    d.short_payload, d.empty, d.ignored, d.wrapped, d.samples);
++	if (n < 0 || (size_t)n >= size)
++		return false;
++	size_t off = n;
++	const unsigned start = (d.next + mwx_diag29_capacity - d.used) %
++	    mwx_diag29_capacity;
++	for (unsigned row = 0; row < d.used; row++) {
++		const auto &e = d.entries[(start + row) % mwx_diag29_capacity];
++		const bool matched = e.state == mwx_diag29_state::matched;
++		const bool consistent = matched && e.inner == mwx_diag29_inner::valid;
++		const bool host = e.inner_words && (e.raw[0] & MT_TXS0_TX_STATUS_HOST);
++		const bool wireless = consistent && host;
++		const char *ack = !wireless ? "unknown" :
++		    (e.raw[0] & MT_TXS0_ACK_ERROR_MASK) ? "error-bits-set" :
++		    "error-bits-clear";
++		const char *identity = !matched ? "none" : consistent ? "outer+inner" : "outer";
++		char status[8], reason[8], applied[12], delay[12], timestamp[12];
++		char timeouts[64] = "timeouts=unknown";
++
++		if (wireless)
++			snprintf(timeouts, sizeof(timeouts),
++			    "ack_timeout=%u rts_timeout=%u queue_timeout=%u txop_timeout=%u",
++			    !!(e.raw[0] & MT_TXS0_ACK_TIMEOUT), !!(e.raw[0] & MT_TXS0_RTS_TIMEOUT),
++			    !!(e.raw[0] & MT_TXS0_QUEUE_TIMEOUT), !!(e.raw[0] & MT_TXS0_TXOP_TIMEOUT));
++		snprintf(delay, sizeof(delay), e.avail >= 20 ? "%u" : "na", e.delay);
++		snprintf(timestamp, sizeof(timestamp), e.avail >= 24 ? "%u" : "na", e.timestamp);
++
++		if (e.outer_status < 0)
++			snprintf(status, sizeof(status), "na");
++		else
++			snprintf(status, sizeof(status), "0x%02x", e.outer_status);
++		if (e.outer_reason < 0)
++			snprintf(reason, sizeof(reason), "na");
++		else
++			snprintf(reason, sizeof(reason), "0x%02x", e.outer_reason);
++		if (e.avail < 28)
++			snprintf(applied, sizeof(applied), "na");
++		else
++			snprintf(applied, sizeof(applied), "0x%08x",
++			    (unsigned)e.applied_flag);
++
++		n = snprintf(text + off, size - off,
++		    "0029 txdone at_ms=%llu len=%u avail=%u state=%s identity=%s "
++		    "completion=%s late=%u inner=%s ack=%s %s outer_pid=%d outer_wcid=%d "
++		    "outer_status=%s outer_seq=%d tx_rate=%d tx_cnt=%d tid=%d bw=%d "
++		    "tx_pwr=%d outer_reason=%s delay=%s ts=%s applied=%s "
++		    "inner_words=%u inner_format=%d inner_pid=%d inner_wcid=%d "
++		    "inner_host=%u join=%u peer=%u start_ms=%llu epoch=%llu token=%u "
++		    "submit_ms=%llu raw7=",
++		    e.at_ms, e.len, e.avail, mwx_diag29_name(e.state), identity,
++		    matched ? "observed" : "unknown", e.late, mwx_diag29_inner_name(e.inner),
++		    ack, timeouts, e.outer_pid, e.outer_wcid, status,
++		    e.outer_seq, e.tx_rate, e.tx_cnt, e.tid, e.bw, e.tx_pwr,
++		    reason, delay, timestamp, applied, e.inner_words,
++		    e.inner_format, e.inner_pid, e.inner_wcid,
++		    (unsigned)host,
++		    e.join, e.peer, e.start_ms, e.epoch, e.token, e.submit_ms);
++		if (n < 0 || (size_t)n >= size - off)
++			return false;
++		off += n;
++		for (unsigned w = 0; w < e.inner_words; w++) {
++			n = snprintf(text + off, size - off, "%s%08x",
++			    w ? "/" : "", e.raw[w]);
++			if (n < 0 || (size_t)n >= size - off)
++				return false;
++			off += n;
++		}
++		if (!e.inner_words) {
++			n = snprintf(text + off, size - off, "none");
++			if (n < 0 || (size_t)n >= size - off)
++				return false;
++			off += n;
++		}
++		if (size - off < 2)
++			return false;
++		text[off++] = '\n';
++		text[off] = '\0';
++	}
++	return true;
++}
++
++static void
++mwx_diag29_publish(struct mwx_softc *sc)
++{
++	auto lock = mwx_diag24_lock(sc);
++	if (!lock || !sc->sc_tag || sc->sc_hwtype != MWX_HW_MT7902 ||
++	    sc->sc_mcu_diag != 6 || sc->sc_ic.ic_opmode != IEEE80211_M_STA)
++		return;
++	auto &d = sc->sc_diag29;
++	IOSimpleLockLock(lock);
++	const bool dirty = d.revision != d.published_revision;
++	IOSimpleLockUnlock(lock);
++	if (!dirty)
++		return;
++
++	const size_t text_size = mwx_diag29_line_size * mwx_diag29_capacity + 256;
++	const auto snapshot_size = sizeof(mwx_diag29) + text_size;
++	auto snap = static_cast<mwx_diag29 *>(malloc(snapshot_size, M_DEVBUF,
++	    M_NOWAIT));
++	if (!snap)
++		return;
++	IOSimpleLockLock(lock);
++	*snap = d;
++	const auto epoch = sc->sc_diag25.epoch;
++	IOSimpleLockUnlock(lock);
++	auto text = reinterpret_cast<char *>(snap + 1);
++	if (mwx_diag29_format(text, text_size, *snap, epoch) &&
++	    sc->sc_tag->setProperty("Mtk7902TxDoneDiag", text)) {
++		IOSimpleLockLock(lock);
++		d.published_revision = snap->revision;
+ 		IOSimpleLockUnlock(lock);
+ 	}
+ 	free(snap, M_DEVBUF, snapshot_size);
+@@ -8404,6 +8847,10 @@
+ 		uint8_t		rsv1[32];
+ 	} __packed *event;
+ 
++#ifdef AIRPORT_WCL
++	/* The MCU RXD header is already stripped by mwx_mcu_rx_event(). */
++	mwx_diag29_tx_done(sc, m);
++#endif
+ 	if (mbuf_len(m) < sizeof(*event))
+ 		return;
+ 	event = mtod(m, struct mt7921_mcu_tx_done_event *);
+@@ -11933,6 +12380,7 @@
+ 		mwx_diag25_publish(sc);
+ 		mwx_diag27_publish(sc);
+ 		mwx_diag28_publish(sc);
++		mwx_diag29_publish(sc);
+ 	}
+ #endif
+ 	if (sc == NULL || !sc->sc_fw_loaded || sc->sc_resetting ||

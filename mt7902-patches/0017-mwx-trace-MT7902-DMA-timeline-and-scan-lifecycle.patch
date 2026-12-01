@@ -1,0 +1,1353 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: MT7902 development <mt7902@localhost>
+Date: Sun, 22 Nov 2026 03:22:30 +0800
+Subject: [PATCH 0017] mwx: trace MT7902 DMA timeline and scan lifecycle
+
+Mode 6 extends mode 5 with read-only WFDMA sampling at successful setup
+and around the first 250 ms of each captured setup. Track actual scan
+doorbells and matching events across a WCL MAC re-enable. Capture the
+shared event ring and command progress once, when a recorded scan first
+exceeds its observation interval. Invalidate the scheduled observations
+at lifecycle boundaries and drain the timer before freeing resources.
+
+Exercise the actual setup hooks and MCU scan command paths in host
+validation. Prepared against the retained 0016 working source. The
+zero From ID is a placeholder. Hardware validation is pending.
+---
+diff --git a/SimpleMtkWlan/hal_mwx/MtkMwx.cpp b/SimpleMtkWlan/hal_mwx/MtkMwx.cpp
+--- a/SimpleMtkWlan/hal_mwx/MtkMwx.cpp
++++ b/SimpleMtkWlan/hal_mwx/MtkMwx.cpp
+@@ -56,6 +56,7 @@
+ #include "WCL/WCL.hpp"
+ #endif
+ 
++#include <kern/thread_call.h>
+ #include <linux/kernel.h>
+ #include <linux/types.h>
+ #include <linux/bitfield.h>
+@@ -517,6 +518,66 @@
+ struct mwx_setkey_task_arg {
+ 	struct ieee80211_node	*ni;
+ 	struct ieee80211_key	*k;
++};
++
++enum mwx_diag17_stage {
++	MWX_DIAG17_BSS_RESULT,
++	MWX_DIAG17_SETUP_END,
++	MWX_DIAG17_SCAN_DEFERRED,
++	MWX_DIAG17_SCAN_IDLE,
++	MWX_DIAG17_ASYNC,
++	MWX_DIAG17_SCAN_PRE,
++	MWX_DIAG17_SCAN_POST,
++	MWX_DIAG17_OVERDUE,
++};
++
++enum mwx_diag17_scan_state {
++	MWX_DIAG17_PENDING,
++	MWX_DIAG17_DONE,
++	MWX_DIAG17_CANCELED,
++};
++
++struct mwx_diag17_dma {
++	uint64_t sample_time;
++	uint32_t glo, own, host, writes;
++	enum mwx_diag17_stage stage;
++	uint16_t target_ms;
++};
++
++struct mwx_diag17_rings {
++	uint32_t tx_cpu, tx_dma, event_cpu, event_dma, event_cons, events;
++};
++
++struct mwx_diag17_scan_record {
++	uint64_t id, submitted, deadline, finished;
++	uint32_t generation, firmware;
++	uint16_t slot, next;
++	uint8_t seq, mcu_seq;
++	bool browse, join, background;
++	enum mwx_diag17_scan_state state;
++	struct mwx_diag17_rings tx, done;
++};
++
++static const uint16_t mwx_diag17_targets_ms[] = { 2, 8, 20, 50, 100, 150, 200, 250 };
++static const uint16_t mwx_diag17_fg_ms = 6000, mwx_diag17_bg_ms = 15000;
++static const unsigned mwx_diag17_history_size = 16;
++static const unsigned mwx_diag17_setup_limit = 8;
++
++struct mwx_diag17 {
++	IOSimpleLock *lock;
++	thread_call_t call;
++	unsigned inflight;
++	bool detaching;
++	uint32_t generation, setups;
++	bool active, capture_setup, saw_deferred, overdue;
++	unsigned sample, idle_samples;
++	uint64_t start;
++	uint64_t offsets[nitems(mwx_diag17_targets_ms)], fg_ticks, bg_ticks;
++	struct mwx_diag17_dma last_enabled, first_disabled;
++	uint64_t serial;
++	struct mwx_diag17_scan_record history[mwx_diag17_history_size];
++	/* A late event can carry the same seven-bit sequence after wrap. */
++	uint32_t retired_firmware[128];
+ };
+ 
+ struct mwx_softc {
+@@ -610,7 +671,7 @@
+ #define	MWX_SKIP_CMD_MAX		16
+ 	uint32_t		sc_skip_cmd[MWX_SKIP_CMD_MAX];
+ 	int			sc_n_skip_cmd;
+-	int			sc_mcu_diag;	/* 1: capability, 2: register, 3: activation, 4: MMIO, 5: scan */
++	int			sc_mcu_diag;	/* 1: capability, 2: register, 3: activation, 4: MMIO, 5/6: scan */
+ 	uint32_t		sc_mcu_diag_snapshots;
+ 	uint32_t		sc_mcu_diag_samples;
+ 	uint32_t		sc_mcu_diag_host_changes;
+@@ -620,6 +681,8 @@
+ 	uint32_t		sc_mcu_diag_scan_epoch;	/* low bit: scan captured */
+ 	uint32_t		sc_mcu_diag_glo_writes;
+ 	uint32_t		sc_mcu_diag_glo_logs;
++
++	struct mwx_diag17	sc_diag17;
+ 
+ 	/* phy / hw */
+ 	struct mwx_hw_capa	sc_capa;
+@@ -815,7 +878,9 @@
+ };
+ struct mwx_mcu_diag_scan {
+ 	struct mwx_mcu_diag_scan_sample request;
+-	uint32_t epoch;
++	uint32_t epoch, generation;
++	bool capture_request;
++	bool browse;
+ 	uint8_t scan_seq;
+ 	bool join;
+ 	bool background;
+@@ -829,6 +894,19 @@
+ 	int next;
+ 	const struct mwx_mcu_diag_scan *scan;
+ };
++static void mwx_diag17_init(struct mwx_softc *);
++static void mwx_diag17_fini(struct mwx_softc *);
++static uint32_t mwx_diag17_invalidate(struct mwx_softc *, bool = false);
++static void mwx_diag17_checkpoint(struct mwx_softc *, enum mwx_diag17_stage,
++    uint32_t = 0);
++static uint32_t mwx_diag17_scan_generation(struct mwx_softc *);
++static void mwx_diag17_scan_submit(struct mwx_softc *, struct mwx_queue *,
++    struct mwx_mcu_diag_tx *, struct mwx_mcu_diag_scan_sample *,
++    struct mwx_mcu_diag_scan_sample *);
++static void mwx_diag17_scan_done(struct mwx_softc *, uint8_t);
++static uint64_t mwx_diag17_cancel_id(struct mwx_softc *, uint8_t);
++static void mwx_diag17_cancel(struct mwx_softc *, uint64_t);
++
+ int	mwx_dma_tx_enqueue(struct mwx_softc *, struct mwx_queue *,
+ 	    struct mbuf *, struct mwx_mcu_diag_tx *);
+ int	mwx_dma_txwi_enqueue(struct mwx_softc *, struct mwx_queue *,
+@@ -981,13 +1059,14 @@
+ static inline bool
+ mwx_mcu_diag_mmio_only(struct mwx_softc *sc)
+ {
+-	return sc->sc_mcu_diag == 4 || sc->sc_mcu_diag == 5;
++	return sc->sc_mcu_diag == 4 || sc->sc_mcu_diag == 5 || sc->sc_mcu_diag == 6;
+ }
+ 
+ static inline bool
+ mwx_mcu_diag_scan_mode(struct mwx_softc *sc)
+ {
+-	return sc->sc_hwtype == MWX_HW_MT7902 && sc->sc_mcu_diag == 5;
++	return sc->sc_hwtype == MWX_HW_MT7902 &&
++	    (sc->sc_mcu_diag == 5 || sc->sc_mcu_diag == 6);
+ }
+ 
+ /* Capture the existing RMW input and bus write intent without a readback. */
+@@ -1128,6 +1207,7 @@
+ 	struct ieee80211com *ic = &sc->sc_ic;
+ 	struct mwx_node *mn;
+ 	const uint8_t *lladdr = ((struct arpcom *)ifp)->ac_enaddr;
++	uint32_t diag_generation = mwx_diag17_invalidate(sc);
+ 	int rv;
+ 
+ 	if (!sc->sc_fw_loaded) {
+@@ -1202,6 +1282,7 @@
+ 		MWX_DEV_LOG(sc, "init add dev failed error=%d\n", rv);
+ 		return rv;
+ 	}
++	mwx_diag17_checkpoint(sc, MWX_DIAG17_BSS_RESULT, diag_generation);
+ 	MWX_DEV_LOG(sc, "init add dev ok\n");
+ 
+ 	rv = mt7921_mcu_set_tx(sc, &sc->sc_vif);
+@@ -1304,6 +1385,7 @@
+ 	}
+ 
+ 	ifp->if_flags |= IFF_RUNNING;
++	mwx_diag17_checkpoint(sc, MWX_DIAG17_SETUP_END, diag_generation);
+ 	ifq_clr_oactive(&ifp->if_snd);
+ 	MWX_DEV_LOG(sc, "init interface running flags=0x%x\n", ifp->if_flags);
+ 
+@@ -1335,6 +1417,7 @@
+ 	int s = splnet();
+ 	int was_running = (ifp->if_flags & IFF_RUNNING) != 0;
+ 
++	mwx_diag17_invalidate(sc);
+ 	DPRINTF("%s: stop\n", DEVNAME(sc));
+ 
+ 	/*
+@@ -1786,6 +1869,7 @@
+ 			 * request queues this SCAN transition again (SCAN is exempt
+ 			 * from duplicate-state suppression in mwx_newstate).
+ 			 */
++			mwx_diag17_checkpoint(sc, MWX_DIAG17_SCAN_DEFERRED);
+ 			MWX_DEV_LOG(sc, "0011 initial scan deferred: waiting for WCL request\n");
+ 			splx(s);
+ 			return;
+@@ -2806,8 +2890,10 @@
+ 			    MT_HW_CHIPID);
+ 		else if (sc->sc_mcu_diag == 4)
+ 			MWX_DEV_LOG(sc, "0015 MCU diagnostics mode=4 host-MMIO only\n");
+-		else if (mwx_mcu_diag_scan_mode(sc))
++		else if (sc->sc_mcu_diag == 5)
+ 			MWX_DEV_LOG(sc, "0016 MCU diagnostics mode=5 requested-scan MMIO\n");
++		else if (sc->sc_mcu_diag == 6)
++			MWX_DEV_LOG(sc, "0017 MCU diagnostics mode=6 scan lifecycle and DMA timeline\n");
+ 	}
+ 
+ 	memtype = pci_mapreg_type(pa->pa_pc, pa->pa_tag, PCI_MAPREG_START);
+@@ -3120,6 +3206,9 @@
+ 	task_set(&sc->sc_scan_task, mwx_end_scan_task, sc, "mwx_scan");
+ 	timeout_set(&sc->sc_reset_to, mwx_reset_timeo, sc);
+ 
++	if (sc->sc_hwtype == MWX_HW_MT7902 && sc->sc_mcu_diag == 6)
++		mwx_diag17_init(sc);
++
+ 	/*
+ 	 * We cannot read the MAC address without loading the
+ 	 * firmware from disk. Postpone until mountroot is done.
+@@ -3159,6 +3248,7 @@
+ 	if (sc->sc_resetting || sc->sc_detaching)
+ 		return;
+ 	sc->sc_resetting = 1;
++	mwx_diag17_invalidate(sc);
+ 	task_add(sc->sc_nswq, &sc->sc_reset_task);
+ }
+ 
+@@ -3829,6 +3919,496 @@
+ 	    s->event_cons, s->events);
+ }
+ 
++struct mwx_diag17_observation {
++	struct mwx_diag17_dma sample, preceding_enabled;
++	uint64_t start;
++	uint32_t generation;
++	bool first_disable;
++};
++
++static const char *
++mwx_diag17_stage_name(enum mwx_diag17_stage stage)
++{
++	static const char *const names[] = {
++		"bss-result", "setup-end", "scan-deferred", "scan-idle", "async",
++		"scan-pre-doorbell", "scan-post-doorbell", "overdue"
++	};
++	return names[stage];
++}
++
++static uint64_t
++mwx_diag17_ms(uint64_t sample_time)
++{
++	uint64_t ns;
++	absolutetime_to_nanoseconds(sample_time, &ns);
++	return ns / 1000000;
++}
++
++/* The diagnostic lock serializes observations with setup and invalidation.
++ * Reads of live DMA and interrupt state are sequential. */
++static void
++mwx_diag17_observe(struct mwx_softc *sc, struct mwx_diag17_observation *obs,
++    enum mwx_diag17_stage stage, uint16_t target_ms = 0)
++{
++	struct mwx_diag17 &diag = sc->sc_diag17;
++	struct mwx_diag17_dma &d = obs->sample;
++	const uint32_t enables = MT_WFDMA0_GLO_CFG_TX_DMA_EN | MT_WFDMA0_GLO_CFG_RX_DMA_EN;
++
++	obs->generation = diag.generation;
++	obs->start = diag.start;
++	d.sample_time = mach_absolute_time();
++	d.stage = stage;
++	d.target_ms = target_ms;
++	d.glo = mwx_read(sc, MT_WFDMA0_GLO_CFG);
++	d.own = mwx_read(sc, MT_CONN_ON_LPCTL);
++	d.host = __atomic_load_n(&sc->sc_mcu_diag_host_changes, __ATOMIC_RELAXED);
++	d.writes = __atomic_load_n(&sc->sc_mcu_diag_glo_writes, __ATOMIC_RELAXED);
++	if (!diag.capture_setup || diag.first_disabled.sample_time || d.glo == UINT32_MAX)
++		return;
++	if ((d.glo & enables) == enables) {
++		diag.last_enabled = d;
++	} else {
++		obs->first_disable = true;
++		obs->preceding_enabled = diag.last_enabled;
++		diag.first_disabled = d;
++	}
++}
++
++static void
++mwx_diag17_dma_log(struct mwx_softc *sc, const struct mwx_diag17_observation *obs,
++    bool timeline)
++{
++	const struct mwx_diag17_dma &d = obs->sample;
++	const struct mwx_diag17_dma &prev = obs->preceding_enabled;
++	if (timeline)
++		MWX_DEV_LOG(sc,
++		    "0017 DMA setup=%u stage=%s ticks=%llu target_ms=%u since_setup_ms=%llu glo=0x%08x own=0x%08x host=%u glo_writes=%u\n",
++		    obs->generation, mwx_diag17_stage_name(d.stage), (unsigned long long)d.sample_time,
++		    d.target_ms, (unsigned long long)(obs->start ?
++		    mwx_diag17_ms(d.sample_time - obs->start) : 0), d.glo, d.own, d.host, d.writes);
++	if (obs->first_disable)
++		MWX_DEV_LOG(sc,
++		    "0017 DMA first-disabled setup=%u ticks=%llu stage=%s glo=0x%08x own=0x%08x host=%u glo_writes=%u last_enabled_ticks=%llu stage=%s glo=0x%08x own=0x%08x host=%u glo_writes=%u\n",
++		    obs->generation, (unsigned long long)d.sample_time, mwx_diag17_stage_name(d.stage),
++		    d.glo, d.own, d.host, d.writes, (unsigned long long)prev.sample_time,
++		    prev.sample_time ? mwx_diag17_stage_name(prev.stage) : "none",
++		    prev.glo, prev.own, prev.host, prev.writes);
++}
++
++static void
++mwx_diag17_read_rings(struct mwx_softc *sc, struct mwx_diag17_rings *rings)
++{
++	struct mwx_queue *tx = &sc->sc_txmcuq, *event = &sc->sc_rxfwdlq;
++
++	rings->tx_cpu = mwx_read(sc, tx->mq_regbase + MT_DMA_CPU_IDX);
++	rings->tx_dma = mwx_read(sc, tx->mq_regbase + MT_DMA_DMA_IDX);
++	rings->event_cpu = mwx_read(sc, event->mq_regbase + MT_DMA_CPU_IDX);
++	rings->event_dma = mwx_read(sc, event->mq_regbase + MT_DMA_DMA_IDX);
++	rings->event_cons = __atomic_load_n(&event->mq_cons, __ATOMIC_RELAXED);
++	rings->events = __atomic_load_n(&sc->sc_rx_pkt_event, __ATOMIC_RELAXED);
++}
++
++static void
++mwx_diag17_scan_log(struct mwx_softc *sc, const char *what,
++    const struct mwx_diag17_scan_record *r, const struct mwx_diag17_rings *rings)
++{
++	MWX_DEV_LOG(sc,
++	    "0017 scan %s id=%llu setup=%u fw=%u submit_ticks=%llu end_ticks=%llu state=%u seq=%u mcu_seq=%u browse=%u join=%u bg=%u slot=%u next=%u tx=%u/%u event=%u/%u cons=%u events=%u\n",
++	    what, (unsigned long long)r->id, r->generation, r->firmware,
++	    (unsigned long long)r->submitted, (unsigned long long)r->finished,
++	    r->state, r->seq, r->mcu_seq, r->browse, r->join, r->background, r->slot,
++	    r->next, rings->tx_cpu, rings->tx_dma, rings->event_cpu, rings->event_dma,
++	    rings->event_cons, rings->events);
++}
++
++/* Every scheduled or executing invocation carries one inflight reference.
++ * Replacement keeps that reference; cancellation or the callback drops it. */
++static void
++mwx_diag17_arm(struct mwx_diag17 &diag)
++{
++	uint64_t deadline = 0;
++	if (diag.active && diag.capture_setup && diag.sample < nitems(diag.offsets))
++		deadline = diag.start + diag.offsets[diag.sample];
++	if (diag.active && !diag.overdue) {
++		for (const auto &r : diag.history) {
++			if (r.id && r.state == MWX_DIAG17_PENDING &&
++			    (deadline == 0 || r.deadline < deadline))
++				deadline = r.deadline;
++		}
++	}
++	if (deadline) {
++		if (!thread_call_enter_delayed(diag.call, deadline))
++			diag.inflight++;
++	} else if (thread_call_cancel(diag.call)) {
++		diag.inflight--;
++	}
++}
++
++static void
++mwx_diag17_retire(struct mwx_diag17 &diag, struct mwx_diag17_scan_record &r)
++{
++	r.state = MWX_DIAG17_CANCELED;
++	r.finished = mach_absolute_time();
++	diag.retired_firmware[r.seq] = r.firmware;
++}
++
++static uint32_t
++mwx_diag17_invalidate(struct mwx_softc *sc, bool detaching)
++{
++	struct mwx_diag17 &diag = sc->sc_diag17;
++	if (diag.lock == NULL)
++		return 0;
++	IOSimpleLockLock(diag.lock);
++	diag.detaching |= detaching;
++	diag.active = false;
++	diag.start = 0;
++	diag.sample = diag.idle_samples = 0;
++	diag.saw_deferred = false;
++	diag.last_enabled = diag.first_disabled = {};
++	diag.capture_setup = diag.setups < mwx_diag17_setup_limit;
++	for (auto &r : diag.history) {
++		if (r.id && r.state == MWX_DIAG17_PENDING)
++			mwx_diag17_retire(diag, r);
++	}
++	uint32_t next = ++diag.generation;
++	mwx_diag17_arm(diag);
++	IOSimpleLockUnlock(diag.lock);
++	return next;
++}
++
++static void
++mwx_diag17_checkpoint(struct mwx_softc *sc, enum mwx_diag17_stage stage,
++    uint32_t generation)
++{
++	struct mwx_diag17 &diag = sc->sc_diag17;
++	struct mwx_diag17_observation obs = {};
++	if (diag.lock == NULL)
++		return;
++	IOSimpleLockLock(diag.lock);
++	if (!diag.detaching && (generation ? generation == diag.generation : diag.active)) {
++		if (stage == MWX_DIAG17_BSS_RESULT && diag.capture_setup)
++			diag.setups++;
++		if (stage == MWX_DIAG17_SETUP_END && generation) {
++			diag.active = true;
++			diag.start = mach_absolute_time();
++		}
++		bool record = diag.capture_setup;
++		if (stage == MWX_DIAG17_SCAN_DEFERRED) {
++			record &= !diag.saw_deferred;
++			diag.saw_deferred = true;
++		} else if (stage == MWX_DIAG17_SCAN_IDLE) {
++			record &= diag.idle_samples < 2;
++			if (record)
++				diag.idle_samples++;
++		}
++		if (record)
++			mwx_diag17_observe(sc, &obs, stage);
++		if (stage == MWX_DIAG17_SETUP_END)
++			mwx_diag17_arm(diag);
++	}
++	IOSimpleLockUnlock(diag.lock);
++	if (obs.sample.sample_time)
++		mwx_diag17_dma_log(sc, &obs, true);
++}
++
++struct mwx_diag17_overdue {
++	uint64_t id, sample_time, elapsed_ms;
++	unsigned count;
++	uint32_t sta, ena, mask, mcu, ctrl, buf0, buf1, info, cons_after;
++	bool desc_valid;
++	struct mwx_diag17_observation dma;
++	struct mwx_diag17_rings rings;
++	struct mwx_diag17_scan_record history[mwx_diag17_history_size];
++};
++
++static void
++mwx_diag17_snapshot(struct mwx_softc *sc, const struct mwx_diag17_scan_record &scan,
++    struct mwx_diag17_overdue *snap)
++{
++	struct mwx_diag17 &diag = sc->sc_diag17;
++	struct mwx_queue &event = sc->sc_rxfwdlq;
++	snap->id = scan.id;
++	snap->sample_time = mach_absolute_time();
++	snap->elapsed_ms = mwx_diag17_ms(snap->sample_time - scan.submitted);
++	mwx_diag17_observe(sc, &snap->dma, MWX_DIAG17_OVERDUE);
++	snap->sta = mwx_read(sc, MT_WFDMA0_HOST_INT_STA);
++	snap->ena = mwx_read(sc, MT_WFDMA0_HOST_INT_ENA);
++	snap->mask = __atomic_load_n(&sc->sc_intr_mask, __ATOMIC_RELAXED);
++	snap->mcu = mwx_read(sc, MT_MCU_CMD);
++	mwx_diag17_read_rings(sc, &snap->rings);
++	uint32_t cons = snap->rings.event_cons;
++	if (event.mq_desc && cons < event.mq_count) {
++		const volatile struct mwx_desc *desc = &event.mq_desc[cons];
++		snap->desc_valid = true;
++		snap->ctrl = le32toh(desc->ctrl);
++		snap->buf0 = le32toh(desc->buf0);
++		snap->buf1 = le32toh(desc->buf1);
++		snap->info = le32toh(desc->info);
++	}
++	snap->cons_after = __atomic_load_n(&event.mq_cons, __ATOMIC_RELAXED);
++	for (unsigned i = 0; i < nitems(diag.history); i++) {
++		const auto &r = diag.history[(diag.serial + i) % nitems(diag.history)];
++		if (r.id)
++			snap->history[snap->count++] = r;
++	}
++}
++
++static void
++mwx_diag17_overdue_log(struct mwx_softc *sc, const struct mwx_diag17_overdue *snap)
++{
++	const auto &d = snap->dma.sample;
++	const auto &q = snap->rings;
++	MWX_DEV_LOG(sc,
++	    "0017 overdue id=%llu setup=%u ticks=%llu elapsed_ms=%llu glo_ticks=%llu glo=0x%08x own=0x%08x host=%u glo_writes=%u int_sta=0x%08x int_ena=0x%08x int_mask=0x%08x mcu=0x%08x tx=%u/%u event=%u/%u cons=%u events=%u desc_valid=%u ctrl=0x%08x done=%u cons_after=%u\n",
++	    (unsigned long long)snap->id, snap->dma.generation,
++	    (unsigned long long)snap->sample_time, (unsigned long long)snap->elapsed_ms,
++	    (unsigned long long)d.sample_time,
++	    d.glo, d.own, d.host, d.writes, snap->sta, snap->ena, snap->mask, snap->mcu,
++	    q.tx_cpu, q.tx_dma, q.event_cpu, q.event_dma, q.event_cons, q.events,
++	    snap->desc_valid, snap->ctrl, !!(snap->ctrl & MT_DMA_CTL_DMA_DONE), snap->cons_after);
++	if (snap->desc_valid)
++		MWX_DEV_LOG(sc,
++		    "0017 overdue event-desc id=%llu cons=%u buf0=0x%08x buf1=0x%08x info=0x%08x\n",
++		    (unsigned long long)snap->id, q.event_cons, snap->buf0, snap->buf1, snap->info);
++	mwx_diag17_dma_log(sc, &snap->dma, false);
++	for (unsigned i = 0; i < snap->count; i++) {
++		const auto &r = snap->history[i];
++		mwx_diag17_scan_log(sc, "history-submit", &r, &r.tx);
++		if (r.state == MWX_DIAG17_DONE)
++			mwx_diag17_scan_log(sc, "history-done", &r, &r.done);
++	}
++}
++
++static void
++mwx_diag17_tick(thread_call_param_t arg, thread_call_param_t)
++{
++	struct mwx_softc *sc = (struct mwx_softc *)arg;
++	struct mwx_diag17 &diag = sc->sc_diag17;
++	struct mwx_diag17_observation obs = {};
++	struct mwx_diag17_overdue snap = {};
++	IOSimpleLockLock(diag.lock);
++	if (diag.active) {
++		uint64_t now = mach_absolute_time();
++		unsigned due = diag.sample;
++		while (due < nitems(diag.offsets) && diag.start + diag.offsets[due] <= now)
++			due++;
++		/* Coalesce targets missed by a delayed callback. */
++		if (diag.capture_setup && due != diag.sample) {
++			diag.sample = due;
++			mwx_diag17_observe(sc, &obs, MWX_DIAG17_ASYNC, mwx_diag17_targets_ms[due - 1]);
++		}
++		if (!diag.overdue) {
++			const struct mwx_diag17_scan_record *oldest = NULL;
++			for (const auto &r : diag.history) {
++				if (r.id && r.state == MWX_DIAG17_PENDING && r.deadline <= now &&
++				    (oldest == NULL || r.deadline < oldest->deadline))
++					oldest = &r;
++			}
++			if (oldest != NULL) {
++				diag.overdue = true;
++				mwx_diag17_snapshot(sc, *oldest, &snap);
++			}
++		}
++	}
++	mwx_diag17_arm(diag);
++	IOSimpleLockUnlock(diag.lock);
++	if (obs.sample.sample_time)
++		mwx_diag17_dma_log(sc, &obs, true);
++	if (snap.id)
++		mwx_diag17_overdue_log(sc, &snap);
++	IOSimpleLockLock(diag.lock);
++	diag.inflight--;
++	IOSimpleLockUnlock(diag.lock);
++}
++
++static void
++mwx_diag17_init(struct mwx_softc *sc)
++{
++	struct mwx_diag17 &diag = sc->sc_diag17;
++
++	diag.lock = IOSimpleLockAlloc();
++	if (diag.lock)
++		diag.call = thread_call_allocate_with_options(mwx_diag17_tick, sc,
++		    THREAD_CALL_PRIORITY_KERNEL, THREAD_CALL_OPTIONS_ONCE);
++	if (diag.call == NULL) {
++		if (diag.lock) {
++			IOSimpleLockFree(diag.lock);
++			diag.lock = NULL;
++		}
++		MWX_DEV_LOG(sc, "0017 diagnostics unavailable: timer allocation failed\n");
++		return;
++	}
++	for (unsigned i = 0; i < nitems(diag.offsets); i++)
++		clock_interval_to_absolutetime_interval(mwx_diag17_targets_ms[i], NSEC_PER_MSEC,
++		    &diag.offsets[i]);
++	clock_interval_to_absolutetime_interval(mwx_diag17_fg_ms, NSEC_PER_MSEC, &diag.fg_ticks);
++	clock_interval_to_absolutetime_interval(mwx_diag17_bg_ms, NSEC_PER_MSEC, &diag.bg_ticks);
++	MWX_DEV_LOG(sc, "0017 diagnostics ready foreground_ms=%u background_ms=%u history=%u\n",
++	    mwx_diag17_fg_ms, mwx_diag17_bg_ms, mwx_diag17_history_size);
++}
++
++/* Detach has stopped timer producers and quiesced the IRQ and task queues. */
++static void
++mwx_diag17_fini(struct mwx_softc *sc)
++{
++	struct mwx_diag17 &diag = sc->sc_diag17;
++	if (diag.lock == NULL)
++		return;
++	for (;;) {
++		IOSimpleLockLock(diag.lock);
++		bool idle = diag.inflight == 0;
++		IOSimpleLockUnlock(diag.lock);
++		if (idle)
++			break;
++		IOSleep(1);
++	}
++	thread_call_free(diag.call);
++	IOSimpleLockFree(diag.lock);
++	diag.lock = NULL;
++}
++
++static uint32_t
++mwx_diag17_scan_generation(struct mwx_softc *sc)
++{
++	struct mwx_diag17 &diag = sc->sc_diag17;
++	if (diag.lock == NULL)
++		return 0;
++	IOSimpleLockLock(diag.lock);
++	uint32_t generation = diag.active ? diag.generation : 0;
++	IOSimpleLockUnlock(diag.lock);
++	return generation;
++}
++
++static void
++mwx_diag17_scan_submit(struct mwx_softc *sc, struct mwx_queue *q,
++    struct mwx_mcu_diag_tx *trace, struct mwx_mcu_diag_scan_sample *pre,
++    struct mwx_mcu_diag_scan_sample *post)
++{
++	const auto &scan = *trace->scan;
++	struct mwx_diag17 &diag = sc->sc_diag17;
++	struct mwx_diag17_observation before = {}, after = {};
++	struct mwx_diag17_scan_record submitted = {};
++
++	IOSimpleLockLock(diag.lock);
++	bool track = diag.active && scan.generation == diag.generation;
++	if (track)
++		mwx_diag17_observe(sc, &before, MWX_DIAG17_SCAN_PRE);
++	if (pre != NULL)
++		mwx_mcu_diag_scan_glo(sc, pre);
++	uint64_t sample_time = mach_absolute_time();
++	mwx_write(sc, q->mq_regbase + MT_DMA_CPU_IDX, q->mq_prod);
++	if (post != NULL)
++		mwx_mcu_diag_scan_glo(sc, post);
++	if (track && diag.capture_setup && !diag.first_disabled.sample_time)
++		mwx_diag17_observe(sc, &after, MWX_DIAG17_SCAN_POST);
++	if (post != NULL)
++		mwx_mcu_diag_scan_context(sc, post);
++	if (track) {
++		struct mwx_diag17_scan_record &r = diag.history[diag.serial % nitems(diag.history)];
++		if (r.id && r.state == MWX_DIAG17_PENDING)
++			mwx_diag17_retire(diag, r);
++		r = {};
++		r.id = ++diag.serial;
++		r.submitted = sample_time;
++		r.deadline = sample_time + (scan.background ? diag.bg_ticks : diag.fg_ticks);
++		r.generation = scan.generation;
++		r.firmware = scan.epoch >> 1;
++		r.slot = trace->slot;
++		r.next = trace->next;
++		r.seq = scan.scan_seq;
++		r.mcu_seq = trace->seq;
++		r.browse = scan.browse;
++		r.join = scan.join;
++		r.background = scan.background;
++		mwx_diag17_read_rings(sc, &r.tx);
++		submitted = r;
++		mwx_diag17_arm(diag);
++	}
++	IOSimpleLockUnlock(diag.lock);
++	bool log = submitted.id && submitted.id <= mwx_diag17_history_size;
++	if (log)
++		mwx_diag17_scan_log(sc, "submit", &submitted, &submitted.tx);
++	if (log || before.first_disable)
++		mwx_diag17_dma_log(sc, &before, log);
++	if (after.first_disable)
++		mwx_diag17_dma_log(sc, &after, false);
++}
++
++static struct mwx_diag17_scan_record *
++mwx_diag17_pending(struct mwx_diag17 &diag, uint8_t seq)
++{
++	for (auto &r : diag.history) {
++		if (r.id && r.state == MWX_DIAG17_PENDING && r.seq == seq)
++			return &r;
++	}
++	return NULL;
++}
++
++static void
++mwx_diag17_scan_done(struct mwx_softc *sc, uint8_t seq)
++{
++	struct mwx_diag17 &diag = sc->sc_diag17;
++	struct mwx_diag17_scan_record done = {};
++	bool ambiguous = false;
++	uint64_t sample_time;
++	if (diag.lock == NULL || seq >= nitems(diag.retired_firmware))
++		return;
++	sample_time = mach_absolute_time();
++	IOSimpleLockLock(diag.lock);
++	auto *r = mwx_diag17_pending(diag, seq);
++	uint32_t fw = __atomic_load_n(&sc->sc_mcu_diag_scan_epoch, __ATOMIC_RELAXED) >> 1;
++	if (fw && diag.retired_firmware[seq] == fw) {
++		/* Firmware supplies only seq, so a late canceled/wrapped event
++		 * cannot safely complete the newer submission. */
++		diag.retired_firmware[seq] = 0;
++		ambiguous = r != NULL;
++	} else if (r != NULL && sample_time >= r->submitted) {
++		r->state = MWX_DIAG17_DONE;
++		r->finished = sample_time;
++		mwx_diag17_read_rings(sc, &r->done);
++		done = *r;
++		mwx_diag17_arm(diag);
++	}
++	IOSimpleLockUnlock(diag.lock);
++	if (done.id && done.id <= mwx_diag17_history_size)
++		mwx_diag17_scan_log(sc, "done", &done, &done.done);
++	if (ambiguous)
++		MWX_DEV_LOG(sc, "0017 scan ambiguous completion fw=%u seq=%u ticks=%llu\n",
++		    fw, seq, (unsigned long long)sample_time);
++}
++
++static uint64_t
++mwx_diag17_cancel_id(struct mwx_softc *sc, uint8_t seq)
++{
++	struct mwx_diag17 &diag = sc->sc_diag17;
++	if (diag.lock == NULL)
++		return 0;
++	IOSimpleLockLock(diag.lock);
++	auto *r = mwx_diag17_pending(diag, seq);
++	uint64_t id = r != NULL ? r->id : 0;
++	IOSimpleLockUnlock(diag.lock);
++	return id;
++}
++
++static void
++mwx_diag17_cancel(struct mwx_softc *sc, uint64_t id)
++{
++	if (id == 0)
++		return;
++	struct mwx_diag17 &diag = sc->sc_diag17;
++	struct mwx_diag17_scan_record canceled = {};
++	IOSimpleLockLock(diag.lock);
++	auto &r = diag.history[(id - 1) % nitems(diag.history)];
++	if (r.id == id && r.state == MWX_DIAG17_PENDING) {
++		mwx_diag17_retire(diag, r);
++		canceled = r;
++		mwx_diag17_arm(diag);
++	}
++	IOSimpleLockUnlock(diag.lock);
++	if (canceled.id && canceled.id <= mwx_diag17_history_size)
++		mwx_diag17_scan_log(sc, "cancel", &canceled, &canceled.tx);
++}
++
+ int
+ mwx_dma_tx_enqueue(struct mwx_softc *sc, struct mwx_queue *q, struct mbuf *m,
+     struct mwx_mcu_diag_tx *trace)
+@@ -3905,23 +4485,29 @@
+ 
+ 	q->mq_prod = idx;
+ 
+-	if (trace != NULL && trace->scan != NULL && !sc->sc_suspended) {
++	if (trace != NULL && trace->scan != NULL &&
++	    trace->scan->capture_request && !sc->sc_suspended) {
+ 		/* Claim the triplet only after a successful preparation. */
+ 		uint32_t epoch = trace->scan->epoch;
+ 		capture_scan = __atomic_compare_exchange_n(&sc->sc_mcu_diag_scan_epoch,
+ 		    &epoch, epoch | 1U, false, __ATOMIC_RELAXED, __ATOMIC_RELAXED);
+ 	}
+-	if (capture_scan) {
+-		mwx_mcu_diag_scan_context(sc, &pre);
+-		mwx_mcu_diag_scan_glo(sc, &pre);
+-	}
+-	mwx_write(sc, q->mq_regbase + MT_DMA_CPU_IDX, q->mq_prod);
+-	if (capture_scan) {
+-		mwx_mcu_diag_scan_glo(sc, &post);
+-		mwx_mcu_diag_scan_context(sc, &post);
+-	}
+ 	if (trace != NULL)
+ 		trace->next = idx;
++	if (capture_scan)
++		mwx_mcu_diag_scan_context(sc, &pre);
++	if (trace != NULL && trace->scan != NULL && trace->scan->generation != 0) {
++		mwx_diag17_scan_submit(sc, q, trace, capture_scan ? &pre : NULL,
++		    capture_scan ? &post : NULL);
++	} else {
++		if (capture_scan)
++			mwx_mcu_diag_scan_glo(sc, &pre);
++		mwx_write(sc, q->mq_regbase + MT_DMA_CPU_IDX, q->mq_prod);
++		if (capture_scan) {
++			mwx_mcu_diag_scan_glo(sc, &post);
++			mwx_mcu_diag_scan_context(sc, &post);
++		}
++	}
+ 	if (capture_scan) {
+ 		mwx_mcu_diag_scan_log(sc, "request", trace, &trace->scan->request);
+ 		mwx_mcu_diag_scan_log(sc, "pre-doorbell", trace, &pre);
+@@ -6088,10 +6674,7 @@
+ 	struct ieee80211com *ic = &sc->sc_ic;
+ 	struct ieee80211_channel *c;
+ 	struct mt76_connac_hw_scan_req	*req;
+-	struct mwx_mcu_diag_scan *trace = NULL;
+-#ifdef AIRPORT_WCL
+-	struct mwx_mcu_diag_scan diag;
+-#endif
++	struct mwx_mcu_diag_scan diag = {}, *trace = NULL;
+ 	struct mbuf *m;
+ 	int n_ssids = 0;
+ 	int rv;
+@@ -6100,16 +6683,21 @@
+ 	m = mwx_mcu_alloc_msg(sizeof(*req));
+ 	if (m == NULL)
+ 		return ENOMEM;
++	diag.generation = mwx_diag17_scan_generation(sc);
++	diag.epoch = __atomic_load_n(&sc->sc_mcu_diag_scan_epoch, __ATOMIC_RELAXED);
++	diag.background = bgscan != 0;
++	if (diag.generation != 0)
++		trace = &diag;
+ #ifdef AIRPORT_WCL
+ 	if (mwx_mcu_diag_scan_mode(sc) && !sc->sc_suspended &&
+ 	    (ic->ic_wcl_scan_requested || ic->ic_wcl_join_requested) &&
+ 	    !mwx_mcu_cmd_skipped(sc, MCU_CE_CMD_START_HW_SCAN)) {
+-		diag.epoch = __atomic_load_n(&sc->sc_mcu_diag_scan_epoch, __ATOMIC_RELAXED);
++		diag.browse = ic->ic_wcl_scan_requested;
++		diag.join = !ic->ic_wcl_scan_requested;
+ 		if ((diag.epoch & 1U) == 0) {
+-			diag.join = !ic->ic_wcl_scan_requested;
+-			diag.background = bgscan != 0;
+ 			mwx_mcu_diag_scan_glo(sc, &diag.request);
+ 			mwx_mcu_diag_scan_context(sc, &diag.request);
++			diag.capture_request = true;
+ 			trace = &diag;
+ 		}
+ 	}
+@@ -6296,12 +6884,15 @@
+ 	} __packed req = {
+ 		.seq_num = sc->sc_scan_seq_num,
+ 	};
++	uint64_t diag_id = mwx_diag17_cancel_id(sc, req.seq_num);
+ 	int rv;
+ 
+ 	rv = mwx_mcu_send_msg(sc, MCU_CE_CMD_CANCEL_HW_SCAN, &req,
+ 	    sizeof(req), NULL);
+-	if (rv == 0)
++	if (rv == 0) {
++		mwx_diag17_cancel(sc, diag_id);
+ 		sc->sc_flags &= ~(MWX_FLAG_SCANNING | MWX_FLAG_BGSCAN);
++	}
+ 	return rv;
+ }
+ 
+@@ -6360,7 +6951,14 @@
+ 		splx(s);
+ 		return;
+ 	}
++#ifdef AIRPORT_WCL
++	bool was_idle = ic->ic_wcl_scan_idle;
++#endif
+ 	ieee80211_end_scan(&ic->ic_if);
++#ifdef AIRPORT_WCL
++	if (!was_idle && ic->ic_wcl_scan_idle)
++		mwx_diag17_checkpoint(sc, MWX_DIAG17_SCAN_IDLE);
++#endif
+ 	splx(s);
+ }
+ 
+@@ -6372,6 +6970,8 @@
+ 	uint32_t probe_sum = 0, mdrdy_sum = 0;
+ 	int i, nodes_before;
+ 
++	if (mbuf_len(m) >= sizeof(*event))
++		mwx_diag17_scan_done(sc, mtod(m, struct mt76_connac_hw_scan_done *)->seq_num);
+ 	sc->sc_scan_done_count++;
+ 	nodes_before = mwx_count_nodes(ic);
+ 	sc->sc_scan_last_ieee80211_nodes = nodes_before;
+@@ -8728,6 +9328,7 @@
+     }
+     struct ifnet *ifp = &com->sc_ic.ic_if;
+     com->sc_detaching = true;
++    mwx_diag17_invalidate(com, true);
+     timeout_del(&com->sc_reset_to);
+     /* Keep interrupts alive while in-flight MCU requests finish. */
+     taskq_quiesce(com->sc_nswq);
+@@ -8739,6 +9340,7 @@
+         pci_intr_disestablish(pci->pa_pc, com->sc_ih);
+         com->sc_ih = NULL;
+     }
++    mwx_diag17_fini(com);
+     if (com->sc_memh) {
+         mwx_write(com, MT_WFDMA0_HOST_INT_ENA, 0);
+         mwx_dma_disable(com, 1);
+@@ -8809,6 +9411,8 @@
+ 	ifp->if_flags &= ~IFF_UP;
+ 	if (ifp->if_flags & IFF_RUNNING)
+ 		mwx_stop(ifp);
++	else
++		mwx_diag17_invalidate(com);
+ 	MWX_DEV_LOG(com, "HAL disable complete flags=0x%x\n", ifp->if_flags);
+ 	return kIOReturnSuccess;
+ }
+@@ -8935,8 +9539,10 @@
+ void
+ MtkMwx::clearScanningFlags()
+ {
+-	if (com)
++	if (com) {
++		mwx_diag17_cancel(com, mwx_diag17_cancel_id(com, com->sc_scan_seq_num));
+ 		com->sc_flags &= ~(MWX_FLAG_SCANNING | MWX_FLAG_BGSCAN);
++	}
+ }
+ 
+ IOReturn
+@@ -8950,6 +9556,10 @@
+ {
+ 	MWX_LOG("HAL releaseAll com=%p pci=%p\n", (void *)com, (void *)pci);
+ 	if (com) {
++		if (com->sc_diag17.lock) {
++			mwx_diag17_invalidate(com, true);
++			mwx_diag17_fini(com);
++		}
+ 		mwx_free_mem(com);
+ 		com = NULL;
+ 	}
+@@ -9399,6 +10009,7 @@
+ 
+ 	if (sc == NULL || sc->sc_suspended)
+ 		return;
++	mwx_diag17_invalidate(sc);
+ 	mwx_mcu_diag_host_change(sc, "suspend");
+ 	ifp = &sc->sc_ic.ic_if;
+ 	MWX_DEV_LOG(sc, "suspend flags=0x%x fw_loaded=%d\n", ifp->if_flags,
+diff --git a/tests/mt7902/test-mcu-phase-diagnostics.py b/tests/mt7902/test-mcu-phase-diagnostics.py
+--- a/tests/mt7902/test-mcu-phase-diagnostics.py
++++ b/tests/mt7902/test-mcu-phase-diagnostics.py
+@@ -287,7 +287,7 @@
+     clear();assert(mwx_mcu_diag_probe(&sc,"after-rx-setup")==0);
+     assert(mwx_scan(&sc)==0 && scans==1 && packets.empty() && checkpoints.empty());
+     // Modes 4 and 5 submit no probe at any normal phase, even in scan or stop.
+-    for(int mode:{4,5}){
++    for(int mode:{4,5,6}){
+     sc.sc_mcu_diag=mode;sc.sc_flags=0;sc.sc_ic.ic_state=0;
+     clear();skip_cap=skip_reg=true;mmio_chipid=UINT32_MAX;fail_probe=1;
+     for(auto phase:{"before-dev-enable","after-dev-enable","after-bss-enable",
+@@ -318,7 +318,7 @@
+     assert(logs[0].substr(logs[0].find("payload=")+8).size()==129); // 128 hex chars + newline
+     clear();assert(mwx_mcu_diag_send_wait(&sc,"bad",dev,nullptr,1)==EINVAL);assert(packets.empty());
+     assert(compared==72);
+-    puts("PASS: original query modes, modes 4 and 5 with no diagnostic queries, activation and teardown order, 72 payload comparisons, Darwin errors, scan gating and bounded dumps");
++    puts("PASS: original query modes, modes 4 through 6 with no diagnostic queries, activation and teardown order, 72 payload comparisons, Darwin errors, scan gating and bounded dumps");
+ }
+ ''')
+ out = root / "build/mt7902-mcu-phase-diagnostics" / datetime.now().strftime("%Y%m%d-%H%M%S-%f")
+diff --git a/tests/mt7902/test-mcu-timeout-snapshot.py b/tests/mt7902/test-mcu-timeout-snapshot.py
+--- a/tests/mt7902/test-mcu-timeout-snapshot.py
++++ b/tests/mt7902/test-mcu-timeout-snapshot.py
+@@ -27,7 +27,8 @@
+                 "MCU_PKT_ID", "CMD_S2D_IDX_H2N", "MT_TXD0_TX_BYTES_MASK", "MT_TX_TYPE_CMD",
+                 "MT_TXD0_Q_IDX", "MT_TX_MCU_PORT_RX_Q0", "MT_TX_PORT_IDX_MCU",
+                 "MT_TXD1_LONG_FORMAT", "MT_HDR_FORMAT_CMD", "MT_DMA_CTL_SD_LEN",
+-                "MT_DMA_CTL_LAST_SEC", "MCU_CE_CMD_SET_EDCA_PARMS", "MCU_CE_CMD_START_HW_SCAN")
++                "MT_DMA_CTL_LAST_SEC", "MCU_CE_CMD_SET_EDCA_PARMS", "MCU_CE_CMD_START_HW_SCAN",
++                "MCU_CE_CMD_CANCEL_HW_SCAN")
+     definitions = []
+     lines = iter(registers.splitlines())
+     for line in lines:
+@@ -46,13 +47,23 @@
+ 
+ def scan_definitions():
+     start = registers.index("struct mt76_connac_mcu_scan_ssid {")
+-    end = registers.index("#define\tMT76_HW_SCAN_DONE_MAX_CHANNEL_NUM", start)
++    end = registers.index("struct mwx_patch_hdr {", start)
+     return registers[start:end]
+ 
+ 
+ def trace_definitions():
+     start = source.index("struct mwx_mcu_diag_scan_sample {")
+     return source[start:source.index("int\tmwx_dma_tx_enqueue", start)]
++
++
++def lifecycle_definitions():
++    start = source.index("enum mwx_diag17_stage {")
++    return source[start:source.index("struct mwx_softc {", start)]
++
++
++def lifecycle_helpers():
++    start = source.index("struct mwx_diag17_observation {")
++    return source[start:source.index("\nint\nmwx_dma_tx_enqueue", start)]
+ 
+ 
+ # The snapshot must precede reset scheduling in both real timeout paths.
+@@ -83,6 +94,24 @@
+ ):
+     body = function(name, result)
+     assert body.index("mwx_mcu_diag_host_change(sc,") < body.index(operation)
++
++init_hw = function("mwx_init_hw", "int")
++assert init_hw.index("mwx_diag17_invalidate(sc)") < init_hw.index("mwx_preinit(sc)")
++assert init_hw.index("ifp->if_flags |= IFF_RUNNING") < init_hw.index("MWX_DIAG17_SETUP_END")
++assert init_hw.index("MWX_DIAG17_SETUP_END") < init_hw.index("ieee80211_begin_scan(ifp)")
++assert "MWX_DIAG17_SCAN_DEFERRED" in function("mwx_newstate_task", "void")
++assert "MWX_DIAG17_SCAN_IDLE" in function("mwx_end_scan_task", "void")
++for name, operation in (
++    ("mwx_stop", "mwx_start(ifp)"),
++    ("mwx_reset", "task_add(sc->sc_nswq"),
++    ("MtkMwx::suspend", 'mwx_mcu_diag_host_change(sc, "suspend")'),
++    ("MtkMwx::detach", "pci_intr_disestablish"),
++):
++    body = function(name, "void")
++    assert body.index("mwx_diag17_invalidate(") < body.index(operation)
++detach = function("MtkMwx::detach", "void")
++assert detach.index("pci_intr_disestablish") < detach.index("mwx_diag17_fini(com)")
++assert detach.index("mwx_diag17_fini(com)") < detach.index("mwx_dma_free(com)")
+ 
+ pre = r'''
+ #include <cassert>
+@@ -115,6 +144,7 @@
+ #define MT_WFDMA_DUMMY_CR 0x54000120
+ #define MT_CONN_ON_LPCTL 0x7c060010
+ #define MT_MCU_CMD 0xd41f0
++#define MT_DMA_CTL_DMA_DONE (1U << 31)
+ #define MT_DMA_CPU_IDX 8
+ #define MT_DMA_DMA_IDX 12
+ #define le32toh(x) (x)
+@@ -138,13 +168,56 @@
+     uint8_t ic_wcl_scan_ssid[IEEE80211_NWID_LEN];
+     ieee80211_channel ic_channels[IEEE80211_CHAN_MAX+1];
+ };
++struct IOSimpleLock {bool held;};
++IOSimpleLock *IOSimpleLockAlloc(){return new IOSimpleLock{};}
++void IOSimpleLockLock(IOSimpleLock *lock){assert(!lock->held);lock->held=true;}
++void IOSimpleLockUnlock(IOSimpleLock *lock){assert(lock->held);lock->held=false;}
++void IOSimpleLockFree(IOSimpleLock *lock){assert(!lock->held);delete lock;}
++using thread_call_param_t = void *;
++using call_func = void (*)(thread_call_param_t,thread_call_param_t);
++struct call_t {call_func fn;void *arg;uint64_t deadline;bool pending,running;};
++using thread_call_t = call_t *;
++#define THREAD_CALL_PRIORITY_KERNEL 0
++#define THREAD_CALL_OPTIONS_ONCE 0
++#define NSEC_PER_MSEC 1000000
++static uint64_t simulated_time;
++static bool fail_timer;
++thread_call_t thread_call_allocate_with_options(call_func fn,void *arg,int,int){
++    return fail_timer ? nullptr : new call_t{fn,arg,0,false,false};
++}
++bool thread_call_enter_delayed(thread_call_t call,uint64_t deadline){
++    bool pending=call->pending;call->pending=true;call->deadline=deadline;return pending;
++}
++bool thread_call_cancel(thread_call_t call){
++    bool pending=call->pending;call->pending=false;return pending;
++}
++void thread_call_free(thread_call_t call){assert(!call->pending && !call->running);delete call;}
++void clock_interval_to_absolutetime_interval(unsigned count,unsigned scale,uint64_t *result){
++    *result=static_cast<uint64_t>(count)*scale;
++}
++void absolutetime_to_nanoseconds(uint64_t value,uint64_t *result){*result=value;}
++static thread_call_t dequeued_call;
++void IOSleep(int){
++    assert(dequeued_call && dequeued_call->running);
++    auto *call=dequeued_call;dequeued_call=nullptr;
++    call->fn(call->arg,nullptr);call->running=false;
++}
++static void expire(thread_call_t call,uint64_t at){
++    assert(call->pending && !call->running && call->deadline<=at);
++    simulated_time=at;call->pending=false;call->running=true;
++    call->fn(call->arg,nullptr);call->running=false;
++}
++''' + lifecycle_definitions() + r'''
+ struct mwx_softc {
+     int sc_hwtype,sc_mcu_diag,sc_suspended;
+     uint32_t sc_mcu_diag_snapshots,sc_mcu_diag_samples,sc_mcu_diag_host_changes;
+     bool sc_mcu_diag_tx_armed;
+     uint32_t sc_mcu_diag_phase_tx,sc_mcu_diag_ordinary_tx;
+     uint32_t sc_mcu_diag_scan_epoch,sc_mcu_diag_glo_writes,sc_mcu_diag_glo_logs;
+-    uint32_t sc_intr_mask,sc_rx_pkt_event;
++    mwx_diag17 sc_diag17;
++    uint32_t sc_intr_mask,sc_rx_pkt_event,sc_scan_done_count,sc_scan_last_ieee80211_nodes;
++    uint32_t sc_rx_pkt_normal,sc_rx_fill_fail;
++    int sc_scan_task;
+     mwx_queue sc_rxfwdlq,sc_txmcuq,sc_txfwdlq;
+     uint32_t sc_mcu_seq,sc_log_mcu_tx,sc_skip_cmd[16];
+     uint32_t sc_flags;
+@@ -163,7 +236,9 @@
+ static int resets,frees,sleeps;
+ static mwx_queue *retry_queue;
+ static mwx_softc *retry_after_reload;
+-uint64_t mach_absolute_time(){return actions.size();}
++static void (*retry_hook)();
++static mwx_softc *retry_after_reload_for_hook;
++uint64_t mach_absolute_time(){return simulated_time ? simulated_time : actions.size();}
+ uint32_t mwx_reg_addr(mwx_softc*,uint32_t reg){return reg;}
+ uint32_t bus_space_read_4(int,int,uint32_t reg) {
+     reads.push_back(reg);actions.emplace_back('r',reg);return mmio.at(reg);
+@@ -184,6 +259,7 @@
+             retry_after_reload->sc_mcu_diag_scan_epoch+=2;
+             retry_after_reload=nullptr;
+         }
++        if(retry_hook){auto hook=retry_hook;retry_hook=nullptr;hook();}
+         return 0;
+     }
+     return 35;
+@@ -225,6 +301,10 @@
+ void splx(int){}
+ int m_defrag(mbuf*,int){return ENOMEM;}
+ int mbuf_pkthdr_len(mbuf*m){return m->len;}
++int mbuf_len(mbuf*m){return m->len;}
++int mwx_count_nodes(ieee80211com*){return 2;}
++int systq, scheduled;
++void task_add(int,int*){++scheduled;}
+ void mbuf_setlen(mbuf*m,int len){m->len=len;}
+ void mbuf_pkthdr_setlen(mbuf*m,int len){m->len=len;}
+ size_t m_leadingspace(mbuf*){return 128;}
+@@ -533,6 +613,196 @@
+     assert(reads.size()==27 && sc.sc_mcu_diag_scan_epoch==7 && logs.size()==4);
+     assert(logs[1].find("0016 scan request fw=3 ticks=0 source=join bg=1")!=std::string::npos);
+     puts("PASS: requested-scan MMIO order and correlation, independent per-firmware budget, scan byte parity, retry/skip/failure paths, and no added MMIO writes");
++    // Exercise mode 6 against the real START_HW_SCAN, CANCEL_HW_SCAN and
++    // scan event paths with an independent clock and a controllable timer.
++    auto ms=[](uint64_t elapsed){return elapsed*NSEC_PER_MSEC;};
++    auto contains=[](const std::string &needle){
++        for(const auto& log:logs)if(log.find(needle)!=std::string::npos)return true;
++        return false;
++    };
++    auto count_writes=[](){
++        unsigned count=0;
++        for(auto action:actions)if(action.first=='w')++count;
++        return count;
++    };
++    auto setup=[](mwx_softc &device){
++        auto generation=mwx_diag17_invalidate(&device);
++        mwx_diag17_checkpoint(&device,MWX_DIAG17_BSS_RESULT,generation);
++        mwx_diag17_checkpoint(&device,MWX_DIAG17_SETUP_END,generation);
++        mwx_diag17_checkpoint(&device,MWX_DIAG17_SCAN_DEFERRED);
++        return generation;
++    };
++    auto complete=[](mwx_softc &device,uint8_t seq,size_t length=sizeof(mt76_connac_hw_scan_done)){
++        mbuf event{};event.len=length;
++        auto *d=mtod(&event,mt76_connac_hw_scan_done*);
++        d->seq_num=seq;d->complete_channel_num=41;
++        mt7921_mcu_scan_event(&device,&event);
++    };
++    sc.sc_mcu_diag=6;sc.sc_mcu_diag_scan_epoch=2;
++    sc.sc_mcu_diag_ordinary_tx=8;sc.sc_mcu_diag_snapshots=4;
++    sc.sc_mcu_diag_host_changes=8;sc.sc_mcu_diag_glo_writes=5;
++    sc.sc_ic.ic_wcl_scan_requested=sc.sc_ic.ic_wcl_scan_active=true;
++    sc.sc_ic.ic_wcl_join_requested=false;
++    sc.sc_scan_seq_num=0;sc.sc_mcu_seq=8;
++    sc.sc_rxfwdlq.mq_desc=desc;sc.sc_rxfwdlq.mq_cons=1;
++    sc.sc_txmcuq.mq_cons=sc.sc_txmcuq.mq_prod=38;
++    glo_after_doorbell=0;mmio[glo]=0x5030b875;
++    simulated_time=ms(1000);
++    fail_timer=true;clear();mwx_diag17_init(&sc);
++    assert(!sc.sc_diag17.lock && reads.empty() && contains("diagnostics unavailable"));
++    fail_timer=false;
++    clear();mwx_diag17_init(&sc);
++    assert(contains("0017 diagnostics ready") && reads.empty());
++    auto &diag=sc.sc_diag17;
++    auto call=diag.call;
++    uint32_t first_setup=setup(sc);
++    assert(call->pending && call->deadline==ms(1002));
++    assert(contains("stage=bss-result") && contains("stage=setup-end") &&
++        contains("stage=scan-deferred") && count_writes()==0);
++    clear();expire(call,ms(1002));
++    assert(contains("target_ms=2 since_setup_ms=2") && diag.inflight==1);
++    clear();expire(call,ms(1027));
++    assert(contains("target_ms=20 since_setup_ms=27") && reads.size()==2 &&
++        call->deadline==ms(1050) && diag.inflight==1);
++    clear();expire(call,ms(1252));
++    assert(!call->pending && diag.inflight==0 && contains("target_ms=250 since_setup_ms=252"));
++
++    allocation_error=true;clear();
++    assert(mt7921_mcu_hw_scan(&sc,0)==ENOMEM && diag.serial==0 && actions.empty());
++    allocation_error=false;
++    sc.sc_n_skip_cmd=1;sc.sc_skip_cmd[0]=MCU_CE_CMD_START_HW_SCAN;clear();
++    assert(mt7921_mcu_hw_scan(&sc,0)==0 && diag.serial==0 && count_writes()==0);
++    sc.sc_n_skip_cmd=0;
++    load_error=ENOMEM;clear();
++    assert(mt7921_mcu_hw_scan(&sc,0)==ENOMEM && diag.serial==0 && count_writes()==0);
++    load_error=0;
++    sc.sc_scan_seq_num=0;sc.sc_mcu_seq=8;
++    sc.sc_txmcuq.mq_prod=37;sc.sc_txmcuq.mq_cons=38;retry_queue=&sc.sc_txmcuq;
++    for(unsigned i=0;i<6;i++){
++        simulated_time=ms(1300+i*3000);
++        clear();assert(mt7921_mcu_hw_scan(&sc,0)==0);
++        assert(diag.serial==i+1 && count_writes()==1 && !diag.overdue);
++        if(i==0){
++            assert(sleeps==1 && diag.history[0].slot==38 && diag.history[0].next==39);
++            assert(reference==std::vector<uint8_t>(tx_frame.data,tx_frame.data+tx_frame.len));
++        }
++        sc.sc_txmcuq.mq_cons=sc.sc_txmcuq.mq_prod;
++        auto& r=diag.history[i];
++        assert(r.generation==first_setup && r.browse && !r.join && r.seq==i+1 &&
++            r.state==MWX_DIAG17_PENDING && r.tx.tx_cpu==r.tx.tx_dma);
++        simulated_time+=ms(2600);
++        if(i==0){
++            complete(sc,r.seq+1);
++            complete(sc,r.seq,1);
++            assert(r.state==MWX_DIAG17_PENDING);
++        }
++        clear();complete(sc,r.seq);
++        assert(contains("0017 scan done") && r.state==MWX_DIAG17_DONE &&
++            r.finished==simulated_time && !call->pending && count_writes()==0);
++    }
++    assert(scheduled==8 && sc.sc_scan_done_count==8);
++    mwx_diag17_invalidate(&sc); // MAC-change stop
++    simulated_time+=ms(100);
++    uint32_t second_setup=setup(sc);
++    assert(second_setup>first_setup && diag.history[5].state==MWX_DIAG17_DONE);
++    sc.sc_ic.ic_wcl_scan_requested=false;sc.sc_ic.ic_wcl_join_requested=true;
++    simulated_time+=ms(1);
++    clear();assert(mt7921_mcu_hw_scan(&sc,0)==0 && count_writes()==1 && sleeps==0);
++    const auto &join=diag.history[6];
++    assert(join.generation==second_setup && join.id==7 && join.seq==7 && !join.browse &&
++        join.join && join.tx.tx_cpu==join.tx.tx_dma && join.state==MWX_DIAG17_PENDING);
++    clear();expire(call,diag.start+ms(250));
++    assert(contains("target_ms=250") && !contains("0017 overdue id="));
++    desc[1].ctrl=MT_DMA_CTL_DMA_DONE;
++    mmio[MT_WFDMA0_HOST_INT_STA]=5;mmio[MT_MCU_CMD]=0x40;
++    clear();expire(call,join.submitted+ms(6004));
++    assert(diag.overdue && !call->pending && count_writes()==0 && resets==0);
++    assert(contains("0017 overdue id=7") && contains("desc_valid=1 ctrl=0x80000000 done=1") &&
++        contains("int_sta=0x00000005") && contains("mcu=0x00000040"));
++    assert(contains("0017 scan history-done id=6") && contains("0017 scan history-submit id=7"));
++    assert(!contains("0017 scan history-done id=7"));
++    clear();complete(sc,join.seq);
++    assert(join.state==MWX_DIAG17_DONE && !contains("0017 overdue id="));
++    mwx_diag17_invalidate(&sc,true);mwx_diag17_fini(&sc);
++    assert(!diag.lock && diag.inflight==0);
++
++    // Second setup keeps sampling even if the first setup was invalidated.
++    // Fix the firmware consumer at the prior index to model the reboot stall.
++    sc.sc_diag17={};mwx_diag17_init(&sc);call=diag.call;
++    simulated_time=ms(40000);mmio[glo]=0x5030b875;
++    uint32_t stale_setup=setup(sc);
++    call->pending=false;call->running=true; // callback dequeued, yet to run
++    mwx_diag17_invalidate(&sc);
++    clear();mwx_diag17_checkpoint(&sc,MWX_DIAG17_SETUP_END,stale_setup);
++    assert(reads.empty() && !diag.active);
++    simulated_time+=ms(25);
++    second_setup=setup(sc);
++    clear();call->fn(call->arg,nullptr);call->running=false;
++    assert(reads.empty() && diag.inflight==1); // stale callback cannot read
++    clear();expire(call,diag.start+ms(151));
++    assert(contains("target_ms=150 since_setup_ms=151"));
++    uint64_t last_enabled=diag.last_enabled.sample_time;
++    mmio[glo]=glo_after_doorbell=0x5030b870;
++    clear();expire(call,diag.start+ms(201));
++    assert(diag.first_disabled.sample_time==simulated_time &&
++        contains("last_enabled_ticks="+std::to_string(last_enabled)) &&
++        contains("host=8 glo_writes=5") && count_writes()==0);
++    mmio[0x30c]=sc.sc_txmcuq.mq_prod;
++    sc.sc_txmcuq.mq_cons=sc.sc_txmcuq.mq_prod;
++    clear();assert(mt7921_mcu_hw_scan(&sc,0)==0 && count_writes()==1 && sleeps==0);
++    assert(diag.history[0].tx.tx_cpu!=diag.history[0].tx.tx_dma &&
++        diag.history[0].generation==second_setup);
++    assert(!contains("first-disabled"));
++    clear();
++    sc.sc_rxfwdlq.mq_cons=UINT32_MAX;
++    expire(call,diag.history[0].deadline);
++    assert(contains("desc_valid=0") && !contains("overdue event-desc") && count_writes()==0);
++    mwx_diag17_invalidate(&sc,true);mwx_diag17_fini(&sc);glo_after_doorbell=0;
++    sc.sc_rxfwdlq.mq_cons=1;
++
++    // Stale cancel tokens, sequence wrapping, completion at its deadline,
++    // background threshold, and a detached callback already dequeued.
++    sc.sc_diag17={};mwx_diag17_init(&sc);call=diag.call;
++    simulated_time=ms(50000);mmio[glo]=0x5030b875;setup(sc);
++    clear();expire(call,diag.start+ms(250));
++    sc.sc_scan_seq_num=127;sc.sc_txmcuq.mq_cons=sc.sc_txmcuq.mq_prod;
++    clear();assert(mt7921_mcu_hw_scan(&sc,1)==0);
++    assert(diag.history[0].seq==0 && call->deadline==simulated_time+ms(15000));
++    uint64_t cancel_id=mwx_diag17_cancel_id(&sc,0);
++    load_error=ENOMEM;assert(mt7921_mcu_hw_scan_cancel(&sc)==ENOMEM);
++    assert(diag.history[0].state==MWX_DIAG17_PENDING && call->pending);
++    load_error=0;assert(mt7921_mcu_hw_scan_cancel(&sc)==0);
++    assert(diag.history[0].state==MWX_DIAG17_CANCELED && !call->pending);
++    sc.sc_scan_seq_num=127;sc.sc_txmcuq.mq_cons=sc.sc_txmcuq.mq_prod;
++    assert(mt7921_mcu_hw_scan(&sc,0)==0);
++    mwx_diag17_cancel(&sc,cancel_id);
++    assert(diag.history[1].state==MWX_DIAG17_PENDING);
++    clear();complete(sc,0);
++    assert(contains("ambiguous completion") && diag.history[1].state==MWX_DIAG17_PENDING);
++    simulated_time=diag.history[1].deadline;
++    complete(sc,0);
++    assert(diag.history[1].state==MWX_DIAG17_DONE && !call->pending && !diag.overdue);
++    for(unsigned i=0;i<mwx_diag17_history_size+1;i++){
++        sc.sc_txmcuq.mq_cons=sc.sc_txmcuq.mq_prod;
++        clear();assert(mt7921_mcu_hw_scan(&sc,0)==0);
++        complete(sc,sc.sc_scan_seq_num);
++        assert(!contains("0017 scan submit") || diag.serial<=mwx_diag17_history_size);
++        simulated_time+=ms(1);
++    }
++    assert(diag.serial==mwx_diag17_history_size+3 && diag.history[0].id==mwx_diag17_history_size+1);
++
++    sc.sc_txmcuq.mq_prod=37;sc.sc_txmcuq.mq_cons=38;retry_queue=&sc.sc_txmcuq;
++    retry_after_reload=&sc;
++    retry_hook=[](){mwx_diag17_invalidate(retry_after_reload_for_hook);};
++    retry_after_reload_for_hook=&sc;
++    uint64_t before_retry=diag.serial;
++    clear();assert(mt7921_mcu_hw_scan(&sc,0)==0);
++    assert(sleeps==1 && count_writes()==1 && diag.serial==before_retry && !call->pending);
++    simulated_time+=ms(1);setup(sc);
++    call->pending=false;call->running=true;dequeued_call=call;
++    clear();mwx_diag17_invalidate(&sc,true);mwx_diag17_fini(&sc);
++    assert(reads.empty() && count_writes()==0 && !diag.lock && diag.inflight==0 && !dequeued_call);
++    puts("PASS: actual mode 6 scan/MCU writes, completion and cancel paths, setup clock samples, enabled-to-disabled bracket, retained browse-to-join history, read-only overdue snapshot and stale timer/retry teardown");
+ }
+ '''
+ out = root / "build/mt7902-timeout-snapshot" / datetime.now().strftime("%Y%m%d-%H%M%S-%f")
+@@ -557,11 +827,14 @@
+                function("mwx_mcu_diag_scan_glo", "static void") +
+                function("mwx_mcu_diag_scan_context", "static void") +
+                function("mwx_mcu_diag_scan_log", "static void") +
++               lifecycle_helpers() +
+                function("mwx_dma_tx_enqueue", "int") +
+                function("mwx_mcu_cmd_skipped", "static int") +
+                function("mwx_mcu_send_mbuf", "int") +
+                function("mwx_mcu_send_msg", "int") +
+-               function("mt7921_mcu_hw_scan", "int") + main)
++               function("mt7921_mcu_hw_scan", "int") +
++               function("mt7921_mcu_hw_scan_cancel", "int") +
++               function("mt7921_mcu_scan_event", "void") + main)
+ commands = [
+     ["clang++", "-std=c++14", "-O1", "-g", "-fsanitize=address,undefined",
+      "-c", str(cpp), "-o", str(obj)],
+diff --git a/tests/mt7902/test-scan-request-lifecycle.py b/tests/mt7902/test-scan-request-lifecycle.py
+--- a/tests/mt7902/test-scan-request-lifecycle.py
++++ b/tests/mt7902/test-scan-request-lifecycle.py
+@@ -5,6 +5,7 @@
+ from pathlib import Path
+ import subprocess
+ import sys
++import tempfile
+ 
+ root = Path(__file__).resolve().parents[2]
+ baseline = '--baseline' in sys.argv
+@@ -51,6 +52,8 @@
+ int mt7921_mcu_set_rts_thresh(mwx_softc*,int,int){return 0;}
+ void mwx_node_chan_width(ieee80211_node*,uint8_t*b,uint8_t*c){*b=0;*c=1;}
+ void mwx_reset(mwx_softc*){++resets;}
++enum {MWX_DIAG17_SCAN_DEFERRED};
++void mwx_diag17_checkpoint(mwx_softc*,int){}
+ int mwx_scan(mwx_softc*sc){
+  ++hardware_scans;if(scan_error)return scan_error;
+  sc->sc_flags|=MWX_FLAG_SCANNING;sc->sc_ic.ic_state=IEEE80211_S_SCAN;return 0;
+@@ -105,8 +108,9 @@
+  check(lock_depth==0,"every early return releases splnet");
+ }
+ '''
+-out = root / 'build/mt7902-scan-lifecycle' / ('0010-baseline' if baseline else '0011')
+-out.mkdir(parents=True, exist_ok=True)
++parent = root / 'build/mt7902-scan-lifecycle'
++parent.mkdir(parents=True, exist_ok=True)
++out = Path(tempfile.mkdtemp(prefix='0010-baseline-' if baseline else '0017-', dir=parent))
+ cpp = out / 'scan-lifecycle.cpp';cpp.write_text(pre + fn('mwx_newstate','int')+'\n'+fn('mwx_newstate_task','void')+'\n'+post)
+ for mode in (['wcl'] if baseline else ['wcl','standalone']):
+     binary = out / ('scan-lifecycle-'+mode)
+diff --git a/tests/scan/generate.rb b/tests/scan/generate.rb
+--- a/tests/scan/generate.rb
++++ b/tests/scan/generate.rb
+@@ -35,7 +35,8 @@
+ print <<'CPP'
+ struct ieee80211_channel {unsigned ic_flags,ic_freq;};
+ struct ieee80211com {ieee80211_channel ic_channels[256];};
+-struct mwx_softc {ieee80211com sc_ic;unsigned sc_flags;uint8_t sc_scan_seq_num;int sc_hwtype;};
++struct mwx_softc {ieee80211com sc_ic;unsigned sc_flags;uint8_t sc_scan_seq_num;uint32_t sc_mcu_diag_scan_epoch;int sc_hwtype;};
++struct mwx_mcu_diag_scan {uint32_t generation,epoch;uint8_t scan_seq;bool background;};
+ struct mbuf {unsigned char bytes[sizeof(mt76_connac_hw_scan_req)];};
+ #define mtod(m,T) reinterpret_cast<T>((m)->bytes)
+ #define IEEE80211_IS_CHAN_2GHZ(c) ((c)->ic_freq<100)
+@@ -44,11 +45,12 @@
+ static char nmx_wifi_band;
+ static bool alloc_fail;
+ static int send_error;
++static uint32_t mwx_diag17_scan_generation(mwx_softc*){return 0;}
+ static bool PE_parse_boot_argn(const char*,void*,size_t){return false;}
+ static mt76_connac_hw_scan_req captured;
+ static mbuf storage;
+ static mbuf *mwx_mcu_alloc_msg(size_t n){if(alloc_fail)return nullptr;if(n!=sizeof(storage.bytes))std::abort();memset(storage.bytes,poison,n);return &storage;}
+-static int mwx_mcu_send_mbuf(mwx_softc*,unsigned,mbuf*m,int*){memcpy(&captured,m->bytes,sizeof(captured));return send_error;}
++static int mwx_mcu_send_mbuf(mwx_softc*,unsigned,mbuf*m,int*,const char*,const mwx_mcu_diag_scan*){memcpy(&captured,m->bytes,sizeof(captured));return send_error;}
+ CPP
+ puts fn
+ print <<'CPP'
