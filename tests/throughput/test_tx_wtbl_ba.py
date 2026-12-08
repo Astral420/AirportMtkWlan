@@ -14,6 +14,11 @@ PRELUDE = r'''
 #include <cstring>
 #include <cstdio>
 #include <vector>
+// macOS <sys/types.h> provides caddr_t for the extracted append helpers;
+// glibc keeps it hidden, so provide the same definition there.
+#if defined(__GLIBC__)
+typedef char *caddr_t;
+#endif
 #define __packed __attribute__((packed))
 #define KASSERT(x) assert(x)
 #define M_DONTWAIT 0

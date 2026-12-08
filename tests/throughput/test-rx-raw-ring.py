@@ -26,6 +26,7 @@ fn_reset = extract_fn(mwx_src, "mwx_queue_reset(struct mwx_softc *sc, struct mwx
 harness = r'''
 #define TEST_HARNESS 1
 #include <cassert>
+#include <cerrno>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>

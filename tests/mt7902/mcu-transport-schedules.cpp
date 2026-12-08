@@ -1,3 +1,4 @@
+// Host DMA mappings, ring indices and doorbells. No device or kernel access.
 #include <cassert>
 #include <cerrno>
 #include <cstdint>
