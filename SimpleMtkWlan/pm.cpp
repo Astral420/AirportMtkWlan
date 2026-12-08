@@ -28,49 +28,28 @@ static IOPMPowerState powerStateArray[kPowerStateCount] =
     {1, kIOPMDeviceUsable, kIOPMPowerOn, kIOPMPowerOn, 0, 0, 0, 0, 0, 0, 0, 0}
 };
 
-void SimpleMtkWlan::unregistPM()
+IOReturn SimpleMtkWlan::setPowerState(unsigned long ordinal, IOService *)
 {
-    if (powerOffThreadCall) {
-        thread_call_free(powerOffThreadCall);
-        powerOffThreadCall = NULL;
-    }
-    if (powerOnThreadCall) {
-        thread_call_free(powerOnThreadCall);
-        powerOnThreadCall = NULL;
-    }
-}
+    if (ordinal >= kPowerStateCount)
+        return kIOReturnBadArgument;
 
-IOReturn SimpleMtkWlan::setPowerState(unsigned long powerStateOrdinal, IOService *policyMaker)
-{
-    IOReturn result = IOPMAckImplied;
-    
-    if (pmPowerState == powerStateOrdinal) {
-        return result;
-    }
-    switch (powerStateOrdinal) {
-        case kPowerStateOff:
-            if (powerOffThreadCall) {
-                retain();
-                if (thread_call_enter(powerOffThreadCall)) {
-                    release();
-                }
-                result = 5000000;
-            }
-            break;
-        case kPowerStateOn:
-            if (powerOnThreadCall) {
-                retain();
-                if (thread_call_enter(powerOnThreadCall)) {
-                    release();
-                }
-                result = 5000000;
-            }
-            break;
-            
-        default:
-            break;
-    }
-    return result;
+    MtkMwxFrontendCall frontendCall(this);
+    if (frontendCall.status != kIOReturnSuccess)
+        return frontendCall.status;
+
+    // IOKit serializes these callbacks on its separate controlling-driver
+    // thread. The return completes this request without an untagged async ack.
+    if (frontendLifecycle.heldGate())
+        return kIOReturnNotReady;
+    if (pmPowerState == ordinal)
+        return IOPMAckImplied;
+
+    IOReturn status = ordinal == kPowerStateOff ? setPowerStateOff() : setPowerStateOn();
+    pmPowerState = status == kIOReturnSuccess ? ordinal : kPowerStateCount;
+    setProperty("MTKPMRequested", static_cast<uint64_t>(ordinal), 32);
+    setProperty("MTKPMAchieved", static_cast<uint64_t>(pmPowerState), 32);
+    setProperty("MTKPMStatus", static_cast<uint64_t>(status), 32);
+    return status == kIOReturnSuccess ? IOPMAckImplied : status;
 }
 
 IOReturn SimpleMtkWlan::setWakeOnMagicPacket(bool active)
@@ -79,71 +58,28 @@ IOReturn SimpleMtkWlan::setWakeOnMagicPacket(bool active)
     return kIOReturnSuccess;
 }
 
-static void handleSetPowerStateOff(thread_call_param_t param0,
-                             thread_call_param_t param1)
-{
-    SimpleMtkWlan *self = (SimpleMtkWlan *)param0;
-
-    if (param1 == 0)
-    {
-        self->getCommandGate()->runAction((IOCommandGate::Action)
-                                           handleSetPowerStateOff,
-                                           (void *) 1);
-    }
-    else
-    {
-        self->setPowerStateOff();
-        self->release();
-    }
-}
-
-static void handleSetPowerStateOn(thread_call_param_t param0,
-                            thread_call_param_t param1)
-{
-    SimpleMtkWlan *self = (SimpleMtkWlan *) param0;
-
-    if (param1 == 0)
-    {
-        self->getCommandGate()->runAction((IOCommandGate::Action)
-                                           handleSetPowerStateOn,
-                                           (void *) 1);
-    }
-    else
-    {
-        self->setPowerStateOn();
-        self->release();
-    }
-}
-
 IOReturn SimpleMtkWlan::registerWithPolicyMaker(IOService *policyMaker)
 {
-    IOReturn ret;
-    
     pmPowerState = kPowerStateOn;
-    pmPolicyMaker = policyMaker;
-    
-    powerOffThreadCall = thread_call_allocate(
-                                            (thread_call_func_t)handleSetPowerStateOff,
-                                            (thread_call_param_t)this);
-    powerOnThreadCall  = thread_call_allocate(
-                                            (thread_call_func_t)handleSetPowerStateOn,
-                                              (thread_call_param_t)this);
-    ret = pmPolicyMaker->registerPowerDriver(this,
-                                             powerStateArray,
-                                             kPowerStateCount);
-    return ret;
+    return policyMaker->registerPowerDriver(this, powerStateArray, kPowerStateCount);
 }
 
-void SimpleMtkWlan::setPowerStateOff()
+IOReturn SimpleMtkWlan::setPowerStateOff()
 {
-    pmPowerState = kPowerStateOff;
-    fHalService->suspend();
-    pmPolicyMaker->acknowledgeSetPowerState();
+    IOReturn status = kIOReturnNotAttached;
+    if (auto *hal = OSDynamicCast(MtkMwx, fHalService))
+        status = hal->legacyPower(true);
+    else if (fHalService) { fHalService->suspend(); status = kIOReturnSuccess; }
+    setProperty("MTKSleepSuspendStatus", static_cast<uint64_t>(status), 32);
+    return status;
 }
 
-void SimpleMtkWlan::setPowerStateOn()
+IOReturn SimpleMtkWlan::setPowerStateOn()
 {
-    pmPowerState = kPowerStateOn;
-    fHalService->resume();
-    pmPolicyMaker->acknowledgeSetPowerState();
+    IOReturn status = kIOReturnNotAttached;
+    if (auto *hal = OSDynamicCast(MtkMwx, fHalService))
+        status = hal->legacyPower(false);
+    else if (fHalService) { fHalService->resume(); status = kIOReturnSuccess; }
+    setProperty("MTKWakeResumeStatus", static_cast<uint64_t>(status), 32);
+    return status;
 }

@@ -62,6 +62,7 @@ public:
     virtual IOReturn setHardwareAddress(const IOEthernetAddress * addrP) override;
     virtual IOReturn enable(IONetworkInterface *netif) override;
     virtual IOReturn disable(IONetworkInterface *netif) override;
+    static IOReturn outputPacketGated(OSObject *, void *, void *, void *, void *);
     virtual UInt32 outputPacket(mbuf_t, void * param) override;
     virtual IOReturn setPromiscuousMode(IOEnetPromiscuousMode mode) override;
     virtual IOReturn setMulticastMode(IOEnetMulticastMode mode) override;
@@ -100,9 +101,9 @@ public:
     IOEthernetInterface *getNetworkInterface();
     
     static IOReturn tsleepHandler(OSObject* owner, void* arg0 = 0, void* arg1 = 0, void* arg2 = 0, void* arg3 = 0);
-    void setPowerStateOff(void);
-    void setPowerStateOn(void);
-    void unregistPM();
+    IOReturn setPowerStateOff();
+    IOReturn setPowerStateOn();
+    void stopProvider(IOService *provider);
     
     bool createMediumTables(const IONetworkMedium **primary);
     
@@ -115,11 +116,10 @@ public:
     IOWorkLoop *fWatchdogWorkLoop;
     MtkHalService *fHalService;
     
-    //pm
-    thread_call_t powerOnThreadCall;
-    thread_call_t powerOffThreadCall;
-    UInt32 pmPowerState;
-    IOService *pmPolicyMaker;
+    MtkMwxLifecycle frontendLifecycle;
+    thread_call_t stopThreadCall = nullptr;
+    IOService *stopProviderArgument = nullptr;
+    unsigned long pmPowerState = kPowerStateCount;
     UInt8 pmPCICapPtr;
     bool magicPacketEnabled;
     bool magicPacketSupported;

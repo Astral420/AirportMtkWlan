@@ -15,6 +15,8 @@ def extract_fn(sig: str) -> str:
 
 fn_cleanup = extract_fn("mwx_dma_tx_cleanup(struct mwx_softc *sc, struct mwx_queue *q)\n{")
 fn_rx_deq = extract_fn("mwx_dma_rx_dequeue(struct mwx_softc *sc, struct mwx_queue *q,")
+fn_admit = extract_fn("mwx_reset_admit_gated(OSObject *,")
+fn_submit = extract_fn("mwx_reset_request_submit(struct mwx_softc *sc,")
 fn_req_rst = extract_fn("mwx_request_fullreset(struct mwx_softc *sc, const char *reason,")
 fn_deaf = extract_fn("mwx_scan_check_rx_deaf(struct mwx_softc *sc, uint32_t complete_ch,")
 fn_timeo = extract_fn("mwx_dma_timeo(void *arg)\n{")
@@ -46,6 +48,7 @@ harness = r'''
 #define MT_WFDMA0_GLO_CFG_RX_DMA_EN 4
 #define MT_WFDMA0_HOST_INT_STA 0xd4200
 #define MT_WFDMA0_HOST_INT_ENA 0xd4204
+#define MT_INT_RX_DONE_WM2 (1U << 22)
 #define MT_CONN_ON_LPCTL 0x7c060010
 #define MT_CONN_ON_MISC 0x7c0600f0
 #define MT_MCU_CMD 0xd5000
@@ -93,17 +96,26 @@ struct mwx_queue {
 static int mbuf_allocpacket(int, size_t, unsigned int *, mbuf **) { return 1; }
 struct _ifnet { void *if_softc = nullptr; uint32_t if_flags = IFF_RUNNING; };
 struct ieee80211com { _ifnet ic_if; };
+static void *defaultInterruptHandle();
 struct mwx_softc {
     ieee80211com sc_ic;
     void *sc_dmat = nullptr;
     void *sc_nswq = (void*)1;
     void *sc_memh = (void*)1;
     void *sc_dma_to = nullptr;
-    int sc_fullreset_task = 0;
+    uint32_t sc_intr_mask = MT_INT_RX_DONE_WM2;
+    uint32_t sc_intr_admit = sc_intr_mask;
+    int sc_fullreset_task = 0, sc_reset_task = 0;
+    uint32_t sc_iface_changing = 0, sc_reset_deferred = 0, sc_reset_deferred_reason = 0;
+    uint8_t sc_syspm_request = 0;
+    bool sc_mac_repair = false;
+    void *sc_reset_to = nullptr;
+    void *sc_ih = defaultInterruptHandle();
     uint32_t sc_knobs = MWX_KNOB_AUTORESET;
     int8_t sc_resetting = 0;
-    bool sc_detaching = false;
+    bool sc_detaching = false, sc_frontend_closing = false;
     volatile int8_t sc_suspended = 0;
+    volatile int8_t sc_syspm_waking = 0, sc_syspm_recovery = 0;
     volatile int8_t sc_sys_suspended = 0;
     uint64_t sc_fullreset_last_at_us = 0;
     uint32_t sc_fullreset_last_reason = 0;
@@ -130,11 +142,25 @@ static int g_fullreset_tasks = 0, g_dma_to_rearms = 0, g_rx_done_calls = 0, g_tx
 static uint32_t g_dma_idx = 0;
 static std::vector<uint32_t> g_dma_idx_seq;
 
+struct OSObject {};
+using IOReturn = int;
+constexpr int kIOReturnSuccess = 0, kIOReturnNotAttached = 1, kIOReturnNotReady = 2, kIOReturnBusy = 3;
+constexpr int MWX_SYSPM_REQUEST_IDLE = 0;
+struct mwx_reset_request { bool full; uint32_t reason; };
+struct HostLoop {
+    int runAction(int (*fn)(OSObject *, void *, void *, void *, void *), OSObject *o, void *a, void *b) { return fn(o,a,b,nullptr,nullptr); }
+};
+struct pci_intr_handle : OSObject { HostLoop *workloop; pci_intr_handle(HostLoop *p) : workloop(p) {} };
+using pci_intr_handle_t = pci_intr_handle *;
+static HostLoop loop;
+static pci_intr_handle ih{&loop};
+static void *defaultInterruptHandle() { return &ih; }
+static void timeout_add_msec(void **, uint32_t) {}
 static uint64_t mwx_now_us(void) { return g_now_us; }
 static void wakeup(void *) {}
 static void bus_dmamap_sync(void *, dmamap_t *, int, size_t, int) {}
 static void bus_dmamap_unload(void *, dmamap_t *) {}
-static void task_add(void *, int *) { g_fullreset_tasks++; }
+static int task_add(void *, int *) { g_fullreset_tasks++; return 1; }
 static void timeout_add_sec(void **, int) { g_dma_to_rearms++; }
 static void mwx_reset(mwx_softc *) { g_mwx_resets++; }
 static void mwx_scan_reset_rx_deaf(mwx_softc *sc) {
@@ -158,7 +184,7 @@ static bool mwx_dma_rx_pending(mwx_softc *sc, mwx_queue *q) {
     uint32_t hw = mwx_read(sc, q->mq_regbase + MT_DMA_DMA_IDX);
     return hw < q->mq_count && hw != q->mq_cons;
 }
-''' + "\n" + fn_cleanup + "\n" + fn_rx_deq + "\n" + fn_req_rst + "\n" + fn_deaf + "\n" + fn_timeo + r'''
+''' + "\n" + fn_cleanup + "\n" + fn_rx_deq + "\n" + fn_admit + "\n" + fn_submit + "\n" + fn_req_rst + "\n" + fn_deaf + "\n" + fn_timeo + r'''
 int main() {
     // 1. 3-state CAS TX cleanup avoids nested corruption and handles out-of-range DMA_IDX
     {

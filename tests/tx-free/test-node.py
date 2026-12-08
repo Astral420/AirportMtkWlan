@@ -18,7 +18,7 @@ struct netstat{unsigned long long outputPackets=0,outputErrors=0;};
 struct ifnet {void*if_softc;int if_flags=3;queue if_snd;int if_oerrors=0,if_timer=0;netstat*netStat=nullptr;};
 struct ieee80211com {int ic_state=4,ic_xflags=0;queue ic_mgtq;};
 struct mwx_queue {int mq_regbase=0,mq_prod=0;};
-struct mwx_softc{ieee80211com sc_ic;mwx_queue sc_txq;unsigned sc_tx_full_cnt=0;};
+struct mwx_softc{bool sc_output_blocked=false;ieee80211com sc_ic;mwx_queue sc_txq;unsigned sc_tx_full_cnt=0;unsigned sc_intr_admit=1,sc_intr_mask=1;};
 inline void mwx_write(mwx_softc*,int,int){}
 unsigned txwi_free=64, ring_free=64;
 int mwx_tx_has_room(mwx_softc*,unsigned need){return txwi_free>=need && ring_free>=need;}

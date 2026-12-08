@@ -109,10 +109,8 @@ public:
     virtual IONetworkInterface * createInterface() override;
     virtual bool configureInterface(IONetworkInterface *netif) override;
     virtual UInt32 outputPacket(mbuf_t, void * param) override;
-#ifdef AIRPORT_WCL
     UInt32 enqueuePacket(mbuf_t);
     static IOReturn outputPacketGated(OSObject *, void *, void *, void *, void *);
-#endif
 #ifdef __PRIVATE_SPI__
     virtual IOReturn outputStart(IONetworkInterface *interface, IOOptionBits options) override;
     static IOReturn outputStartGated(OSObject *, void *, void *, void *, void *);
@@ -135,7 +133,9 @@ public:
     static IOReturn tsleepHandler(OSObject* owner, void* arg0 = 0, void* arg1 = 0, void* arg2 = 0, void* arg3 = 0);
     static void eventHandler(struct ieee80211com *, int, void *);
     IOReturn enableAdapter(IONetworkInterface *netif);
-    void disableAdapter(IONetworkInterface *netif);
+    IOReturn disableAdapter(IONetworkInterface *netif);
+    void stopAdapterWatchdog();
+    void releaseAdapterWatchdog();
     bool initCCLogs();
     
     #ifdef AIRPORT_WCL
@@ -263,9 +263,9 @@ public:
     virtual IOReturn setPowerState( unsigned long powerStateOrdinal,
                                     IOService *   policyMaker) override;
     virtual IOReturn setWakeOnMagicPacket( bool active ) override;
-    void setPowerStateOff(void);
-    void setPowerStateOn(void);
-    void unregistPM();
+    IOReturn setPowerStateOff();
+    IOReturn setPowerStateOn();
+    void stopProvider(IOService *provider);
     bool initPCIPowerManagment(IOPCIDevice *provider);
 
     FUNC_IOCTL_GET(CARD_CAPABILITIES, apple80211_capability_data)
@@ -307,11 +307,10 @@ public:
     char reportedCountryCc[3] = {};
     char reportedCountrySource[16] = {};
     
-    //pm
-    thread_call_t powerOnThreadCall;
-    thread_call_t powerOffThreadCall;
-    UInt32 pmPowerState;
-    IOService *pmPolicyMaker;
+    MtkMwxLifecycle frontendLifecycle;
+    thread_call_t stopThreadCall = nullptr;
+    IOService *stopProviderArgument = nullptr;
+    unsigned long pmPowerState = kPowerStateCount;
     UInt8 pmPCICapPtr;
     bool magicPacketEnabled;
     bool magicPacketSupported;

@@ -99,6 +99,7 @@ OSDefineMetaClassAndStructors(MtkMwx, MtkHalService)
 #define PCI_PRODUCT_MEDIATEK_MT7921K   0x0608
 #define PCI_PRODUCT_MEDIATEK_MT7922    0x7922
 #define PCI_PRODUCT_MEDIATEK_MT7922K   0x0616
+#define PCI_PRODUCT_MEDIATEK_MT7902    0x7902
 
 /*
  * RX rate histogram from the P-RXV (RXD group 3) of unicast frames, to see
@@ -395,6 +396,7 @@ static const struct pci_matchid mwx_devices[] = {
 	{ PCI_VENDOR_MEDIATEK, PCI_PRODUCT_MEDIATEK_MT7921K },
 	{ PCI_VENDOR_MEDIATEK, PCI_PRODUCT_MEDIATEK_MT7922 },
 	{ PCI_VENDOR_MEDIATEK, PCI_PRODUCT_MEDIATEK_MT7922K },
+	{ PCI_VENDOR_MEDIATEK, PCI_PRODUCT_MEDIATEK_MT7902 },
 };
 
 /* Keep the OpenBSD DPRINTF path available, but do not enable it by default.
@@ -405,6 +407,8 @@ static const struct pci_matchid mwx_devices[] = {
 #define	MT7921_FIRMWARE_WM	"mwx-mt7961_ram_code_1"
 #define	MT7922_ROM_PATCH	"mwx-mt7922_patch_mcu_1_1_hdr"
 #define	MT7922_FIRMWARE_WM	"mwx-mt7922_ram_code_1"
+#define	MT7902_ROM_PATCH	"mwx-mt7902_patch_mcu_1_1_hdr"
+#define	MT7902_FIRMWARE_WM	"mwx-mt7902_ram_code_1"
 
 #if NBPFILTER > 0
 struct mwx_rx_radiotap_header {
@@ -536,11 +540,19 @@ struct mwx_vif {
 enum mwx_hw_type {
 	MWX_HW_MT7921,
 	MWX_HW_MT7922,
+	MWX_HW_MT7902,
 };
 
 struct mwx_setkey_task_arg {
 	struct ieee80211_node	*ni;
 	struct ieee80211_key	*k;
+};
+
+enum {
+	MWX_SYSPM_REQUEST_IDLE,
+	MWX_SYSPM_REQUEST_WAITING,
+	MWX_SYSPM_REQUEST_ABANDONED,
+	MWX_SYSPM_REQUEST_DONE,
 };
 
 struct mwx_softc {
@@ -636,6 +648,10 @@ struct mwx_softc {
 	int			(*sc_newstate)(struct ieee80211com *,
 				    enum ieee80211_state, int);
 
+    struct mwx_sync_work *sc_sync_work;
+    void *sc_sync_thread;
+    unsigned sc_frontend_calls;
+    bool sc_frontend_closing;
 	struct taskq		*sc_nswq;
 	struct task		sc_newstate_task;
 	struct task		sc_bgscan_done_task;
@@ -665,9 +681,24 @@ struct mwx_softc {
 	uint32_t		sc_syspm_fw_reloads;
 	int			sc_syspm_last_error;
 	int			sc_syspm_result;
-	volatile int8_t		sc_syspm_want;
-	SInt32			sc_syspm_req;
-	SInt32			sc_syspm_done;
+	bool			sc_syspm_want;
+	bool			sc_syspm_legacy;
+	bool			sc_syspm_wake_fault; /* sticky across retries within a wake */
+	uint32_t		sc_iface_changing; /* interface-change owner token, 0 when free */
+	uint32_t		sc_iface_change_seq; /* token generator, protected by the gate */
+	bool sc_mac_active, sc_mac_replay, sc_mac_restoring;
+    bool sc_mac_transition, sc_mac_finish_pending, sc_mac_cleanup_repair;
+    void (*sc_mac_stopped)(void *);
+    void *sc_mac_context;
+    bool sc_mac_finish_commit, sc_mac_finish_repair;
+	bool sc_mac_repair; /* OS publication must reconcile before output reopens */
+	bool sc_output_blocked;
+	uint8_t sc_mac_requested[ETHER_ADDR_LEN], sc_mac_previous[ETHER_ADDR_LEN];
+	uint32_t sc_reset_deferred; /* 1: ordinary, 2: full; protected by IRQ gate */
+	uint32_t sc_reset_deferred_reason;
+	volatile int8_t		sc_syspm_recovery; /* wake reload owed until verified */
+	volatile int8_t		sc_syspm_waking; /* wake result not published yet */
+	uint8_t			sc_syspm_request; /* protected by the IRQ workloop */
 	struct task		sc_syspm_task;
 	struct task		sc_fullreset_task;
 	CTimeout		*sc_dma_to;
@@ -728,7 +759,9 @@ struct mwx_softc {
 
 	struct mwx_vif		sc_vif;
 	uint32_t		sc_wcid_mask;
-	uint32_t		sc_intr_mask;
+	uint32_t		sc_intr_mask;	/* normal (all traffic) ring mask */
+	uint32_t		sc_intr_admit;	/* ring paths admitted right now */
+	uint32_t		sc_dma_rebuilding;
 
 	/* mcu */
 	uint32_t		sc_mcu_seq;
@@ -894,6 +927,7 @@ pkt_hex_dump(struct mbuf *m)
 int	mwx_init(struct ifnet *);
 int	mwx_init_hw(struct ifnet *);
 void	mwx_stop(struct ifnet *);
+static inline int mwx_tx_has_room(struct mwx_softc *, u_int);
 static void mwx_amsdu_purge(struct mwx_softc *);
 static void mwx_amsdu_timeout(void *);
 #if MTK_PERF
@@ -1216,7 +1250,7 @@ mwx_init(struct ifnet *ifp)
 	if (ic->ic_event_handler)
 		ic->ic_event_handler(ic, IEEE80211_EVT_DRIVER_RESET_BEGIN, NULL);
 	rv = mwx_init_hw(ifp);
-	if (ic->ic_event_handler)
+	if (ic->ic_event_handler && !sc->sc_syspm_waking && !sc->sc_iface_changing)
 		ic->ic_event_handler(ic, rv ? IEEE80211_EVT_DRIVER_STOPPED :
 		    IEEE80211_EVT_DRIVER_READY, NULL);
 	return rv;
@@ -1231,7 +1265,9 @@ mwx_init_hw(struct ifnet *ifp)
 	struct mwx_softc *sc = (struct mwx_softc *)ifp->if_softc;
 	struct ieee80211com *ic = &sc->sc_ic;
 	struct mwx_node *mn;
-	const uint8_t *lladdr = ((struct arpcom *)ifp)->ac_enaddr;
+	const uint8_t *lladdr = sc->sc_mac_active ?
+	    (sc->sc_mac_restoring ? sc->sc_mac_previous : sc->sc_mac_requested) :
+	    ((struct arpcom *)ifp)->ac_enaddr;
 	bool reloaded;
 	int rv;
 
@@ -1416,6 +1452,8 @@ mwx_init_hw(struct ifnet *ifp)
 	MWX_DEV_LOG(sc, "init rxfilter set 0x%08x\n", sc->sc_rxfilter);
 
 	ifp->if_flags |= IFF_RUNNING;
+	if (!sc->sc_iface_changing && !sc->sc_mac_repair)
+		sc->sc_output_blocked = false;
 	ifq_clr_oactive(&ifp->if_snd);
 	sc->sc_dma_stall_logged = 0;
 	sc->sc_resetting = 0;
@@ -1444,28 +1482,111 @@ mwx_init_hw(struct ifnet *ifp)
 	return 0;
 }
 
-void
-mwx_stop(struct ifnet *ifp)
-{
-	struct mwx_softc *sc = (struct mwx_softc *)ifp->if_softc;
-	struct ieee80211com *ic = &sc->sc_ic;
-	int s = splnet();
-	int was_running = (ifp->if_flags & IFF_RUNNING) != 0;
+/*
+ * PM Off and interface stop share one serialized shutdown boundary.
+ *
+ * The gated half runs on the main workloop, which also delivers the PCI
+ * interrupt and the CTimeout callbacks. It captures whether the interface was
+ * running, submits the final associated deauthentication through the
+ * management-only path (ordinary output is never drained), then closes
+ * ordinary output and purges any partial
+ * A-MSDU. The worker half keeps the 30 ms wire delay and all MCU waits with
+ * the gate open so replies and completions can still be processed.
+ */
+struct mwx_stop_ctx {
+	uint32_t owner;		/* 0: ordinary stop, else a MAC reservation */
+	bool was_running;
+	bool deauth_attempted;
+	bool tx_full;
+	int deauth_rv;
+	int tx_rv;
+	unsigned tx_errors;
+};
 
-	DPRINTF("%s: stop\n", DEVNAME(sc));
+static IOReturn
+mwx_stop_prepare_gated(OSObject *, void *arg, void *arg1, void *, void *)
+{
+	struct mwx_softc *sc = (struct mwx_softc *)arg;
+	struct mwx_stop_ctx *ctx = (struct mwx_stop_ctx *)arg1;
+	struct ifnet *ifp = &sc->sc_ic.ic_if;
+	struct ieee80211com *ic = &sc->sc_ic;
+
+	if (ctx->owner != 0 &&
+	    __atomic_load_n(&sc->sc_iface_changing, __ATOMIC_ACQUIRE) != ctx->owner)
+		return kIOReturnNotReady;
+
+	ctx->was_running = (ifp->if_flags & IFF_RUNNING) != 0;
+    if (sc->sc_mac_active && ctx->was_running) sc->sc_mac_transition = true;
 
 	/*
-	 * Tell the AP we are leaving (shutdown, interface down). Otherwise it
-	 * keeps our session and ignores the first association after reboot.
+	 * Tell the AP we are leaving (shutdown, interface down, MAC change).
+	 * Otherwise it keeps our session and ignores the first association
+	 * after reboot. MGMT_ONLY keeps ordinary data in if_snd untouched
+	 * while the deauthentication is handed to the ring.
 	 */
-	if (was_running && ic->ic_state == IEEE80211_S_RUN &&
+	if (ctx->was_running && ic->ic_state == IEEE80211_S_RUN &&
 	    ic->ic_opmode == IEEE80211_M_STA && ic->ic_bss != NULL) {
-		int drv = IEEE80211_SEND_MGMT(ic, ic->ic_bss,
-		    IEEE80211_FC0_SUBTYPE_DEAUTH, IEEE80211_REASON_AUTH_LEAVE);
-		mwx_start(ifp);
-		delay(30 * 1000);
-		MWX_DEV_LOG(sc, "stop: deauth sent to AP rv=%d\n", drv);
+		const uint32_t xflags = ic->ic_xflags;
+
+		ctx->deauth_attempted = true;
+		ctx->tx_errors = ifp->if_oerrors;
+		if (!mwx_tx_has_room(sc, 1)) {
+			/* A full ring is a bounded failed send, never an unbounded wait. */
+			ctx->tx_full = true;
+			ctx->tx_rv = ENOSPC;
+		} else {
+			/* Data OACTIVE may still leave the management reserve available. */
+			ifq_clr_oactive(&ifp->if_snd);
+			ic->ic_xflags |= IEEE80211_F_TX_MGMT_ONLY;
+			ctx->deauth_rv = IEEE80211_SEND_MGMT(ic, ic->ic_bss,
+			    IEEE80211_FC0_SUBTYPE_DEAUTH,
+			    IEEE80211_REASON_AUTH_LEAVE);
+			/* SEND_MGMT already starts output; flush earlier mgmt frames too. */
+			mwx_start(ifp);
+			ic->ic_xflags = xflags;
+			if (!mq_empty(&ic->ic_mgtq))
+				ctx->tx_rv = EBUSY; /* bounded management backlog */
+			else if (ctx->deauth_rv != 0)
+				ctx->tx_rv = ctx->deauth_rv;
+			else if (ifp->if_oerrors != ctx->tx_errors)
+				ctx->tx_rv = EIO; /* descriptor/enqueue failure */
+		}
+		MWX_DEV_LOG(sc, "stop: deauth queued rv=%d full=%d tx=%d\n",
+		    ctx->deauth_rv, ctx->tx_full ? 1 : 0, ctx->tx_rv);
 	}
+
+	/* Every frontend checks this admission state before dequeue/enqueue. */
+	sc->sc_output_blocked = true;
+	ifp->if_flags &= ~IFF_RUNNING;
+	ifp->if_timer = 0;
+	ifq_clr_oactive(&ifp->if_snd);
+
+	/* Keep acknowledged deferred RX/TX work alive during MCU/task waits.
+	 * Only the parked transition may discard it. Purge under the RX gate. */
+	mwx_amsdu_purge(sc);
+	return kIOReturnSuccess;
+}
+
+static IOReturn
+mwx_stop_begin(struct mwx_softc *sc, struct mwx_stop_ctx *ctx, uint32_t owner)
+{
+	pci_intr_handle_t ih = (pci_intr_handle_t)sc->sc_ih;
+
+	ctx->owner = owner;
+	if (ih == NULL || ih->workloop == NULL)
+		return kIOReturnNotAttached;
+	/* runAction is recursive: an outer gate would survive its return. */
+	if (ih->workloop->inGate())
+		return kIOReturnNotReady;
+	return ih->workloop->runAction(mwx_stop_prepare_gated, ih, sc, ctx);
+}
+
+static void
+mwx_stop_finish(struct mwx_softc *sc, struct mwx_stop_ctx *ctx)
+{
+	struct ifnet *ifp = &sc->sc_ic.ic_if;
+	struct ieee80211com *ic = &sc->sc_ic;
+	int s = splnet();
 
 	/* Cancel scheduled tasks and let any stale tasks finish up. */
 	if (sc->sc_nswq != NULL) {
@@ -1483,20 +1604,19 @@ mwx_stop(struct ifnet *ifp)
 	sc->sc_txba_start = sc->sc_txba_stop = 0;
 	task_del(systq, &sc->sc_scan_task);
 	timeout_del(&sc->sc_reset_to);
-	timeout_del(&sc->sc_intr_to);
 	timeout_del(&sc->sc_dma_to);
 	mwx_scan_reset_rx_deaf(sc);
-	sc->sc_intr_pending = 0;
 
 	ifp->if_timer = 0;
-	ifp->if_flags &= ~IFF_RUNNING;
-	mwx_amsdu_purge(sc);
+	/* The partial A-MSDU was purged inside the gate above. */
 #if MTK_PERF
 	mwx_tx_pause_end(sc, false);
 #endif
-	ifq_clr_oactive(&ifp->if_snd);
 
-	if (was_running) {
+	if (ctx->deauth_attempted)
+		delay(30 * 1000);
+
+	if (ctx->was_running) {
 		struct mwx_node *mn;
 		int fw_err = 0;
 		uint32_t glo = sc->sc_resetting ? mwx_read(sc, MT_WFDMA0_GLO_CFG) :
@@ -1542,7 +1662,8 @@ mwx_stop(struct ifnet *ifp)
 			fw_err = 1;
 		if (fw_dma_up && !fw_err && mt7921_mcu_set_mac_enable(sc, 0, 0) != 0)
 			fw_err = 1;
-		if (fw_dma_up && !fw_err && mwx_mcu_set_deep_sleep(sc, 1) != 0)
+		if (fw_dma_up && !fw_err && sc->sc_hwtype != MWX_HW_MT7902 &&
+		    mwx_mcu_set_deep_sleep(sc, 1) != 0)
 			fw_err = 1;
 		if (fw_err || !fw_dma_up) {
 			MWX_DEV_LOG(sc, "stop: MCU teardown skipped/failed (dma_up=%d), marking hard reset\n",
@@ -1564,11 +1685,25 @@ mwx_stop(struct ifnet *ifp)
 	ic->ic_wcl_scan_ssid_length = 0;
 	ic->ic_wcl_scan_idle = false;
 	sc->sc_last_bgscan_ns = 0;
-	if (ic->ic_event_handler)
+	if (ic->ic_event_handler && !sc->sc_mac_active)
 		ic->ic_event_handler(ic, IEEE80211_EVT_DRIVER_STOPPED, NULL);
 #endif
 
 	splx(s);
+}
+
+void
+mwx_stop(struct ifnet *ifp)
+{
+	struct mwx_softc *sc = (struct mwx_softc *)ifp->if_softc;
+	struct mwx_stop_ctx ctx = {};
+
+	DPRINTF("%s: stop\n", DEVNAME(sc));
+	if (mwx_stop_begin(sc, &ctx, 0) != kIOReturnSuccess) {
+		MWX_DEV_LOG(sc, "stop: gated prepare rejected\n");
+		return;
+	}
+	mwx_stop_finish(sc, &ctx);
 }
 
 void
@@ -1663,11 +1798,15 @@ mwx_start(struct ifnet *ifp)
 	struct ether_header *eh;
 	struct mbuf *m;
 	uint32_t since_doorbell = 0;
+	unsigned mgmt_budget = 64;
 
-	if (!(ifp->if_flags & IFF_RUNNING) || ifq_is_oactive(&ifp->if_snd))
+	if (!(ifp->if_flags & IFF_RUNNING) || ifq_is_oactive(&ifp->if_snd) ||
+	    sc->sc_intr_admit != sc->sc_intr_mask)
 		return;
 
 	for (;;) {
+		if ((ic->ic_xflags & IEEE80211_F_TX_MGMT_ONLY) && mgmt_budget-- == 0)
+			break;
 		/*
 		 * Stop pulling packets while the TXWI pool or the TX ring is
 		 * full instead of dropping them (TCP saw that as loss); the TX
@@ -1689,7 +1828,7 @@ mwx_start(struct ifnet *ifp)
 			goto sendit;
 		}
 
-		if (ic->ic_state != IEEE80211_S_RUN ||
+		if (ic->ic_state != IEEE80211_S_RUN || sc->sc_output_blocked ||
 		    (ic->ic_xflags & IEEE80211_F_TX_MGMT_ONLY))
 			break;
 
@@ -2006,7 +2145,8 @@ mwx_newstate_task(void *ptr)
 			free(sc->sc_bgscan_arg, M_DEVBUF, sc->sc_bgscan_arg_size);
 			sc->sc_bgscan_arg = NULL;
 			sc->sc_bgscan_arg_size = 0;
-			if (!(ic->ic_if.if_flags & IFF_RUNNING))
+			if (!(ic->ic_if.if_flags & IFF_RUNNING) &&
+			    sc->sc_hwtype != MWX_HW_MT7902)
 				mwx_mcu_set_deep_sleep(sc, 1);
 		}
 		/*
@@ -3236,6 +3376,22 @@ mwx_count_nodes(struct ieee80211com *ic)
  */
 static uint32_t mwx_intr_calls;
 
+static uint32_t
+mwx_intr_firmware_mask(struct mwx_softc *sc)
+{
+	return sc->sc_intr_mask & (MT_INT_RX_DONE_WM | MT_INT_RX_DONE_WM2 |
+	    MT_INT_TX_DONE_FWDL | MT_INT_TX_DONE_MCU_WM |
+	    HOST_TX_DONE_INT_ENA15 | MT_INT_MCU_CMD);
+}
+
+static uint32_t
+mwx_intr_pending(struct mwx_softc *sc)
+{
+	uint32_t status = mwx_read(sc, MT_WFDMA0_HOST_INT_STA);
+
+	return status == UINT32_MAX ? 0 : status & sc->sc_intr_admit;
+}
+
 void
 mwx_intr_timeout(void *arg)
 {
@@ -3255,7 +3411,7 @@ mwx_intr(void *arg)
 
 	struct mwx_softc *sc = (struct mwx_softc *)arg;
 	uint32_t intr, intr_sw, forced;
-	uint32_t mask = sc->sc_intr_mask;
+	uint32_t mask = sc->sc_intr_admit;
 	/* Drain budget: up to 4 passes per interrupt (draining up to 2048 packets). */
 	const int max_passes = 4;
 	uint32_t work_remaining = 0;
@@ -3271,13 +3427,17 @@ mwx_intr(void *arg)
 	 */
 	if (sc->sc_suspended)
 		return 0;
+	if (mask == 0) {
+		sc->sc_intr_pending = 0;
+		return 0;
+	}
 
 	mwx_write(sc, MT_WFDMA0_HOST_INT_ENA, 0);
-	forced = sc->sc_intr_pending;
+	forced = sc->sc_intr_pending & sc->sc_intr_admit;
 	sc->sc_intr_pending = 0;
 	intr = mwx_read(sc, MT_WFDMA0_HOST_INT_STA);
 	if (intr == 0xffffffff) {
-		mwx_write(sc, MT_WFDMA0_HOST_INT_ENA, mask);
+		mwx_write(sc, MT_WFDMA0_HOST_INT_ENA, sc->sc_intr_admit);
 		return 0;
 	}
 	intr |= forced;
@@ -3287,9 +3447,9 @@ mwx_intr(void *arg)
 			    intr & ~mask);
 			intr_unhandled_log_count++;
 		}
-		mwx_write(sc, MT_WFDMA0_HOST_INT_ENA, mask);
+		mwx_write(sc, MT_WFDMA0_HOST_INT_ENA, sc->sc_intr_admit);
 		(void)mwx_read(sc, MT_WFDMA0_HOST_INT_ENA);
-		intr = mwx_read(sc, MT_WFDMA0_HOST_INT_STA) & mask;
+		intr = mwx_intr_pending(sc);
 		if (intr == 0)
 			return 0;
 		mwx_write(sc, MT_WFDMA0_HOST_INT_ENA, 0);
@@ -3324,17 +3484,32 @@ mwx_intr(void *arg)
 		if (intr_sw != UINT32_MAX &&
 		    (intr_sw & (MT_MCU_CMD_STOP_DMA | MT_MCU_CMD_STOP_DMA_FW_RELOAD))) {
 			sc->sc_ser_events++;
+			if (sc->sc_syspm_waking)
+				sc->sc_syspm_wake_fault = true;
 			mwx_request_fullreset(sc, "firmware SER", MWX_FULLRESET_SER);
 		}
-		if (intr_sw & MT_MCU_CMD_WAKE_RX_PCIE)
-			intr |= MT_INT_RX_DONE_DATA;
+		if (intr_sw != UINT32_MAX && (intr_sw & MT_MCU_CMD_WAKE_RX_PCIE)) {
+			/*
+			 * The MCU wake notification only means "look at the RX
+			 * ring". It must not synthesize a data-ring drain while
+			 * that ring is not admitted (parked/recovery/loading).
+			 */
+			if (sc->sc_intr_admit & MT_INT_RX_DONE_DATA)
+				intr |= MT_INT_RX_DONE_DATA;
+		}
 	}
 
 	for (int pass = 0; ; pass++) {
 		uint32_t rx_more = 0;
 
-		if (intr & MT_INT_TX_DONE_ALL)
-			mwx_dma_tx_done(sc);
+		if (intr & (MT_INT_TX_DONE_ALL | HOST_TX_DONE_INT_ENA15)) {
+			if (sc->sc_intr_admit == sc->sc_intr_mask)
+				mwx_dma_tx_done(sc);
+			else {
+				mwx_dma_tx_cleanup(sc, &sc->sc_txmcuq);
+				mwx_dma_tx_cleanup(sc, &sc->sc_txfwdlq);
+			}
+		}
 
 		if (intr & MT_INT_RX_DONE_WM) {
 			if (mwx_dma_rx_done(sc, &sc->sc_rxfwdlq))
@@ -3354,16 +3529,17 @@ mwx_intr(void *arg)
 			break;
 		}
 
-		intr = mwx_read(sc, MT_WFDMA0_HOST_INT_STA) & mask;
+		intr = mwx_intr_pending(sc);
 		if (intr == 0 && rx_more == 0) {
 			/*
 			 * MSI is edge triggered: restore HOST_INT_ENA, flush
 			 * the posted write, and recheck STA & mask so events
 			 * raised while masked cannot strand for 1000ms.
 			 */
-			mwx_write(sc, MT_WFDMA0_HOST_INT_ENA, mask);
+			mwx_write(sc, MT_WFDMA0_HOST_INT_ENA,
+			    sc->sc_intr_admit);
 			(void)mwx_read(sc, MT_WFDMA0_HOST_INT_ENA);
-			intr = mwx_read(sc, MT_WFDMA0_HOST_INT_STA) & mask;
+			intr = mwx_intr_pending(sc);
 			if (intr == 0)
 				return 1;
 			mwx_write(sc, MT_WFDMA0_HOST_INT_ENA, 0);
@@ -3378,10 +3554,16 @@ mwx_intr(void *arg)
 				if (intr_sw != UINT32_MAX &&
 				    (intr_sw & (MT_MCU_CMD_STOP_DMA | MT_MCU_CMD_STOP_DMA_FW_RELOAD))) {
 					sc->sc_ser_events++;
+					if (sc->sc_syspm_waking)
+						sc->sc_syspm_wake_fault = true;
 					mwx_request_fullreset(sc, "firmware SER", MWX_FULLRESET_SER);
 				}
-				if (intr_sw & MT_MCU_CMD_WAKE_RX_PCIE)
-					intr |= MT_INT_RX_DONE_DATA;
+				if (intr_sw != UINT32_MAX &&
+				    (intr_sw & MT_MCU_CMD_WAKE_RX_PCIE)) {
+					if (sc->sc_intr_admit &
+					    MT_INT_RX_DONE_DATA)
+						intr |= MT_INT_RX_DONE_DATA;
+				}
 			}
 		}
 		intr |= rx_more;
@@ -3390,10 +3572,9 @@ mwx_intr(void *arg)
 	/* TODO power management */
 //	mt76_connac_pm_unref(&dev->mphy, &dev->pm);
 
-	mwx_write(sc, MT_WFDMA0_HOST_INT_ENA, mask);
+	mwx_write(sc, MT_WFDMA0_HOST_INT_ENA, sc->sc_intr_admit);
 	(void)mwx_read(sc, MT_WFDMA0_HOST_INT_ENA);
-	if ((mwx_read(sc, MT_WFDMA0_HOST_INT_STA) & mask) != 0 ||
-	    work_remaining != 0) {
+	if (mwx_intr_pending(sc) != 0 || work_remaining != 0) {
 		sc->sc_intr_pending |= work_remaining;
 		if (!sc->sc_detaching && !sc->sc_suspended &&
 		    sc->sc_intr_to != NULL)
@@ -3406,6 +3587,40 @@ mwx_intr(void *arg)
 	}
 
 	return 1;
+}
+
+/* An established interrupt source must share the workloop gate with this write. */
+static void
+mwx_intr_arm(struct mwx_softc *sc, uint32_t admit)
+{
+	sc->sc_intr_admit = admit;
+	if (admit == 0)
+		sc->sc_intr_pending = 0;
+	mwx_write(sc, MT_WFDMA0_HOST_INT_ENA, admit);
+}
+
+static IOReturn
+mwx_intr_arm_gated(OSObject *, void *arg, void *arg1, void *, void *)
+{
+	struct mwx_softc *sc = (struct mwx_softc *)arg;
+	uint32_t admit = *(uint32_t *)arg1;
+	if (admit && admit == sc->sc_intr_mask &&
+	    (sc->sc_syspm_waking || sc->sc_syspm_recovery))
+		return kIOReturnNotReady;
+	mwx_intr_arm(sc, admit);
+	return kIOReturnSuccess;
+}
+
+static void
+mwx_intr_publish(struct mwx_softc *sc, uint32_t admit)
+{
+	pci_intr_handle_t ih = (pci_intr_handle_t)sc->sc_ih;
+
+	if (ih == NULL) {
+		mwx_intr_arm(sc, admit);
+		return;
+	}
+	ih->workloop->runAction(mwx_intr_arm_gated, ih, sc, &admit);
 }
 
 void
@@ -3450,13 +3665,12 @@ mwx_preinit(struct mwx_softc *sc)
 	    sc->sc_fw_loaded, sc->sc_hard_reset);
 
 	if (sc->sc_hard_reset) {
-		mwx_write(sc, MT_WFDMA0_HOST_INT_ENA, 0);
+		mwx_intr_publish(sc, 0);
 		if (mwx_ensure_drv_own(sc, "preinit") != 0)
 			return EIO;
 		mwx_set(sc, MT_MCU2HOST_SW_INT_ENA,
 		    MT_MCU_CMD_WAKE_RX_PCIE | MT_MCU_CMD_STOP_DMA |
 		    MT_MCU_CMD_STOP_DMA_FW_RELOAD);
-		mwx_write(sc, MT_WFDMA0_HOST_INT_ENA, 0);
 		mwx_write(sc, MT_PCIE_MAC_INT_ENABLE, 0xff);
 		sc->sc_hard_reset = 0;
 	}
@@ -3467,11 +3681,15 @@ mwx_preinit(struct mwx_softc *sc)
 	}
 	MWX_DEV_LOG(sc, "preinit hardware init ok\n");
 
-	if ((rv = mwx_mcu_set_deep_sleep(sc, 1)) != 0) {
-		MWX_DEV_LOG(sc, "preinit deep sleep enable failed error=%d\n", rv);
-		return rv;
+	/* Keep deep sleep disabled on MT7902. */
+	if (sc->sc_hwtype != MWX_HW_MT7902) {
+		if ((rv = mwx_mcu_set_deep_sleep(sc, 1)) != 0) {
+			MWX_DEV_LOG(sc, "preinit deep sleep enable failed error=%d\n",
+			    rv);
+			return rv;
+		}
+		MWX_DEV_LOG(sc, "preinit deep sleep enabled\n");
 	}
-	MWX_DEV_LOG(sc, "preinit deep sleep enabled\n");
 
 	ic->ic_sup_rates[IEEE80211_MODE_11B] = ieee80211_std_rateset_11b;
 	ic->ic_sup_rates[IEEE80211_MODE_11G] = ieee80211_std_rateset_11g;
@@ -3560,11 +3778,13 @@ mwx_preinit(struct mwx_softc *sc)
 		IEEE80211_ADDR_COPY(ic->ic_myaddr, sc->sc_lladdr);
 
 	/* Configure MAC address. */
-	rv = if_setlladdr(ifp, ic->ic_myaddr);
-	if (rv)
-		printf("%s: could not set MAC address (error %d)\n",
-		    DEVNAME(sc), rv);
-	else
+	rv = if_setlladdr(ifp, sc->sc_mac_active ?
+	    (sc->sc_mac_restoring ? sc->sc_mac_previous : sc->sc_mac_requested) :
+	    ic->ic_myaddr);
+	if (rv) {
+		printf("%s: could not set MAC address (error %d)\n", DEVNAME(sc), rv);
+		return rv;
+	} else
 		MWX_DEV_LOG(sc, "preinit mac address=%s\n",
 		    ether_sprintf(ic->ic_myaddr));
 
@@ -3586,6 +3806,12 @@ mwx_preinit(struct mwx_softc *sc)
 
 	sc->sc_sta_added = 0;	/* fresh firmware has no peer records */
 	sc->sc_fw_loaded = 1;
+	/*
+	 * Firmware is resident and the rings were rebuilt before the download.
+	 * Admit normal traffic now that there is firmware to service it.
+	 */
+	if (!sc->sc_syspm_waking)
+		mwx_intr_publish(sc, sc->sc_intr_mask);
 	MWX_DEV_LOG(sc, "preinit complete\n");
 	return 0;
 }
@@ -3598,6 +3824,19 @@ mwx_attach_hook(struct device *self)
 	MWX_DEV_LOG(sc, "attach hook start\n");
 	mwx_preinit(sc);
 	MWX_DEV_LOG(sc, "attach hook done fw_loaded=%d\n", sc->sc_fw_loaded);
+}
+
+static const char *
+mwx_hw_name(enum mwx_hw_type type)
+{
+	switch (type) {
+	case MWX_HW_MT7922:
+		return "MT7922";
+	case MWX_HW_MT7902:
+		return "MT7902";
+	default:
+		return "MT7921";
+	}
 }
 
 bool
@@ -3619,13 +3858,19 @@ mwx_attach(struct device *parent, struct device *self, void *aux)
 	sc->sc_dmat = pa->pa_dmat;
 	sc->sc_intr_mask = MT_INT_RX_DONE_ALL | MT_INT_TX_DONE_ALL |
 	    MT_INT_MCU_CMD;
-	if (PCI_PRODUCT(pa->pa_id) == PCI_PRODUCT_MEDIATEK_MT7922 ||
+	if (PCI_PRODUCT(pa->pa_id) == PCI_PRODUCT_MEDIATEK_MT7902)
+		sc->sc_hwtype = MWX_HW_MT7902;
+	else if (PCI_PRODUCT(pa->pa_id) == PCI_PRODUCT_MEDIATEK_MT7922 ||
 	    PCI_PRODUCT(pa->pa_id) == PCI_PRODUCT_MEDIATEK_MT7922K)
 		sc->sc_hwtype = MWX_HW_MT7922;
 	else
 		sc->sc_hwtype = MWX_HW_MT7921;
+	if (sc->sc_hwtype == MWX_HW_MT7902) {
+		sc->sc_intr_mask &= ~(MT_INT_RX_DONE_WM2 | MT_INT_TX_DONE_MCU_WM);
+		sc->sc_intr_mask |= HOST_TX_DONE_INT_ENA15;
+	}
 	MWX_DEV_LOG(sc, "attach hardware type=%s\n",
-	    sc->sc_hwtype == MWX_HW_MT7922 ? "MT7922" : "MT7921");
+	    mwx_hw_name(sc->sc_hwtype));
 
 	memtype = pci_mapreg_type(pa->pa_pc, pa->pa_tag, PCI_MAPREG_START);
 	if (pci_mapreg_map(pa, PCI_MAPREG_START, memtype, 0,
@@ -3670,7 +3915,7 @@ mwx_attach(struct device *parent, struct device *self, void *aux)
 	}
 	MWX_DEV_LOG(sc, "attach WFSYS reset ok\n");
 
-	mwx_write(sc, MT_WFDMA0_HOST_INT_ENA, 0);
+	mwx_intr_arm(sc, 0);
 	mwx_write(sc, MT_PCIE_MAC_INT_ENABLE, 0xff);
 
 	sc->sc_ih = pci_intr_establish(pa->pa_pc, ih, IPL_NET,
@@ -4003,13 +4248,84 @@ struct cfattach mwx_ca = {
 };
 #endif
 
+/* Reset admission shares the IRQ/output gate with interface reservations. */
+struct mwx_reset_request {
+	bool full;
+	uint32_t reason;
+};
+
+static uint64_t mwx_now_us(void);
+
+static IOReturn
+mwx_reset_admit_gated(OSObject *, void *arg, void *arg1, void *, void *)
+{
+	struct mwx_softc *sc = (struct mwx_softc *)arg;
+	struct mwx_reset_request *request = (struct mwx_reset_request *)arg1;
+	if (sc->sc_detaching || sc->sc_frontend_closing || !sc->sc_nswq)
+		return kIOReturnNotAttached;
+	if (request) {
+		if (request->full && (!(sc->sc_knobs & MWX_KNOB_AUTORESET) ||
+		    (!(sc->sc_ic.ic_if.if_flags & IFF_RUNNING) && !sc->sc_iface_changing)))
+			return kIOReturnNotReady;
+		/* An admitted reset already owns recovery; it needs no second task. */
+		if (sc->sc_resetting)
+			return kIOReturnNotReady;
+		if (request->full) {
+			if (sc->sc_reset_deferred != 2 ||
+			    request->reason == MWX_FULLRESET_SER)
+				sc->sc_reset_deferred_reason = request->reason;
+			sc->sc_reset_deferred = 2;
+		} else if (!sc->sc_reset_deferred)
+			sc->sc_reset_deferred = 1;
+	}
+	if (!sc->sc_reset_deferred || sc->sc_resetting)
+		return kIOReturnNotReady;
+	if (sc->sc_iface_changing || sc->sc_sys_suspended || sc->sc_suspended ||
+	    sc->sc_syspm_waking || sc->sc_syspm_recovery || sc->sc_mac_repair ||
+	    sc->sc_syspm_request != MWX_SYSPM_REQUEST_IDLE)
+		return kIOReturnBusy;
+	const bool full = sc->sc_reset_deferred == 2;
+	const uint64_t now = mwx_now_us();
+	const uint64_t last = sc->sc_fullreset_last_at_us;
+	if (full && last != 0 && now >= last && now - last < 30000000ULL) {
+		timeout_add_msec(&sc->sc_reset_to,
+		    (uint32_t)((30000000ULL - (now - last) + 999) / 1000));
+		return kIOReturnBusy;
+	}
+	/* Publish task metadata before submission: the worker may run at once. */
+	const uint32_t last_reason = sc->sc_fullreset_last_reason;
+	if (full) {
+		sc->sc_fullreset_last_reason = sc->sc_reset_deferred_reason;
+		sc->sc_fullreset_last_at_us = now;
+	}
+	/* Queue rejection must never leave a phantom resetting owner. */
+	sc->sc_resetting = 1;
+	if (!task_add(sc->sc_nswq, full ? &sc->sc_fullreset_task : &sc->sc_reset_task)) {
+		sc->sc_resetting = 0;
+		sc->sc_fullreset_last_reason = last_reason;
+		sc->sc_fullreset_last_at_us = last;
+		timeout_add_msec(&sc->sc_reset_to, 1000);
+		return kIOReturnNotAttached;
+	}
+	sc->sc_reset_deferred = 0;
+	sc->sc_reset_deferred_reason = 0;
+	return kIOReturnSuccess;
+}
+
+static IOReturn
+mwx_reset_request_submit(struct mwx_softc *sc, struct mwx_reset_request *request)
+{
+	pci_intr_handle_t ih = (pci_intr_handle_t)sc->sc_ih;
+	if (!ih || !ih->workloop)
+		return kIOReturnNotAttached;
+	return ih->workloop->runAction(mwx_reset_admit_gated, ih, sc, request);
+}
+
 void
 mwx_reset(struct mwx_softc *sc)
 {
-	if (sc->sc_resetting || sc->sc_detaching)
-		return;
-	sc->sc_resetting = 1;
-	task_add(sc->sc_nswq, &sc->sc_reset_task);
+	struct mwx_reset_request request = { false, 0 };
+	(void)mwx_reset_request_submit(sc, &request);
 }
 
 void
@@ -4055,25 +4371,9 @@ static bool
 mwx_request_fullreset(struct mwx_softc *sc, const char *reason,
     uint32_t reason_code)
 {
-	const uint64_t cooldown_us = 30000000ULL;
-	uint64_t now;
-
-	if ((sc->sc_knobs & MWX_KNOB_AUTORESET) == 0 || sc->sc_resetting ||
-	    sc->sc_detaching || sc->sc_sys_suspended || sc->sc_nswq == NULL ||
-	    (sc->sc_ic.ic_if.if_flags & IFF_RUNNING) == 0)
-		return false;
-	now = mwx_now_us();
-	if (sc->sc_fullreset_last_at_us != 0 &&
-	    now >= sc->sc_fullreset_last_at_us &&
-	    now - sc->sc_fullreset_last_at_us < cooldown_us)
-		return false;
-	sc->sc_fullreset_last_reason = reason_code;
-	sc->sc_fullreset_last_at_us = now;
-	sc->sc_resetting = 1;
-	MWX_DEV_LOG(sc, "requesting full reset (%s, code=%u)\n",
-	    reason, reason_code);
-	task_add(sc->sc_nswq, &sc->sc_fullreset_task);
-	return true;
+	struct mwx_reset_request request = { true, reason_code };
+	(void)reason;
+	return mwx_reset_request_submit(sc, &request) == kIOReturnSuccess;
 }
 
 static bool
@@ -4115,10 +4415,9 @@ mwx_scan_check_rx_deaf(struct mwx_softc *sc, uint32_t complete_ch,
 	return false;
 }
 
-void
-mwx_fullreset_task(void *arg)
+static int
+mwx_fullreset(struct mwx_softc *sc, bool *init_started)
 {
-	struct mwx_softc *sc = (struct mwx_softc *)arg;
 	struct ifnet *ifp = &sc->sc_ic.ic_if;
 	int rv, s = splnet();
 
@@ -4145,13 +4444,36 @@ mwx_fullreset_task(void *arg)
 	if (rv == 0) {
 		sc->sc_fw_loaded = 1;
 		sc->sc_hard_reset = 0;
+		/*
+		 * A standalone reset has no wake verifier above it, so arm the
+		 * normal traffic mask here.  A system wake leaves the loading
+		 * mask in place; mwx_sys_resume_reload() arms the full mask only
+		 * after it verifies the reloaded firmware.
+		 */
+		if (!sc->sc_syspm_waking)
+			mwx_intr_publish(sc, sc->sc_intr_mask);
 	}
 	sc->sc_fw_restart = 0;
 	sc->sc_resetting = 0;
-	if (rv == 0 && (ifp->if_flags & IFF_UP))
+	if (rv == 0 && (ifp->if_flags & IFF_UP)) {
+		if (init_started != NULL)
+			*init_started = true;
 		rv = mwx_init(ifp);
+	}
 	MWX_DEV_LOG(sc, "full reset done rv=%d\n", rv);
 	splx(s);
+	return rv;
+}
+
+void
+mwx_fullreset_task(void *arg)
+{
+	struct mwx_softc *sc = (struct mwx_softc *)arg;
+	if (sc->sc_syspm_recovery) {
+		sc->sc_resetting = 0;
+		return;
+	}
+	(void)mwx_fullreset(sc, NULL);
 }
 
 static bool
@@ -4177,7 +4499,9 @@ mwx_dma_timeo(void *arg)
 	    MT_WFDMA0_GLO_CFG_TX_DMA_EN | MT_WFDMA0_GLO_CFG_RX_DMA_EN;
 
 	if ((ifp->if_flags & IFF_RUNNING) == 0 || sc->sc_resetting ||
-	    sc->sc_detaching || sc->sc_suspended || sc->sc_sys_suspended)
+	    sc->sc_detaching || sc->sc_suspended || sc->sc_sys_suspended ||
+	    sc->sc_syspm_waking || sc->sc_syspm_recovery ||
+	    sc->sc_intr_admit != sc->sc_intr_mask)
 		return;
 
 	glo = mwx_read(sc, MT_WFDMA0_GLO_CFG);
@@ -4217,6 +4541,9 @@ mwx_dma_timeo(void *arg)
 
 	struct mwx_queue *rxqs[3] = { &sc->sc_rxq, &sc->sc_rxmcuq, &sc->sc_rxfwdlq };
 	for (int i = 0; i < 3; i++) {
+		if (rxqs[i] == &sc->sc_rxmcuq &&
+		    !(sc->sc_intr_mask & MT_INT_RX_DONE_WM2))
+			continue;
 		if (mwx_dma_rx_pending(sc, rxqs[i])) {
 			sc->sc_rx_irq_rescues++;
 			(void)mwx_dma_rx_done(sc, rxqs[i]);
@@ -4232,6 +4559,10 @@ mwx_reset_task(void *arg)
 	struct mwx_softc *sc = (struct mwx_softc *)arg;
 	struct ifnet *ifp = &sc->sc_ic.ic_if;
 	int fatal = 0;
+	if (sc->sc_syspm_recovery) {
+		sc->sc_resetting = 0;
+		return;
+	}
 
 	if (ifp->if_flags & IFF_RUNNING)
 		mwx_stop(ifp);
@@ -4866,6 +5197,7 @@ mwx_queue_fill(struct mwx_softc *sc, struct mwx_queue *q)
 int
 mwx_dma_alloc(struct mwx_softc *sc)
 {
+	bool is_mt7902 = sc->sc_hwtype == MWX_HW_MT7902;
 	int rv;
 
 	MWX_DEV_LOG(sc, "dma alloc start\n");
@@ -4874,7 +5206,7 @@ mwx_dma_alloc(struct mwx_softc *sc)
 	    MT_TX_DATA_RING_BASE)) != 0)
 		return rv;
 	if ((rv = mwx_queue_alloc(sc, &sc->sc_txmcuq, 256,
-	    MT_TX_MCU_RING_BASE)) != 0)
+	    is_mt7902 ? MT7902_TX_MCU_RING_BASE : MT_TX_MCU_RING_BASE)) != 0)
 		return rv;
 	if ((rv = mwx_queue_alloc(sc, &sc->sc_txfwdlq, 16 /* XXX */,
 	    MT_TX_FWDL_RING_BASE)) != 0)
@@ -4889,7 +5221,8 @@ mwx_dma_alloc(struct mwx_softc *sc)
 	    MT_RX_MCU_RING_BASE)) != 0 ||
 	    (rv = mwx_queue_fill(sc, &sc->sc_rxmcuq)) != 0)
 		return rv;
-	if ((rv = mwx_queue_alloc(sc, &sc->sc_rxfwdlq, 16 /* XXX */,
+	/* MT7902 uses RX ring 0 for firmware download and runtime events. */
+	if ((rv = mwx_queue_alloc(sc, &sc->sc_rxfwdlq, is_mt7902 ? 512 : 16,
 	    MT_RX_FWDL_RING_BASE)) != 0 ||
 	    (rv = mwx_queue_fill(sc, &sc->sc_rxfwdlq)) != 0)
 		return rv;
@@ -4901,18 +5234,35 @@ mwx_dma_alloc(struct mwx_softc *sc)
 	return 0;
 }
 
-int
-mwx_dma_reset(struct mwx_softc *sc, int fullreset)
+static bool
+mwx_dma_rings_allocated(struct mwx_softc *sc)
 {
+	return sc->sc_txq.mq_map && sc->sc_txmcuq.mq_map && sc->sc_txfwdlq.mq_map &&
+	    sc->sc_rxq.mq_map && sc->sc_rxmcuq.mq_map && sc->sc_rxfwdlq.mq_map;
+}
+
+static IOReturn
+mwx_dma_rebuild_gated(OSObject *, void *arg, void *arg1, void *arg2, void *)
+{
+	struct mwx_softc *sc = (struct mwx_softc *)arg;
+	int *result = (int *)arg1;
+	const bool fullreset = *(int *)arg2 != 0;
+	const uint32_t active = MT_WFDMA0_GLO_CFG_TX_DMA_EN | MT_WFDMA0_GLO_CFG_RX_DMA_EN |
+	    MT_WFDMA0_GLO_CFG_TX_DMA_BUSY | MT_WFDMA0_GLO_CFG_RX_DMA_BUSY;
+	uint32_t glo;
 	int rv;
 
-	DPRINTF("%s: DMA reset\n", DEVNAME(sc));
-
-	if ((rv = mwx_dma_disable(sc, fullreset)) != 0)
-		return rv;
-	if (fullreset)
-		if ((rv = mwx_wfsys_reset(sc)) != 0)
-			return rv;
+	if (sc->sc_detaching || !sc->sc_memh) {
+		*result = ENXIO;
+		return kIOReturnSuccess;
+	}
+	if (!mwx_dma_rings_allocated(sc) ||
+	    (sc->sc_syspm_waking && sc->sc_syspm_wake_fault) ||
+	    (glo = mwx_read(sc, MT_WFDMA0_GLO_CFG)) == UINT32_MAX ||
+	    (!fullreset && (glo & active))) {
+		*result = EIO;
+		return kIOReturnSuccess;
+	}
 
 	/* TX queues */
 	mwx_queue_reset(sc, &sc->sc_txq);
@@ -4929,13 +5279,37 @@ mwx_dma_reset(struct mwx_softc *sc, int fullreset)
 	/* refill RX queues */
 	if ((rv = mwx_queue_fill(sc, &sc->sc_rxq)) != 0 ||
 	    (rv = mwx_queue_fill(sc, &sc->sc_rxmcuq)) != 0 ||
-	    (rv = mwx_queue_fill(sc, &sc->sc_rxfwdlq)) != 0)
-		return rv;
+	    (rv = mwx_queue_fill(sc, &sc->sc_rxfwdlq)) != 0) {
+		*result = rv;
+	} else {
+		mwx_dma_enable(sc);
+		*result = 0;
+	}
+	return kIOReturnSuccess;
+}
 
-	/* enable DMA engine */
-	mwx_dma_enable(sc);
+int
+mwx_dma_reset(struct mwx_softc *sc, int fullreset)
+{
+	pci_intr_handle_t ih = (pci_intr_handle_t)sc->sc_ih;
+	int rv;
 
-	return 0;
+	DPRINTF("%s: DMA reset\n", DEVNAME(sc));
+	if (!ih || !ih->workloop || sc->sc_detaching)
+		return ENXIO;
+	if (__atomic_exchange_n(&sc->sc_dma_rebuilding, 1, __ATOMIC_ACQUIRE))
+		return EBUSY;
+	if ((rv = mwx_dma_disable(sc, fullreset)) != 0)
+		goto out;
+	if (fullreset && (rv = mwx_wfsys_reset(sc)) != 0)
+		goto out;
+
+	if (ih->workloop->runAction(mwx_dma_rebuild_gated, ih, sc, &rv, &fullreset) !=
+	    kIOReturnSuccess)
+		rv = EIO;
+out:
+	__atomic_store_n(&sc->sc_dma_rebuilding, 0, __ATOMIC_RELEASE);
+	return rv;
 }
 
 void
@@ -5194,24 +5568,39 @@ mwx_dma_rx_process(struct mwx_softc *sc, struct mbuf_list *ml)
 
 	struct mbuf_list mlout = MBUF_LIST_INITIALIZER();
 	struct mbuf *m;
-	uint32_t *data, rxd, type, flag;
+	uint32_t rxd, type, flag;
 	uint32_t event_count = 0, notify_count = 0, normal_mcu_count = 0;
 	uint32_t normal_count = 0, unknown_count = 0;
 	uint32_t first_unknown_type = 0, first_unknown_flag = 0, first_unknown_rxd = 0;
+	const bool normal = sc->sc_intr_admit == sc->sc_intr_mask &&
+	    sc->sc_intr_admit != 0;
 
 #if defined(MTK_NATIVE_AWDL) && defined(AIRPORT_WCL) && __IO80211_TARGET == __MAC_26_0
-	sc->sc_awdl_in_rx_batch = true;
-	sc->sc_awdl_rx_batch_dirty = false;
+	if (normal) {
+		sc->sc_awdl_in_rx_batch = true;
+		sc->sc_awdl_rx_batch_dirty = false;
+	}
 #endif
 	while ((m = ml_dequeue(ml)) != NULL) {
-		data = mtod(m, uint32_t *);
-		rxd = le32toh(data[0]);
+		if (mbuf_len(m) >= sizeof(rxd)) {
+			memcpy(&rxd, mtod(m, const void *), sizeof(rxd));
+		} else if (mbuf_copydata(m, 0, sizeof(rxd), &rxd) != 0) {
+			++sc->sc_rx_drops.shortFrame;
+			m_freem(m);
+			continue;
+		}
+		rxd = le32toh(rxd);
 
 		type = MT_RXD0_PKT_TYPE_GET(rxd);
 		flag = (rxd & MT_RXD0_PKT_FLAG_MASK) >> MT_RXD0_PKT_FLAG_SHIFT;
 
 		if (type == PKT_TYPE_RX_EVENT && flag == 0x1)
 			type = PKT_TYPE_NORMAL_MCU;
+		/* Admitted MCU rings can also carry ordinary traffic records. */
+		if (sc->sc_intr_admit == 0 || (!normal && type != PKT_TYPE_RX_EVENT)) {
+			m_freem(m);
+			continue;
+		}
 
 		switch (type) {
 		case PKT_TYPE_RX_EVENT:
@@ -5282,6 +5671,8 @@ mwx_dma_rx_process(struct mwx_softc *sc, struct mbuf_list *ml)
 		}
 		sc->sc_rx_process_events++;
 	}
+	if (!normal)
+		return;
 
 #if defined(MTK_NATIVE_AWDL) && defined(AIRPORT_WCL) && __IO80211_TARGET == __MAC_26_0
 	sc->sc_awdl_in_rx_batch = false;
@@ -5788,8 +6179,9 @@ mwx_mcu_rx_event(struct mwx_softc *sc, struct mbuf *m)
 {
 	struct mwx_mcu_rxd *rxd;
 	uint32_t cmd, mcu_int = 0;
-	uint8_t rxd_eid, rxd_ext_eid, rxd_seq;
-	int len, rxd_size;
+	uint8_t rxd_eid, rxd_ext_eid, rxd_seq, rxd_option;
+	size_t len, pktlen;
+	int rxd_size;
 
 	rxd_size = MT7921_MCU_RXD_SIZE;
 	if ((m = m_pullup(m, sizeof(*rxd) + rxd_size)) == NULL)
@@ -5804,6 +6196,11 @@ mwx_mcu_rx_event(struct mwx_softc *sc, struct mbuf *m)
 	}
 
 	len = le16toh(rxd->len);
+	pktlen = mbuf_pkthdr_len(m);
+	if (len < sizeof(*rxd) || len > pktlen) {
+		m_freem(m);
+		return;
+	}
 	/* make sure all the data is in one mbuf */
 	if ((m = m_pullup(m, len)) == NULL) {
 		printf("%s: mwx_mcu_rx_event m_pullup failed\n", DEVNAME(sc));
@@ -5814,12 +6211,16 @@ mwx_mcu_rx_event(struct mwx_softc *sc, struct mbuf *m)
 	rxd_eid = rxd->eid;
 	rxd_ext_eid = rxd->ext_eid;
 	rxd_seq = rxd->seq;
+	rxd_option = rxd->option;
+	if (pktlen > len)
+		m_adj(m, -(int)(pktlen - len));
 	m_adj(m, sizeof(*rxd));
 
 	switch (rxd_eid) {
 	case MCU_EVENT_SCHED_SCAN_DONE:
 	case MCU_EVENT_SCAN_DONE:
-		mt7921_mcu_scan_event(sc, m);
+		if (sc->sc_intr_admit == sc->sc_intr_mask)
+			mt7921_mcu_scan_event(sc, m);
 		break;
 #if 0
 	case MCU_EVENT_BSS_BEACON_LOSS:
@@ -5833,6 +6234,8 @@ mwx_mcu_rx_event(struct mwx_softc *sc, struct mbuf *m)
 		break;
 #endif
 	case MCU_EVENT_COREDUMP:
+		if (sc->sc_syspm_waking)
+			sc->sc_syspm_wake_fault = true;
 #if defined(MTK_NATIVE_AWDL) && defined(AIRPORT_WCL) && __IO80211_TARGET == __MAC_26_0
 		if (sc->sc_awdl_peer.bssMayExist && !sc->sc_awdl_peer_quarantined) {
 			sc->sc_awdl_peer.active = false;
@@ -5852,12 +6255,13 @@ mwx_mcu_rx_event(struct mwx_softc *sc, struct mbuf *m)
 		mt7921_mcu_low_power_event(sc, m);
 		break;
 	case MCU_EVENT_TX_DONE:
-		mt7921_mcu_tx_done_event(sc, m);
+		if (sc->sc_intr_admit == sc->sc_intr_mask)
+			mt7921_mcu_tx_done_event(sc, m);
 		break;
 	case 0x6:
 		printf("%s: MAGIC COMMAND\n", DEVNAME(sc));
 	default:
-		if (rxd_seq == 0)
+		if (rxd_seq == 0 || (rxd_option & MCU_UNI_CMD_UNSOLICITED_EVENT))
 			break;
 		if (rxd_seq >= nitems(sc->sc_mcu_wait)) {
 			printf("%s: mcu rx bad seq %x\n", DEVNAME(sc),
@@ -5894,9 +6298,12 @@ mwx_mcu_rx_event(struct mwx_softc *sc, struct mbuf *m)
 		    cmd == MCU_UNI_CMD_SUSPEND) {
 			struct mt7921_mcu_uni_event *event;
 
-			if (mbuf_len(m) < sizeof(*event))
+			if (rxd_eid != MCU_UNI_EVENT_RESULT ||
+			    mbuf_len(m) < sizeof(*event))
 				break;
 			event = mtod(m, struct mt7921_mcu_uni_event *);
+			if (event->cid != (cmd & MCU_CMD_FIELD_ID_MASK))
+				break;
 			mcu_int = le32toh(event->status);
 		} else if (cmd == MCU_CE_QUERY_REG_READ) {
 			struct mt7921_mcu_reg_event *event;
@@ -5981,6 +6388,9 @@ mwx_dma_disable(struct mwx_softc *sc, int force)
 {
 	int rv;
 
+	/* Drain IRQ-side work and close admission before changing the rings. */
+	mwx_intr_publish(sc, 0);
+
 	/* disable WFDMA0 */
 	mwx_clear(sc, MT_WFDMA0_GLO_CFG,
 	    MT_WFDMA0_GLO_CFG_TX_DMA_EN | MT_WFDMA0_GLO_CFG_RX_DMA_EN |
@@ -6014,22 +6424,41 @@ void
 mwx_dma_enable(struct mwx_softc *sc)
 {
 #define PREFETCH(base, depth)   ((base) << 16 | (depth))
-	/* configure perfetch settings */
-	mwx_write(sc, MT_WFDMA0_RX_RING0_EXT_CTRL, PREFETCH(0x0, 0x4));
-	mwx_write(sc, MT_WFDMA0_RX_RING2_EXT_CTRL, PREFETCH(0x40, 0x4));
-	mwx_write(sc, MT_WFDMA0_RX_RING3_EXT_CTRL, PREFETCH(0x80, 0x4));
-	mwx_write(sc, MT_WFDMA0_RX_RING4_EXT_CTRL, PREFETCH(0xc0, 0x4));
-	mwx_write(sc, MT_WFDMA0_RX_RING5_EXT_CTRL, PREFETCH(0x100, 0x4));
+	uint32_t mask;
 
-	mwx_write(sc, MT_WFDMA0_TX_RING0_EXT_CTRL, PREFETCH(0x140, 0x4));
-	mwx_write(sc, MT_WFDMA0_TX_RING1_EXT_CTRL, PREFETCH(0x180, 0x4));
-	mwx_write(sc, MT_WFDMA0_TX_RING2_EXT_CTRL, PREFETCH(0x1c0, 0x4));
-	mwx_write(sc, MT_WFDMA0_TX_RING3_EXT_CTRL, PREFETCH(0x200, 0x4));
-	mwx_write(sc, MT_WFDMA0_TX_RING4_EXT_CTRL, PREFETCH(0x240, 0x4));
-	mwx_write(sc, MT_WFDMA0_TX_RING5_EXT_CTRL, PREFETCH(0x280, 0x4));
-	mwx_write(sc, MT_WFDMA0_TX_RING6_EXT_CTRL, PREFETCH(0x2c0, 0x4));
-	mwx_write(sc, MT_WFDMA0_TX_RING16_EXT_CTRL, PREFETCH(0x340, 0x4));
-	mwx_write(sc, MT_WFDMA0_TX_RING17_EXT_CTRL, PREFETCH(0x380, 0x4));
+	/* Configure ring prefetch before enabling WFDMA. */
+	if (sc->sc_hwtype == MWX_HW_MT7902) {
+		mwx_write(sc, MT_WFDMA0_RX_RING0_EXT_CTRL, PREFETCH(0x0, 0x4));
+		mwx_write(sc, MT_WFDMA0_RX_RING1_EXT_CTRL, PREFETCH(0x40, 0x4));
+		mwx_write(sc, MT_WFDMA0_RX_RING2_EXT_CTRL, PREFETCH(0x80, 0x4));
+		mwx_write(sc, MT_WFDMA0_RX_RING3_EXT_CTRL, PREFETCH(0xc0, 0x4));
+
+		mwx_write(sc, MT_WFDMA0_TX_RING0_EXT_CTRL, PREFETCH(0x100, 0x4));
+		mwx_write(sc, MT_WFDMA0_TX_RING1_EXT_CTRL, PREFETCH(0x140, 0x4));
+		mwx_write(sc, MT_WFDMA0_TX_RING2_EXT_CTRL, PREFETCH(0x180, 0x4));
+		mwx_write(sc, MT_WFDMA0_TX_RING3_EXT_CTRL, PREFETCH(0x1c0, 0x4));
+		mwx_write(sc, MT_WFDMA0_TX_RING4_EXT_CTRL, PREFETCH(0x200, 0x4));
+		mwx_write(sc, MT_WFDMA0_TX_RING5_EXT_CTRL, PREFETCH(0x240, 0x4));
+		mwx_write(sc, MT_WFDMA0_TX_RING6_EXT_CTRL, PREFETCH(0x280, 0x4));
+		mwx_write(sc, MT_WFDMA0_TX_RING15_EXT_CTRL, PREFETCH(0x2c0, 0x4));
+		mwx_write(sc, MT_WFDMA0_TX_RING16_EXT_CTRL, PREFETCH(0x300, 0x4));
+	} else {
+		mwx_write(sc, MT_WFDMA0_RX_RING0_EXT_CTRL, PREFETCH(0x0, 0x4));
+		mwx_write(sc, MT_WFDMA0_RX_RING2_EXT_CTRL, PREFETCH(0x40, 0x4));
+		mwx_write(sc, MT_WFDMA0_RX_RING3_EXT_CTRL, PREFETCH(0x80, 0x4));
+		mwx_write(sc, MT_WFDMA0_RX_RING4_EXT_CTRL, PREFETCH(0xc0, 0x4));
+		mwx_write(sc, MT_WFDMA0_RX_RING5_EXT_CTRL, PREFETCH(0x100, 0x4));
+
+		mwx_write(sc, MT_WFDMA0_TX_RING0_EXT_CTRL, PREFETCH(0x140, 0x4));
+		mwx_write(sc, MT_WFDMA0_TX_RING1_EXT_CTRL, PREFETCH(0x180, 0x4));
+		mwx_write(sc, MT_WFDMA0_TX_RING2_EXT_CTRL, PREFETCH(0x1c0, 0x4));
+		mwx_write(sc, MT_WFDMA0_TX_RING3_EXT_CTRL, PREFETCH(0x200, 0x4));
+		mwx_write(sc, MT_WFDMA0_TX_RING4_EXT_CTRL, PREFETCH(0x240, 0x4));
+		mwx_write(sc, MT_WFDMA0_TX_RING5_EXT_CTRL, PREFETCH(0x280, 0x4));
+		mwx_write(sc, MT_WFDMA0_TX_RING6_EXT_CTRL, PREFETCH(0x2c0, 0x4));
+		mwx_write(sc, MT_WFDMA0_TX_RING16_EXT_CTRL, PREFETCH(0x340, 0x4));
+		mwx_write(sc, MT_WFDMA0_TX_RING17_EXT_CTRL, PREFETCH(0x380, 0x4));
+	}
 
 	/* reset dma idx */
 	mwx_write(sc, MT_WFDMA0_RST_DTX_PTR, ~0);
@@ -6054,8 +6483,16 @@ mwx_dma_enable(struct mwx_softc *sc)
 
 	mwx_set(sc, MT_WFDMA_DUMMY_CR, MT_WFDMA_NEED_REINIT);
 
-	/* enable interrupts for TX/RX rings */
-	mwx_write(sc, MT_WFDMA0_HOST_INT_ENA, sc->sc_intr_mask);
+	/*
+	 * While firmware is still being downloaded, admit only the paths that
+	 * carry MCU replies and their completions: MT7902 RX ring 0 (WM), the
+	 * TX rings used by MCU/firmware-download traffic and the MCU event
+	 * line.  Data RX/TX stay masked until a successful load proves the
+	 * rings and lets the owner arm the full mask.
+	 */
+	mask = sc->sc_fw_loaded && !sc->sc_syspm_waking && !sc->sc_syspm_recovery ?
+	    sc->sc_intr_mask : mwx_intr_firmware_mask(sc);
+	mwx_intr_publish(sc, mask);
 	mwx_set(sc, MT_MCU2HOST_SW_INT_ENA,
 	    MT_MCU_CMD_WAKE_RX_PCIE | MT_MCU_CMD_STOP_DMA |
 	    MT_MCU_CMD_STOP_DMA_FW_RELOAD);
@@ -6248,14 +6685,41 @@ mwx_mcu_drv_pmctrl(struct mwx_softc *sc)
 int
 mwx_wfsys_reset(struct mwx_softc *sc)
 {
+	uint32_t reg, status;
+	int timeout = 500 * 100;
+
 	DPRINTF("%s: WFSYS reset\n", DEVNAME(sc));
+	if (!sc->sc_memh)
+		return ENXIO;
 
-	mwx_clear(sc, MT_WFSYS_SW_RST_B, WFSYS_SW_RST_B);
+	reg = mwx_reg_addr(sc, MT_WFSYS_SW_RST_B);
+	status = bus_space_read_4(sc->sc_st, sc->sc_memh, reg);
+	if (status == UINT32_MAX)
+		return EIO;
+	bus_space_write_4(sc->sc_st, sc->sc_memh, reg,
+	    status & ~WFSYS_SW_RST_B);
 	delay(50 * 1000);
-	mwx_set(sc, MT_WFSYS_SW_RST_B, WFSYS_SW_RST_B);
 
-	return mwx_poll(sc, MT_WFSYS_SW_RST_B, WFSYS_SW_INIT_DONE,
-	    WFSYS_SW_INIT_DONE, 500);
+	reg = mwx_reg_addr(sc, MT_WFSYS_SW_RST_B);
+	status = bus_space_read_4(sc->sc_st, sc->sc_memh, reg);
+	if (status == UINT32_MAX)
+		return EIO;
+	bus_space_write_4(sc->sc_st, sc->sc_memh, reg,
+	    status | WFSYS_SW_RST_B);
+
+	/* Select the window once. An inaccessible device reads as all ones. */
+	reg = mwx_reg_addr(sc, MT_WFSYS_SW_RST_B);
+	do {
+		status = bus_space_read_4(sc->sc_st, sc->sc_memh, reg);
+		if (status == UINT32_MAX)
+			return EIO;
+		if (status & WFSYS_SW_INIT_DONE)
+			return 0;
+		delay(10);
+	} while (timeout-- > 0);
+
+	DPRINTF("%s: WFSYS reset timeout status %x\n", DEVNAME(sc), status);
+	return ETIMEDOUT;
 }
 
 int
@@ -6563,7 +7027,7 @@ mwx_load_firmware(struct mwx_softc *sc)
 	int i, rv, sem;
 
 	MWX_DEV_LOG(sc, "firmware load start hwtype=%s\n",
-	    sc->sc_hwtype == MWX_HW_MT7922 ? "MT7922" : "MT7921");
+	    mwx_hw_name(sc->sc_hwtype));
 	reg = mwx_read(sc, MT_CONN_ON_MISC) & MT_TOP_MISC2_FW_N9_RDY;
 	if (reg == MT_TOP_MISC2_FW_N9_RDY) {
 		MWX_DEV_LOG(sc, "firmware already downloaded status=0x%08x\n", reg);
@@ -6579,6 +7043,12 @@ mwx_load_firmware(struct mwx_softc *sc)
 		rompatch = MT7922_ROM_PATCH;
 		fw = MT7922_FIRMWARE_WM;
 		break;
+	case MWX_HW_MT7902:
+		rompatch = MT7902_ROM_PATCH;
+		fw = MT7902_FIRMWARE_WM;
+		break;
+	default:
+		return EINVAL;
 	}
 	MWX_DEV_LOG(sc, "firmware selected patch=%s wm=%s\n", rompatch, fw);
 
@@ -9856,6 +10326,10 @@ MtkMwx::detach(IOPCIDevice *device)
         releaseAll();
         return;
     }
+    if (!drainFrontendCalls()) {
+        MWX_LOG("HAL detach deferred: live frontend work on IRQ thread\n");
+        return;
+    }
     struct ifnet *ifp = &com->sc_ic.ic_if;
     com->sc_detaching = true;
     timeout_del(&com->sc_amsdu_to);
@@ -9888,7 +10362,7 @@ MtkMwx::detach(IOPCIDevice *device)
     mwx_amsdu_purge(com);
     timeout_free(&com->sc_amsdu_to);
     if (com->sc_memh) {
-        mwx_write(com, MT_WFDMA0_HOST_INT_ENA, 0);
+        mwx_intr_arm(com, 0);
         mwx_dma_disable(com, 1);
 #if defined(MTK_NATIVE_AWDL) && defined(AIRPORT_WCL) && __IO80211_TARGET == __MAC_26_0
         if (com->sc_awdl_peer.bssMayExist && !com->sc_suspended) {
@@ -9915,6 +10389,464 @@ MtkMwx::detach(IOPCIDevice *device)
     MWX_LOG("HAL detach complete\n");
 }
 
+
+/*
+ * Interface-change ownership.
+ *
+ * The interrupt, the CTimeout callbacks and the frontend interface operations
+ * share the main workloop. A MAC change takes a reservation there before the
+ * frontend publishes any new address, so a replayed change, a reset request or
+ * a second change cannot take the interface over while stop/reinit runs.
+ */
+static uint32_t
+mwx_iface_claim_gated(struct mwx_softc *sc)
+{
+	uint32_t token = sc->sc_iface_change_seq + 1;
+
+	if (token == 0)
+		token = 1;
+	sc->sc_iface_change_seq = token;
+	__atomic_store_n(&sc->sc_iface_changing, token, __ATOMIC_RELEASE);
+	return token;
+}
+
+static bool
+mwx_iface_owned(struct mwx_softc *sc, uint32_t token)
+{
+	return token != 0 &&
+	    __atomic_load_n(&sc->sc_iface_changing, __ATOMIC_ACQUIRE) == token;
+}
+
+static IOReturn
+mwx_iface_release_gated(OSObject *, void *arg, void *arg1, void *, void *)
+{
+	struct mwx_softc *sc = (struct mwx_softc *)arg;
+	uint32_t token = *(uint32_t *)arg1;
+	if (!mwx_iface_owned(sc, token))
+		return kIOReturnNotReady;
+	sc->sc_output_blocked = sc->sc_mac_repair ||
+	    !(sc->sc_ic.ic_if.if_flags & IFF_RUNNING);
+	__atomic_store_n(&sc->sc_iface_changing, 0, __ATOMIC_RELEASE);
+	(void)mwx_reset_admit_gated(NULL, sc, NULL, NULL, NULL);
+    wakeup(sc);
+	return kIOReturnSuccess;
+}
+
+struct mwx_iface_change {
+	bool enable;
+	uint32_t token;		/* out: 0 when nothing had to be claimed */
+    IOReturn result;
+};
+
+static IOReturn
+mwx_iface_change_gated(OSObject *, void *arg, void *arg1, void *, void *)
+{
+	struct mwx_softc *sc = (struct mwx_softc *)arg;
+	struct ifnet *ifp = &sc->sc_ic.ic_if;
+	struct mwx_iface_change *change = (struct mwx_iface_change *)arg1;
+	bool running = (ifp->if_flags & IFF_RUNNING) != 0;
+
+	change->token = 0;
+	if (sc->sc_detaching || sc->sc_frontend_closing)
+		return kIOReturnNotAttached;
+	if (sc->sc_resetting || (change->enable && sc->sc_mac_repair) ||
+	    sc->sc_syspm_request != MWX_SYSPM_REQUEST_IDLE ||
+	    __atomic_load_n(&sc->sc_iface_changing, __ATOMIC_ACQUIRE))
+		return kIOReturnNotReady;
+	if ((change->enable && sc->sc_suspended) ||
+	    ((change->enable || running) && sc->sc_syspm_recovery))
+		return kIOReturnNotReady;
+	if (change->enable ? running : (ifp->if_flags & (IFF_UP | IFF_RUNNING)) == 0)
+		return kIOReturnSuccess;
+    pci_intr_handle_t ih = (pci_intr_handle_t)sc->sc_ih;
+    if (ih->workloop->onThread())
+        return kIOReturnNotReady;
+	change->token = mwx_iface_claim_gated(sc);
+	if (change->enable)
+		ifp->if_flags |= IFF_UP;
+	return kIOReturnBusy;
+}
+
+static IOReturn
+mwx_iface_finish_gated(OSObject *, void *arg, void *arg1, void *, void *)
+{
+    auto *sc = (struct mwx_softc *)arg;
+    auto *change = (struct mwx_iface_change *)arg1;
+    if (!mwx_iface_owned(sc, change->token))
+        return kIOReturnNotReady;
+    if (change->enable && change->result != kIOReturnSuccess)
+        sc->sc_ic.ic_if.if_flags &= ~(IFF_UP | IFF_RUNNING);
+    if (!change->enable && change->result == kIOReturnSuccess)
+        sc->sc_ic.ic_if.if_flags &= ~IFF_UP;
+    return mwx_iface_release_gated(NULL, sc, &change->token, NULL, NULL);
+}
+
+static bool
+mwx_mac_address_valid(const uint8_t *address, uint32_t length)
+{
+	uint8_t bits = 0;
+
+	if (address == NULL || length != IEEE80211_ADDR_LEN ||
+	    (address[0] & 1) != 0)
+		return false;
+	for (unsigned i = 0; i < IEEE80211_ADDR_LEN; i++)
+		bits |= address[i];
+	return bits != 0;
+}
+
+struct mwx_mac_request {
+	const uint8_t *address;
+	uint32_t length;
+	uint32_t token;
+	uint8_t previous[IEEE80211_ADDR_LEN];
+	bool was_running, replay;
+	void (*stopped)(void *);
+	void *context;
+};
+
+static IOReturn
+mwx_mac_reserve_gated(OSObject *, void *arg, void *arg1, void *, void *)
+{
+	struct mwx_softc *sc = (struct mwx_softc *)arg;
+	struct mwx_mac_request *request = (struct mwx_mac_request *)arg1;
+	struct ifnet *ifp = &sc->sc_ic.ic_if;
+	struct ieee80211com *ic = &sc->sc_ic;
+
+	request->token = 0;
+	if (sc->sc_detaching || sc->sc_frontend_closing)
+		return kIOReturnNotAttached;
+	if (!mwx_mac_address_valid(request->address, request->length))
+		return kIOReturnBadArgument;
+	if (sc->sc_resetting || sc->sc_syspm_request != MWX_SYSPM_REQUEST_IDLE ||
+	    __atomic_load_n(&sc->sc_iface_changing, __ATOMIC_ACQUIRE))
+		return kIOReturnBusy;
+	if (sc->sc_suspended || sc->sc_syspm_recovery)
+		return kIOReturnNotReady;
+	request->replay = IEEE80211_ADDR_EQ(ic->ic_myaddr, request->address);
+	if (!request->replay && (ifp->if_flags & IFF_UP) &&
+	    !(ifp->if_flags & IFF_RUNNING))
+		return kIOReturnBusy;
+	request->was_running = (ifp->if_flags & IFF_RUNNING) != 0;
+	IEEE80211_ADDR_COPY(request->previous, ic->ic_myaddr);
+	IEEE80211_ADDR_COPY(sc->sc_mac_previous, ic->ic_myaddr);
+	IEEE80211_ADDR_COPY(sc->sc_mac_requested, request->address);
+	sc->sc_mac_active = true;
+	sc->sc_mac_stopped = request->stopped;
+	sc->sc_mac_context = request->context;
+    sc->sc_mac_transition = sc->sc_mac_finish_pending = sc->sc_mac_cleanup_repair = false;
+	sc->sc_mac_restoring = false;
+	sc->sc_mac_replay = request->replay;
+	/* Replay publication owns a token too; it never restarts firmware. */
+	request->token = mwx_iface_claim_gated(sc);
+	sc->sc_output_blocked = true;
+	return kIOReturnSuccess;
+}
+
+struct mwx_mac_finish {
+	uint32_t token;
+	bool commit;
+	bool repair;
+};
+
+static IOReturn
+mwx_mac_finish_gated(OSObject *, void *arg, void *arg1, void *, void *)
+{
+	struct mwx_softc *sc = (struct mwx_softc *)arg;
+	struct mwx_mac_finish *finish = (struct mwx_mac_finish *)arg1;
+
+	if (!mwx_iface_owned(sc, finish->token))
+		return kIOReturnNotReady;
+    if (sc->sc_sync_work) {
+        // The caller has completed OS rollback/publication. The late worker
+        // still owns firmware cleanup; neither party may release the token.
+        sc->sc_mac_finish_pending = true;
+        sc->sc_mac_finish_commit = finish->commit;
+        sc->sc_mac_finish_repair = finish->repair;
+        return kIOReturnTimeout;
+    }
+    finish->repair = finish->repair || sc->sc_mac_cleanup_repair;
+	const uint8_t *identity = finish->commit ? sc->sc_mac_requested : sc->sc_mac_previous;
+	IEEE80211_ADDR_COPY(sc->sc_ic.ic_myaddr, identity);
+	/* Commit follows firmware validation and successful OS publication. */
+	sc->sc_mac_repair = finish->repair;
+	if (finish->repair) {
+		sc->sc_ic.ic_if.if_flags &= ~(IFF_UP | IFF_RUNNING);
+		sc->sc_ic.ic_if.if_timer = 0;
+	}
+    const bool running = (sc->sc_ic.ic_if.if_flags & IFF_RUNNING) != 0;
+    // Detach drains the token before retiring the frontend. The callback
+    // reconciles a stopped interface while competing operations are excluded.
+    if (!running && (sc->sc_mac_transition || finish->repair) && sc->sc_mac_stopped)
+        sc->sc_mac_stopped(sc->sc_mac_context);
+    sc->sc_mac_stopped = nullptr;
+    sc->sc_mac_context = nullptr;
+#ifdef AIRPORT_WCL
+    if (sc->sc_mac_transition && sc->sc_ic.ic_event_handler)
+        sc->sc_ic.ic_event_handler(&sc->sc_ic,
+            running ? IEEE80211_EVT_DRIVER_READY : IEEE80211_EVT_DRIVER_STOPPED, NULL);
+    // WCL sees the internal-change bit during its terminal consumer. STOPPED
+    // consumes suppression without clearing it, so clear only after delivery.
+    sc->sc_ic.ic_wcl_mac_reconfig = false;
+#endif
+	sc->sc_mac_active = false;
+	sc->sc_mac_replay = false;
+	return mwx_iface_release_gated(NULL, sc, &finish->token, NULL, NULL);
+}
+
+static IOReturn
+mwx_mac_start_gated(OSObject *, void *arg, void *arg1, void *arg2, void *)
+{
+	struct mwx_softc *sc = (struct mwx_softc *)arg;
+	uint32_t token = *(uint32_t *)arg1;
+	struct ifnet *ifp = &sc->sc_ic.ic_if;
+
+	if (!mwx_iface_owned(sc, token))
+		return kIOReturnNotReady;
+	if (sc->sc_suspended || sc->sc_syspm_recovery || sc->sc_mac_cleanup_repair)
+		return kIOReturnNotReady;
+	sc->sc_mac_restoring = *(bool *)arg2;
+	IEEE80211_ADDR_COPY(sc->sc_ic.ic_myaddr, sc->sc_mac_restoring ?
+	    sc->sc_mac_previous : sc->sc_mac_requested);
+	if (!(ifp->if_flags & IFF_RUNNING))
+		ifp->if_flags |= IFF_UP;
+	return kIOReturnSuccess;
+}
+
+/* Heap requests have two references: the sleeping caller and queued/active
+ * worker. A timeout abandons publication, never the worker's storage or token.
+ * The existing nswq supplies an off-IRQ execution context. */
+struct mwx_sync_work {
+    struct task task;
+    MtkMwx *hal;
+    struct mwx_softc *sc;
+    IOCommandGate *gate;
+    uint32_t refs, token;
+    bool start, restoring, mac, done, abandoned, submitted, enabling;
+    IOReturn result;
+};
+
+static void
+mwx_sync_drop(struct mwx_sync_work *work)
+{
+    if (__atomic_sub_fetch(&work->refs, 1, __ATOMIC_ACQ_REL) == 0) {
+        MtkMwx *hal = work->hal;
+        work->gate->release();
+        IOFree(work, sizeof(*work));
+        hal->release();
+    }
+}
+
+static IOReturn
+mwx_sync_execute(struct mwx_sync_work *work)
+{
+    struct mwx_softc *sc = work->sc;
+    pci_intr_handle_t ih = (pci_intr_handle_t)sc->sc_ih;
+    if (!work->start) {
+        struct mwx_stop_ctx ctx = {};
+        IOReturn status = mwx_stop_begin(sc, &ctx, work->token);
+        if (status == kIOReturnSuccess && ctx.was_running)
+            mwx_stop_finish(sc, &ctx);
+        return status;
+    }
+    if (work->mac) {
+        IOReturn status = ih->workloop->runAction(mwx_mac_start_gated, ih, sc,
+            &work->token, &work->restoring);
+        if (status != kIOReturnSuccess)
+            return status;
+    }
+    int rv = mwx_init(&sc->sc_ic.ic_if);
+    if (rv != 0) {
+        struct mwx_stop_ctx ctx = {};
+        if (mwx_stop_begin(sc, &ctx, work->token) == kIOReturnSuccess && ctx.was_running)
+            mwx_stop_finish(sc, &ctx);
+        sc->sc_hard_reset = 1;
+        sc->sc_ic.ic_if.if_flags &= ~(IFF_UP | IFF_RUNNING);
+    }
+    return rv == 0 ? kIOReturnSuccess : kIOReturnError;
+}
+
+static IOReturn
+mwx_sync_complete_gated(OSObject *, void *arg, void *arg1, void *, void *)
+{
+    struct mwx_sync_work *work = (struct mwx_sync_work *)arg;
+    struct mwx_softc *sc = work->sc;
+    if (work->abandoned && !arg1)
+        return kIOReturnBusy; // worker must stop before releasing abandoned ownership
+    sc->sc_sync_work = NULL;
+    if (work->mac && work->start && work->result == kIOReturnSuccess)
+        sc->sc_mac_transition = true;
+    if (work->abandoned) {
+        if (work->mac) {
+            sc->sc_mac_cleanup_repair = true;
+            if (sc->sc_mac_finish_pending) {
+                struct mwx_mac_finish finish = { work->token,
+                    sc->sc_mac_finish_commit, sc->sc_mac_finish_repair };
+                (void)mwx_mac_finish_gated(NULL, sc, &finish, NULL, NULL);
+            } // otherwise caller publication/rollback still owns the token
+        } else {
+            if (work->enabling)
+                sc->sc_ic.ic_if.if_flags &= ~(IFF_UP | IFF_RUNNING);
+            (void)mwx_iface_release_gated(NULL, sc, &work->token, NULL, NULL);
+        }
+    }
+#ifdef AIRPORT_WCL
+    if (work->start && !work->mac && !work->abandoned && sc->sc_ic.ic_event_handler)
+        sc->sc_ic.ic_event_handler(&sc->sc_ic, work->result == kIOReturnSuccess ?
+            IEEE80211_EVT_DRIVER_READY : IEEE80211_EVT_DRIVER_STOPPED, NULL);
+#endif
+    sc->sc_sync_work = NULL;
+    __atomic_store_n(&sc->sc_sync_thread, (void *)nullptr, __ATOMIC_RELEASE);
+    work->done = true;
+    work->gate->commandWakeup(work);
+    work->gate->commandWakeup(sc);
+    return kIOReturnSuccess;
+}
+
+static void
+mwx_sync_task(void *arg)
+{
+    struct mwx_sync_work *work = (struct mwx_sync_work *)arg;
+    __atomic_store_n(&work->sc->sc_sync_thread, (void *)current_thread(), __ATOMIC_RELEASE);
+    work->result = mwx_sync_execute(work);
+    if (work->gate->runAction(mwx_sync_complete_gated, work) == kIOReturnBusy) {
+        work->start = false;
+        (void)mwx_sync_execute(work);
+        work->gate->runAction(mwx_sync_complete_gated, work, work);
+    }
+    mwx_sync_drop(work);
+}
+
+static IOReturn
+mwx_sync_wait_gated(OSObject *, void *arg, void *, void *, void *)
+{
+    struct mwx_sync_work *work = (struct mwx_sync_work *)arg;
+    struct mwx_softc *sc = work->sc;
+    pci_intr_handle_t ih = (pci_intr_handle_t)sc->sc_ih;
+    // The IRQ event thread must never wait for its own event delivery. No work
+    // is submitted here on rejection; the synchronous caller owns any retry.
+    if (ih->workloop->onThread() || sc->sc_sync_work ||
+        !mwx_iface_owned(sc, work->token))
+        return kIOReturnNotReady;
+    sc->sc_sync_work = work;
+    work->mac = sc->sc_mac_active;
+    task_set(&work->task, mwx_sync_task, work, "mwx_iface");
+    if (!task_add(sc->sc_nswq, &work->task)) {
+        sc->sc_sync_work = NULL;
+        return kIOReturnNotAttached;
+    }
+    work->submitted = true; // caller-only receipt; completion never changes it
+    // One absolute deadline, including spurious wakeups. commandSleep drops
+    // and restores this workloop's recursive gate ownership as documented.
+    uint64_t deadline;
+    clock_interval_to_deadline(6000, kMillisecondScale, &deadline);
+    while (!work->done) {
+        if (work->gate->commandSleep(work, deadline, THREAD_UNINT) != THREAD_AWAKENED &&
+            !work->done) {
+            work->abandoned = true;
+            return kIOReturnTimeout;
+        }
+    }
+    return work->result;
+}
+
+IOReturn
+MtkMwx::runInterfaceWork(uint32_t token, bool start, bool restoring)
+{
+    if (!com || !getMainCommandGate())
+        return kIOReturnNotAttached;
+    auto *work = (struct mwx_sync_work *)IOMalloc(sizeof(struct mwx_sync_work));
+    if (!work)
+        return kIOReturnNoMemory;
+    bzero(work, sizeof(*work));
+    work->hal = this;
+    work->sc = com;
+    work->gate = getMainCommandGate();
+    work->token = token;
+    work->start = work->enabling = start;
+    work->restoring = restoring;
+    work->refs = 2;
+    retain();
+    work->gate->retain();
+    IOReturn status = work->gate->runAction(mwx_sync_wait_gated, work);
+    // No worker reference exists if submission did not happen.
+    if (!work->submitted)
+        mwx_sync_drop(work);
+    mwx_sync_drop(work);
+    return status;
+}
+
+IOReturn
+MtkMwx::beginFrontendCall()
+{
+    if (!com || !getMainCommandGate())
+        return kIOReturnNotAttached;
+    return getMainCommandGate()->runAction([](OSObject *, void *arg, void *, void *, void *) -> IOReturn {
+        auto *hal = (MtkMwx *)arg;
+        auto *sc = hal->com;
+        auto ih = (pci_intr_handle_t)sc->sc_ih;
+        if (sc->sc_frontend_closing || sc->sc_detaching)
+            return kIOReturnNotAttached;
+        if (!ih || !ih->workloop || ih->workloop->onThread())
+            return kIOReturnNotReady;
+        ++sc->sc_frontend_calls;
+        hal->retain();
+        return kIOReturnSuccess;
+    }, this);
+}
+
+void
+MtkMwx::endFrontendCall()
+{
+    getMainCommandGate()->runAction([](OSObject *, void *arg, void *, void *, void *) -> IOReturn {
+        auto *hal = (MtkMwx *)arg;
+        --hal->com->sc_frontend_calls;
+        hal->getMainCommandGate()->commandWakeup(hal->com);
+        return kIOReturnSuccess;
+    }, this);
+    release();
+}
+
+bool
+MtkMwx::onFrontendWorker() const
+{
+    return com && __atomic_load_n(&com->sc_sync_thread, __ATOMIC_ACQUIRE) == (void *)current_thread();
+}
+
+void
+MtkMwx::closeFrontendCalls()
+{
+    if (com && getMainCommandGate())
+        getMainCommandGate()->runAction([](OSObject *, void *arg, void *, void *, void *) -> IOReturn {
+            ((struct mwx_softc *)arg)->sc_frontend_closing = true;
+            return kIOReturnSuccess;
+        }, com);
+}
+
+bool
+MtkMwx::drainFrontendCalls()
+{
+    if (!com || !getMainCommandGate())
+        return true;
+    return getMainCommandGate()->runAction([](OSObject *, void *arg, void *, void *, void *) -> IOReturn {
+        auto *hal = (MtkMwx *)arg;
+        auto *sc = hal->com;
+        auto ih = (pci_intr_handle_t)sc->sc_ih;
+        sc->sc_frontend_closing = true;
+        if (ih && ih->workloop->onThread() && (sc->sc_frontend_calls || sc->sc_sync_work || sc->sc_iface_changing ||
+            sc->sc_syspm_request != MWX_SYSPM_REQUEST_IDLE))
+            return kIOReturnNotReady;
+        while (sc->sc_frontend_calls || sc->sc_sync_work || sc->sc_iface_changing ||
+            sc->sc_syspm_request != MWX_SYSPM_REQUEST_IDLE) {
+            uint64_t deadline;
+            clock_interval_to_deadline(12000, kMillisecondScale, &deadline);
+            // Never free live state on timeout. The gate is open throughout
+            // this wait, so the active worker and IRQ can finish.
+            hal->getMainCommandGate()->commandSleep(sc, deadline, THREAD_UNINT);
+        }
+        return kIOReturnSuccess;
+    }, this) == kIOReturnSuccess;
+}
+
 IOReturn
 MtkMwx::enable(IONetworkInterface *interface)
 {
@@ -9924,17 +10856,21 @@ MtkMwx::enable(IONetworkInterface *interface)
 		MWX_LOG("HAL enable failed: not attached\n");
 		return kIOReturnNotAttached;
 	}
-	struct ifnet *ifp = &com->sc_ic.ic_if;
-	if (ifp->if_flags & IFF_UP) {
-		MWX_DEV_LOG(com, "HAL enable skipped: already up flags=0x%x\n",
-		    ifp->if_flags);
-		return kIOReturnSuccess;
-	}
-	ifp->if_flags |= IFF_UP;
-	int rv = mwx_init(ifp);
-	MWX_DEV_LOG(com, "HAL enable done mwx_init=%d flags=0x%x\n",
-	    rv, ifp->if_flags);
-	return rv == 0 ? kIOReturnSuccess : kIOReturnError;
+	struct mwx_softc *sc = com;
+	pci_intr_handle_t ih = (pci_intr_handle_t)sc->sc_ih;
+	if (!ih || !ih->workloop)
+		return kIOReturnNotAttached;
+	struct mwx_iface_change change = { true, 0 };
+	IOReturn admission = ih->workloop->runAction(mwx_iface_change_gated, ih, sc,
+	    &change);
+	if (admission != kIOReturnBusy)
+		return admission;
+	IOReturn status = runInterfaceWork(change.token, true);
+    if (status == kIOReturnTimeout)
+        return status; // late worker retains and releases this reservation
+    change.result = status;
+    IOReturn released = ih->workloop->runAction(mwx_iface_finish_gated, ih, sc, &change);
+    return released == kIOReturnSuccess ? status : released;
 }
 
 IOReturn
@@ -9944,17 +10880,90 @@ MtkMwx::disable(IONetworkInterface *interface)
 	    (void *)interface, (void *)com);
 	if (com == NULL)
 		return kIOReturnSuccess;
-	struct ifnet *ifp = &com->sc_ic.ic_if;
-	if (!(ifp->if_flags & IFF_UP)) {
-		MWX_DEV_LOG(com, "HAL disable skipped: already down flags=0x%x\n",
-		    ifp->if_flags);
-		return kIOReturnSuccess;
+	struct mwx_softc *sc = com;
+	pci_intr_handle_t ih = (pci_intr_handle_t)sc->sc_ih;
+	if (!ih || !ih->workloop)
+		return kIOReturnNotAttached;
+	struct mwx_iface_change change = { false, 0 };
+	IOReturn admission = ih->workloop->runAction(mwx_iface_change_gated, ih, sc,
+	    &change);
+	if (admission != kIOReturnBusy)
+		return admission;
+	IOReturn status = runInterfaceWork(change.token, false);
+    if (status == kIOReturnTimeout)
+        return status;
+    change.result = status;
+    IOReturn released = ih->workloop->runAction(mwx_iface_finish_gated, ih, sc, &change);
+    return released == kIOReturnSuccess ? status : released;
+}
+
+IOReturn
+MtkMwx::reserveMacChange(const uint8_t *address, uint32_t addrBytes,
+    uint32_t *token, uint8_t *previous, bool *wasRunning, bool *replay,
+    void (*stopped)(void *), void *context)
+{
+	if (token == NULL)
+		return kIOReturnBadArgument;
+	*token = 0;
+	if (com == NULL)
+		return kIOReturnNotAttached;
+	struct mwx_softc *sc = com;
+	pci_intr_handle_t ih = (pci_intr_handle_t)sc->sc_ih;
+	if (!ih || !ih->workloop)
+		return kIOReturnNotAttached;
+	struct mwx_mac_request request = {};
+	request.address = address;
+	request.length = addrBytes;
+	request.stopped = stopped;
+	request.context = context;
+	IOReturn status = ih->workloop->runAction(mwx_mac_reserve_gated, ih, sc,
+	    &request);
+	if (status == kIOReturnSuccess) {
+		*token = request.token;
+		if (previous) IEEE80211_ADDR_COPY(previous, request.previous);
+		if (wasRunning) *wasRunning = request.was_running;
+		if (replay) *replay = request.replay;
 	}
-	ifp->if_flags &= ~IFF_UP;
-	if (ifp->if_flags & IFF_RUNNING)
-		mwx_stop(ifp);
-	MWX_DEV_LOG(com, "HAL disable complete flags=0x%x\n", ifp->if_flags);
-	return kIOReturnSuccess;
+	return status;
+}
+
+IOReturn
+MtkMwx::stopInterfaceOwned(uint32_t token)
+{
+	if (com == NULL || token == 0)
+        return kIOReturnNotAttached;
+    return runInterfaceWork(token, false);
+}
+
+IOReturn
+MtkMwx::startInterfaceOwned(uint32_t token, bool restoring)
+{
+	if (com == NULL || token == 0)
+        return kIOReturnNotAttached;
+    return runInterfaceWork(token, true, restoring);
+}
+
+IOReturn
+MtkMwx::finishMacChange(uint32_t token, bool commit, bool repair)
+{
+	if (token == 0)
+		return kIOReturnSuccess;
+	if (com == NULL)
+		return kIOReturnNotAttached;
+	struct mwx_softc *sc = com;
+	pci_intr_handle_t ih = (pci_intr_handle_t)sc->sc_ih;
+	if (!ih || !ih->workloop)
+		return kIOReturnNotAttached;
+	struct mwx_mac_finish finish = { token, commit, repair };
+	return ih->workloop->runAction(mwx_mac_finish_gated, ih, sc, &finish);
+}
+
+bool
+MtkMwx::dataOutputAllowed() const
+{
+	return com && !com->sc_output_blocked && !com->sc_mac_repair &&
+	    (com->sc_ic.ic_if.if_flags & IFF_RUNNING) &&
+	    !com->sc_suspended && !com->sc_syspm_recovery;
 }
 
 struct ieee80211com *
@@ -10001,7 +11010,7 @@ MtkMwx::getFirmwareVersion()
 {
 	if (com == NULL)
 		return "MT792x";
-	return com->sc_hwtype == MWX_HW_MT7922 ? "MT7922" : "MT7921";
+	return mwx_hw_name(com->sc_hwtype);
 }
 
 int16_t
@@ -10034,6 +11043,8 @@ MtkMwx::getFirmwareName()
 {
 	if (com == NULL || com->sc_hwtype == MWX_HW_MT7922)
 		return MT7922_FIRMWARE_WM;
+	if (com->sc_hwtype == MWX_HW_MT7902)
+		return MT7902_FIRMWARE_WM;
 	return MT7921_FIRMWARE_WM;
 }
 
@@ -10782,6 +11793,8 @@ enum {
 static int
 mwx_mcu_set_hif_suspend(struct mwx_softc *sc, int suspend)
 {
+	uint32_t status;
+	int rv, seq;
 	struct {
 		struct {
 			uint8_t		hif_type;
@@ -10799,7 +11812,18 @@ mwx_mcu_set_hif_suspend(struct mwx_softc *sc, int suspend)
 	req.hif_suspend.tag = htole16(0);
 	req.hif_suspend.len = htole16(sizeof(req.hif_suspend));
 	req.hif_suspend.suspend = suspend ? 1 : 0;
-	return mwx_mcu_send_wait(sc, MCU_UNI_CMD_HIF_CTRL, &req, sizeof(req));
+	rv = mwx_mcu_send_msg(sc, MCU_UNI_CMD_HIF_CTRL, &req, sizeof(req), &seq);
+	if (rv != 0)
+		return rv;
+	rv = mwx_mcu_wait_resp_int(sc, MCU_UNI_CMD_HIF_CTRL, seq, &status);
+	if (rv != 0)
+		return rv;
+	if (status != 0) {
+		MWX_DEV_LOG(sc, "HIF suspend=%d rejected by MCU status=0x%x\n",
+		    suspend, status);
+		return EIO;
+	}
+	return 0;
 }
 
 static IOReturn
@@ -10813,7 +11837,7 @@ mwx_syspm_quiesce_gated(OSObject *, void *arg, void *, void *, void *)
 		    (MT_WFDMA0_GLO_CFG_TX_DMA_BUSY | MT_WFDMA0_GLO_CFG_RX_DMA_BUSY);
 	mwx_clear(sc, MT_WFDMA0_GLO_CFG,
 	    MT_WFDMA0_GLO_CFG_TX_DMA_EN | MT_WFDMA0_GLO_CFG_RX_DMA_EN);
-	mwx_write(sc, MT_WFDMA0_HOST_INT_ENA, 0);
+	mwx_intr_arm(sc, 0);
 	mwx_write(sc, MT_PCIE_MAC_INT_ENABLE, 0);
 	mwx_barrier(sc);
 	return kIOReturnSuccess;
@@ -10823,9 +11847,23 @@ static IOReturn
 mwx_syspm_unquiesce_gated(OSObject *, void *arg, void *, void *, void *)
 {
 	struct mwx_softc *sc = (struct mwx_softc *)arg;
+	uint32_t dummy;
 
+	if (sc->sc_detaching || !sc->sc_memh)
+		return kIOReturnNotAttached;
+	if (sc->sc_syspm_wake_fault ||
+	    !mwx_dma_rings_allocated(sc) ||
+	    __atomic_load_n(&sc->sc_dma_rebuilding, __ATOMIC_ACQUIRE))
+		return kIOReturnNotReady;
+	dummy = mwx_read(sc, MT_WFDMA_DUMMY_CR);
+	if (dummy == UINT32_MAX || !(dummy & MT_WFDMA_NEED_REINIT))
+		return kIOReturnNotReady;
+
+	sc->sc_sys_suspended = 0;
+	sc->sc_suspended = 0;
+	OSSynchronizeIO();
 	mwx_write(sc, MT_PCIE_MAC_INT_ENABLE, 0xff);
-	mwx_write(sc, MT_WFDMA0_HOST_INT_ENA, sc->sc_intr_mask);
+	mwx_intr_arm(sc, mwx_intr_firmware_mask(sc));
 	mwx_set(sc, MT_MCU2HOST_SW_INT_ENA,
 	    MT_MCU_CMD_WAKE_RX_PCIE | MT_MCU_CMD_STOP_DMA |
 	    MT_MCU_CMD_STOP_DMA_FW_RELOAD);
@@ -10835,34 +11873,142 @@ mwx_syspm_unquiesce_gated(OSObject *, void *arg, void *, void *, void *)
 	return kIOReturnSuccess;
 }
 
+static int
+mwx_syspm_pending(struct mwx_softc *sc, uint32_t *pending)
+{
+	uint32_t host = mwx_read(sc, MT_WFDMA0_HOST_INT_STA);
+	uint32_t mcu = mwx_read(sc, MT_MCU_CMD);
+	const struct { uint32_t cause; struct mwx_queue *queue; } rx[] = {
+		{ MT_INT_RX_DONE_WM, &sc->sc_rxfwdlq },
+		{ MT_INT_RX_DONE_WM2, &sc->sc_rxmcuq },
+	};
+
+	if (host == UINT32_MAX || mcu == UINT32_MAX)
+		return EIO;
+	if (mcu & (MT_MCU_CMD_STOP_DMA | MT_MCU_CMD_STOP_DMA_FW_RELOAD))
+		host |= MT_INT_MCU_CMD;
+	for (const auto &ring : rx) {
+		if (!(sc->sc_intr_admit & ring.cause))
+			continue;
+		uint32_t dma = mwx_read(sc, ring.queue->mq_regbase + MT_DMA_DMA_IDX);
+		if (dma >= ring.queue->mq_count || ring.queue->mq_cons >= ring.queue->mq_count)
+			return EIO;
+		if (dma != ring.queue->mq_cons)
+			host |= ring.cause;
+	}
+	*pending = (host | sc->sc_intr_pending) & sc->sc_intr_admit;
+	return 0;
+}
+
+static int
+mwx_syspm_verify_wake(struct mwx_softc *sc)
+{
+	const uint32_t dma_enabled = MT_WFDMA0_GLO_CFG_TX_DMA_EN |
+	    MT_WFDMA0_GLO_CFG_RX_DMA_EN;
+	struct ifnet *ifp = &sc->sc_ic.ic_if;
+	uint32_t pending, misc, glo;
+	int flags = ifp->if_flags & (IFF_UP | IFF_RUNNING);
+
+	if (sc->sc_detaching || !sc->sc_memh)
+		return ENXIO;
+	if (sc->sc_syspm_wake_fault || !sc->sc_fw_loaded || sc->sc_hard_reset ||
+	    sc->sc_resetting || sc->sc_suspended || sc->sc_sys_suspended ||
+	    __atomic_load_n(&sc->sc_dma_rebuilding, __ATOMIC_ACQUIRE) ||
+	    !mwx_dma_rings_allocated(sc) ||
+	    sc->sc_intr_admit != mwx_intr_firmware_mask(sc) ||
+	    (flags != 0 && flags != (IFF_UP | IFF_RUNNING)))
+		return EAGAIN;
+	/* A posted interrupt can be waiting for this gate. Drain only firmware work. */
+	if (mwx_syspm_pending(sc, &pending) != 0)
+		return EAGAIN;
+	if (pending) {
+		sc->sc_intr_pending |= pending;
+		mwx_intr(sc);
+	}
+	if (sc->sc_syspm_wake_fault)
+		return EAGAIN;
+	misc = mwx_read(sc, MT_CONN_ON_MISC);
+	glo = mwx_read(sc, MT_WFDMA0_GLO_CFG);
+	if (misc == UINT32_MAX || glo == UINT32_MAX ||
+	    (misc & MT_TOP_MISC2_FW_N9_RDY) != MT_TOP_MISC2_FW_N9_RDY ||
+	    (glo & dma_enabled) != dma_enabled ||
+	    mwx_syspm_pending(sc, &pending) != 0 || pending)
+		return EAGAIN;
+	return 0;
+}
+
 static IOReturn
-mwx_dma_reinit_gated(OSObject *, void *arg, void *, void *, void *)
+mwx_syspm_close_gated(OSObject *, void *arg, void *, void *, void *)
 {
 	struct mwx_softc *sc = (struct mwx_softc *)arg;
-	int rv = 0;
-	if (!(mwx_read(sc, MT_WFDMA_DUMMY_CR) & MT_WFDMA_NEED_REINIT)) {
-		mwx_write(sc, MT_WFDMA0_HOST_INT_ENA, 0);
-		mwx_write(sc, MT_PCIE_MAC_INT_ENABLE, 0);
-		rv = mwx_dma_reset(sc, 0);
+
+	if (sc->sc_detaching || !sc->sc_memh)
+		return kIOReturnNotAttached;
+	mwx_intr_arm(sc, 0);
+	sc->sc_sys_suspended = 0;
+	sc->sc_suspended = 0;
+	OSSynchronizeIO();
+	return kIOReturnSuccess;
+}
+
+/* A failed reload parks DMA and the host mask until the rings are rebuilt. */
+static void
+mwx_syspm_park(struct mwx_softc *sc)
+{
+	uint32_t glo;
+
+	if (!sc->sc_memh || sc->sc_detaching ||
+	    (sc->sc_suspended && sc->sc_intr_admit == 0) ||
+	    (glo = mwx_read(sc, MT_WFDMA0_GLO_CFG)) == UINT32_MAX) {
+		sc->sc_intr_admit = 0;
+		sc->sc_intr_pending = 0;
+		return;
 	}
-	return rv == 0 ? kIOReturnSuccess : kIOReturnIOError;
+	mwx_intr_arm(sc, 0);
+	mwx_write(sc, MT_WFDMA0_GLO_CFG, glo &
+	    ~(MT_WFDMA0_GLO_CFG_TX_DMA_EN | MT_WFDMA0_GLO_CFG_RX_DMA_EN));
+	mwx_barrier(sc);
+}
+
+static IOReturn
+mwx_dma_reinit_gated(OSObject *, void *arg, void *arg1, void *, void *)
+{
+	struct mwx_softc *sc = (struct mwx_softc *)arg;
+	bool *rebuild = (bool *)arg1;
+	uint32_t dummy;
+
+	if (!sc->sc_memh || sc->sc_detaching || sc->sc_syspm_wake_fault ||
+	    __atomic_load_n(&sc->sc_dma_rebuilding, __ATOMIC_ACQUIRE) ||
+	    !mwx_dma_rings_allocated(sc))
+		return kIOReturnNotReady;
+	dummy = mwx_read(sc, MT_WFDMA_DUMMY_CR);
+	if (dummy == UINT32_MAX)
+		return kIOReturnIOError;
+	if (sc->sc_ic.ic_if.if_flags & IFF_RUNNING)
+		return kIOReturnBusy;
+	mwx_intr_arm(sc, 0);
+	*rebuild = !(dummy & MT_WFDMA_NEED_REINIT);
+	if (*rebuild)
+		mwx_write(sc, MT_PCIE_MAC_INT_ENABLE, 0);
+	return kIOReturnSuccess;
 }
 
 static int
 mwx_dma_reinit_cond(struct mwx_softc *sc)
 {
 	pci_intr_handle_t ih = (pci_intr_handle_t)sc->sc_ih;
-	if (mwx_read(sc, MT_WFDMA_DUMMY_CR) & MT_WFDMA_NEED_REINIT)
-		return 0;
-	if (sc->sc_ic.ic_if.if_flags & IFF_RUNNING)
-		return EBUSY;
-	if (!ih || !ih->workloop || !sc->sc_txq.mq_map ||
-	    !sc->sc_txmcuq.mq_map || !sc->sc_txfwdlq.mq_map ||
-	    !sc->sc_rxq.mq_map || !sc->sc_rxmcuq.mq_map ||
-	    !sc->sc_rxfwdlq.mq_map)
+	bool rebuild = false;
+
+	if (!ih || !ih->workloop)
 		return ENXIO;
-	return ih->workloop->runAction(mwx_dma_reinit_gated, ih, sc) ==
-	    kIOReturnSuccess ? 0 : EIO;
+	if (ih->workloop->runAction(mwx_dma_reinit_gated, ih, sc, &rebuild) !=
+	    kIOReturnSuccess)
+		return EIO;
+	if (!rebuild)
+		return 0;
+	/* The DMA idle poll in mwx_dma_reset must run with the gate open. */
+	sc->sc_syspm_dma_reinit++;
+	return mwx_dma_reset(sc, 0);
 }
 
 static int
@@ -10881,7 +12027,17 @@ mwx_sys_suspend(struct mwx_softc *sc)
 	struct ifnet *ifp = &sc->sc_ic.ic_if;
 	int rv;
 
-	if (!sc->sc_fw_loaded || sc->sc_sys_suspended || !sc->sc_memh)
+	/*
+	 * Recovery still owes a firmware reload; the rings are not owned, so a
+	 * suspend would have nothing valid to quiesce.
+	 */
+	if (sc->sc_syspm_recovery)
+		return ENXIO;
+	if (sc->sc_sys_suspended)
+		return sc->sc_syspm_last_step == MWX_SYSPM_STEP_DONE ? 0 : EIO;
+	if (!sc->sc_memh)
+		return ENXIO;
+	if (!sc->sc_fw_loaded)
 		return 0;
 	if (ifp->if_flags & IFF_RUNNING)
 		mwx_stop(ifp);
@@ -10891,12 +12047,14 @@ mwx_sys_suspend(struct mwx_softc *sc)
 	sc->sc_syspm_last_step = MWX_SYSPM_STEP_HIF;
 	if ((rv = mwx_mcu_set_hif_suspend(sc, 1)) != 0)
 		return rv;
-	mwx_mcu_set_deep_sleep(sc, 1);
+	if (sc->sc_hwtype != MWX_HW_MT7902)
+		mwx_mcu_set_deep_sleep(sc, 1);
 	sc->sc_syspm_last_step = MWX_SYSPM_STEP_DMA_IDLE;
 	sc->sc_sys_suspended = 1;
 	sc->sc_suspended = 1;
 	OSSynchronizeIO();
-	(void)mwx_syspm_run_gated(sc, mwx_syspm_quiesce_gated);
+	if ((rv = mwx_syspm_run_gated(sc, mwx_syspm_quiesce_gated)) != 0)
+		return rv;
 	sc->sc_syspm_last_step = MWX_SYSPM_STEP_FW_OWN;
 	if ((rv = mwx_mcu_fw_pmctrl(sc)) != 0)
 		return rv;
@@ -10905,89 +12063,209 @@ mwx_sys_suspend(struct mwx_softc *sc)
 }
 
 static int
-mwx_sys_resume_reload(struct mwx_softc *sc, const char *why)
+mwx_sys_resume_reload(struct mwx_softc *sc, bool *init_started, const char *why)
 {
+	int rv;
+
+	rv = mwx_syspm_run_gated(sc, mwx_syspm_close_gated);
+	if (rv != 0)
+		return rv;
 	sc->sc_syspm_fw_reloads++;
 	MWX_DEV_LOG(sc, "syspm: %s, reloading firmware misc=0x%08x\n",
 	    why, mwx_read(sc, MT_CONN_ON_MISC));
-	sc->sc_sys_suspended = 0;
-	sc->sc_suspended = 0;
-	OSSynchronizeIO();
 	mwx_pci_disable_aspm(sc, sc->sc_tag);
 	task_del(sc->sc_nswq, &sc->sc_reset_task);
+	task_del(sc->sc_nswq, &sc->sc_fullreset_task);
 	timeout_del(&sc->sc_reset_to);
-	sc->sc_fw_loaded = 0;
-	sc->sc_hard_reset = 1;
-	mwx_fullreset_task(sc);
-	if ((mwx_read(sc, MT_CONN_ON_MISC) & MT_TOP_MISC2_FW_N9_RDY) !=
-	    MT_TOP_MISC2_FW_N9_RDY) {
-		MWX_DEV_LOG(sc, "syspm: reload failed misc=0x%08x\n",
-		    mwx_read(sc, MT_CONN_ON_MISC));
-		return EIO;
-	}
-	sc->sc_syspm_last_step = MWX_SYSPM_STEP_DONE;
-	return 0;
+	return mwx_fullreset(sc, init_started);
 }
 
 static int
-mwx_sys_resume(struct mwx_softc *sc)
+mwx_sys_resume_work(struct mwx_softc *sc, bool *init_started)
 {
-	int rv, rv2;
+	struct ifnet *ifp = &sc->sc_ic.ic_if;
+	uint32_t misc;
+	int rv;
 
-	if (!sc->sc_sys_suspended && !sc->sc_suspended)
-		return 0;
+	/* After a failed reload the WFSYS recovery path handles ownership. */
+	if (sc->sc_syspm_recovery && !sc->sc_suspended)
+		return mwx_sys_resume_reload(sc, init_started, "retrying wake recovery");
 	mwx_pci_disable_aspm(sc, sc->sc_tag);
 	sc->sc_syspm_last_step = MWX_SYSPM_STEP_DRV_OWN;
-	rv = mwx_ensure_drv_own(sc, "sys_resume");
-	if (rv == 0 && (mwx_read(sc, MT_CONN_ON_MISC) & MT_TOP_MISC2_FW_N9_RDY) !=
-	    MT_TOP_MISC2_FW_N9_RDY) {
-		(void)mwx_syspm_run_gated(sc, mwx_syspm_unquiesce_gated);
-		return mwx_sys_resume_reload(sc, "firmware lost in S3 sleep");
-	}
-	if (rv == 0) {
-		sc->sc_syspm_last_step = MWX_SYSPM_STEP_REINIT;
-		if (!(mwx_read(sc, MT_WFDMA_DUMMY_CR) & MT_WFDMA_NEED_REINIT))
-			sc->sc_syspm_dma_reinit++;
-		rv = mwx_dma_reinit_cond(sc);
-	}
-	(void)mwx_syspm_run_gated(sc, mwx_syspm_unquiesce_gated);
-	sc->sc_sys_suspended = 0;
-	sc->sc_suspended = 0;
-	OSSynchronizeIO();
+	if ((rv = mwx_ensure_drv_own(sc, "sys_resume")) != 0)
+		return rv;
+	if (sc->sc_syspm_legacy || sc->sc_syspm_recovery || sc->sc_hard_reset ||
+	    sc->sc_resetting || !sc->sc_fw_loaded)
+		return mwx_sys_resume_reload(sc, init_started, "wake requires reload");
+	misc = mwx_read(sc, MT_CONN_ON_MISC);
+	if (misc == UINT32_MAX)
+		return EIO;
+	if ((misc & MT_TOP_MISC2_FW_N9_RDY) != MT_TOP_MISC2_FW_N9_RDY)
+		return mwx_sys_resume_reload(sc, init_started, "firmware lost in S3 sleep");
+	sc->sc_syspm_last_step = MWX_SYSPM_STEP_REINIT;
+	if (mwx_dma_reinit_cond(sc) != 0)
+		return mwx_sys_resume_reload(sc, init_started, "DMA reinit failed on wake");
+	rv = mwx_syspm_run_gated(sc, mwx_syspm_unquiesce_gated);
 	if (rv != 0)
-		return mwx_sys_resume_reload(sc, "DMA reinit failed on wake");
+		return rv;
 	sc->sc_syspm_last_step = MWX_SYSPM_STEP_HIF;
-	rv2 = mwx_mcu_set_hif_suspend(sc, 0);
-	if (rv2 != 0)
-		return mwx_sys_resume_reload(sc, "HIF resume failed");
-	sc->sc_syspm_last_step = MWX_SYSPM_STEP_DONE;
+	if (mwx_mcu_set_hif_suspend(sc, 0) != 0)
+		return mwx_sys_resume_reload(sc, init_started, "HIF resume failed");
+	if ((ifp->if_flags & (IFF_UP | IFF_RUNNING)) == IFF_UP) {
+		*init_started = true;
+		return mwx_init(ifp);
+	}
 	return 0;
 }
 
-void
-mwx_syspm_task(void *arg)
+static IOReturn
+mwx_syspm_begin_wake_gated(OSObject *, void *arg, void *, void *, void *)
 {
 	struct mwx_softc *sc = (struct mwx_softc *)arg;
-	SInt32 req = sc->sc_syspm_req;
-	int rv;
 
-	OSSynchronizeIO();
-	if (sc->sc_detaching)
-		rv = ENXIO;
-	else if (sc->sc_syspm_want) {
-		rv = mwx_sys_suspend(sc);
-		sc->sc_syspm_suspends++;
-	} else {
-		rv = mwx_sys_resume(sc);
-		sc->sc_syspm_resumes++;
+	if (!sc->sc_memh || sc->sc_detaching)
+		return kIOReturnNotAttached;
+	sc->sc_syspm_wake_fault = false;
+	sc->sc_syspm_waking = 1;
+	return kIOReturnSuccess;
+}
+
+static int	mwx_suspend_legacy(struct mwx_softc *);
+
+static IOReturn
+mwx_syspm_submit_gated(OSObject *, void *arg, void *arg1, void *arg2, void *)
+{
+	struct mwx_softc *sc = (struct mwx_softc *)arg;
+	bool suspend = *(bool *)arg1;
+	pci_intr_handle_t ih = (pci_intr_handle_t)sc->sc_ih;
+	bool on_thread = ih->workloop->onThread();
+
+	if (sc->sc_detaching || sc->sc_frontend_closing || !sc->sc_nswq)
+		return kIOReturnNotAttached;
+	if (sc->sc_syspm_request != MWX_SYSPM_REQUEST_IDLE ||
+	    __atomic_load_n(&sc->sc_iface_changing, __ATOMIC_ACQUIRE))
+		return kIOReturnNotReady;
+	if (!suspend && !sc->sc_sys_suspended && !sc->sc_suspended &&
+	    !sc->sc_syspm_recovery)
+		return kIOReturnSuccess;
+	sc->sc_syspm_want = suspend;
+	sc->sc_syspm_legacy = *(bool *)arg2;
+	sc->sc_syspm_request = on_thread ? MWX_SYSPM_REQUEST_ABANDONED :
+	    MWX_SYSPM_REQUEST_WAITING;
+	if (!task_add(sc->sc_nswq, &sc->sc_syspm_task)) {
+		sc->sc_syspm_request = MWX_SYSPM_REQUEST_IDLE;
+		return kIOReturnNotAttached;
+	}
+	return on_thread ? kIOReturnNotReady : kIOReturnBusy;
+}
+
+struct mwx_syspm_completion {
+	int error;
+	bool init_started;
+};
+
+static IOReturn
+mwx_syspm_complete_gated(OSObject *, void *arg, void *arg1, void *, void *)
+{
+	struct mwx_softc *sc = (struct mwx_softc *)arg;
+	struct mwx_syspm_completion *completion = (struct mwx_syspm_completion *)arg1;
+	int rv = sc->sc_detaching ? ENXIO : completion->error;
+
+	if (sc->sc_syspm_waking) {
+		if (rv == 0)
+			rv = mwx_syspm_verify_wake(sc);
+		if (rv == 0) {
+			mwx_intr_arm(sc, sc->sc_intr_mask);
+			sc->sc_syspm_recovery = 0;
+			sc->sc_syspm_last_step = MWX_SYSPM_STEP_DONE;
+		} else {
+			if (!sc->sc_suspended || sc->sc_intr_admit || sc->sc_syspm_wake_fault)
+				sc->sc_syspm_recovery = 1;
+			mwx_syspm_park(sc);
+			if (completion->init_started)
+				sc->sc_ic.ic_if.if_flags &= ~IFF_RUNNING;
+		}
+		sc->sc_syspm_waking = 0;
 	}
 	if (rv != 0) {
 		sc->sc_syspm_failures++;
 		sc->sc_syspm_last_error = rv;
 	}
 	sc->sc_syspm_result = rv;
-	OSSynchronizeIO();
-	sc->sc_syspm_done = req;
+#ifdef AIRPORT_WCL
+	struct ieee80211com *ic = &sc->sc_ic;
+	if (completion->init_started && !sc->sc_detaching && ic->ic_event_handler)
+		ic->ic_event_handler(ic, rv ? IEEE80211_EVT_DRIVER_STOPPED :
+		    IEEE80211_EVT_DRIVER_READY, NULL);
+#endif
+	sc->sc_syspm_request = sc->sc_syspm_request == MWX_SYSPM_REQUEST_ABANDONED ?
+	    MWX_SYSPM_REQUEST_IDLE : MWX_SYSPM_REQUEST_DONE;
+	if (sc->sc_syspm_request == MWX_SYSPM_REQUEST_IDLE)
+		(void)mwx_reset_admit_gated(NULL, sc, NULL, NULL, NULL);
+	wakeup(sc);
+	return kIOReturnSuccess;
+}
+
+static IOReturn
+mwx_syspm_collect_gated(OSObject *, void *arg, void *arg1, void *, void *)
+{
+	struct mwx_softc *sc = (struct mwx_softc *)arg;
+
+	if (sc->sc_syspm_request == MWX_SYSPM_REQUEST_DONE) {
+		sc->sc_syspm_request = MWX_SYSPM_REQUEST_IDLE;
+        wakeup(sc);
+		(void)mwx_reset_admit_gated(NULL, sc, NULL, NULL, NULL);
+		if (sc->sc_syspm_result == EAGAIN)
+			return kIOReturnNotReady;
+		if (sc->sc_syspm_result == ENXIO)
+			return kIOReturnNotAttached;
+		return sc->sc_syspm_result ? kIOReturnIOError : kIOReturnSuccess;
+	}
+	if (sc->sc_detaching || arg1) {
+		sc->sc_syspm_request = MWX_SYSPM_REQUEST_ABANDONED;
+		return sc->sc_detaching ? kIOReturnNotAttached : kIOReturnTimeout;
+	}
+	return kIOReturnBusy;
+}
+
+void
+mwx_syspm_task(void *arg)
+{
+	struct mwx_softc *sc = (struct mwx_softc *)arg;
+	pci_intr_handle_t ih = (pci_intr_handle_t)sc->sc_ih;
+	struct mwx_syspm_completion completion = {};
+
+	if (sc->sc_detaching)
+		completion.error = ENXIO;
+	else if (sc->sc_syspm_want) {
+		if (sc->sc_syspm_recovery)
+			completion.error = EIO;
+		else {
+			/* Airport's system-power request owns administrative shutdown. */
+			struct ifnet *ifp = &sc->sc_ic.ic_if;
+            struct mwx_stop_ctx ctx = {};
+            IOReturn stopped = mwx_stop_begin(sc, &ctx, 0);
+            if (stopped != kIOReturnSuccess)
+                completion.error = EAGAIN;
+            else {
+                if (ctx.was_running) mwx_stop_finish(sc, &ctx);
+                ifp->if_flags &= ~IFF_UP;
+                if (sc->sc_syspm_legacy)
+                    completion.error = mwx_suspend_legacy(sc);
+                else
+                    completion.error = mwx_sys_suspend(sc);
+            }
+		}
+		sc->sc_syspm_suspends++;
+	} else {
+		if (ih->workloop->runAction(mwx_syspm_begin_wake_gated, ih, sc) !=
+		    kIOReturnSuccess)
+			completion.error = ENXIO;
+		else
+			completion.error = mwx_sys_resume_work(sc, &completion.init_started);
+		sc->sc_syspm_resumes++;
+	}
+	ih->workloop->runAction(mwx_syspm_complete_gated, ih, sc, &completion);
 }
 
 static bool
@@ -11007,28 +12285,25 @@ MtkMwx::systemPower(bool doSuspend)
 {
 	if (!com || com->sc_detaching || !com->sc_nswq)
 		return kIOReturnNotAttached;
-	if (!mwx_syspm_enabled()) {
-		if (doSuspend)
-			this->suspend();
-		else
-			this->resume();
-		return kIOReturnSuccess;
-	}
-	if (!doSuspend && !com->sc_sys_suspended && !com->sc_suspended)
-		return kIOReturnSuccess;
-	com->sc_syspm_want = doSuspend ? 1 : 0;
-	OSSynchronizeIO();
-	SInt32 requested = OSIncrementAtomic(&com->sc_syspm_req) + 1;
-	task_add(com->sc_nswq, &com->sc_syspm_task);
+	struct mwx_softc *sc = com;
+	pci_intr_handle_t ih = (pci_intr_handle_t)sc->sc_ih;
+	if (!ih || !ih->workloop)
+		return kIOReturnNotAttached;
+	IOWorkLoop *loop = ih->workloop;
+	if (loop->inGate())
+		return kIOReturnNotReady;
+	bool legacy = !mwx_syspm_enabled();
+	IOReturn status = loop->runAction(mwx_syspm_submit_gated, ih, sc,
+	    &doSuspend, &legacy);
+	if (status != kIOReturnBusy)
+		return status;
 	for (unsigned i = 0; i < 600; i++) {
-		OSSynchronizeIO();
-		if (com->sc_syspm_done == requested)
-			return com->sc_syspm_result ? kIOReturnIOError : kIOReturnSuccess;
-		mwxSleepNsec(com, 0, "mwx-syspm", MSEC_TO_NSEC(10));
-		if (com->sc_detaching)
-			return kIOReturnNotAttached;
+		status = loop->runAction(mwx_syspm_collect_gated, ih, sc);
+		if (status != kIOReturnBusy)
+			return status;
+		mwxSleepNsec(sc, 0, "mwx-syspm", MSEC_TO_NSEC(10));
 	}
-	return kIOReturnTimeout;
+	return loop->runAction(mwx_syspm_collect_gated, ih, sc, &doSuspend);
 }
 
 void
@@ -11081,21 +12356,28 @@ MtkMwx::publishHealthDiagnostics()
 	    (com->sc_knobs & MWX_KNOB_AUTORESET) != 0);
 }
 
+static int
+mwx_suspend_legacy(struct mwx_softc *sc)
+{
+    if (!sc || !sc->sc_memh || sc->sc_detaching)
+        return ENXIO;
+    if (sc->sc_suspended)
+        return 0;
+    struct mwx_stop_ctx ctx = {};
+    IOReturn status = mwx_stop_begin(sc, &ctx, 0);
+    if (status != kIOReturnSuccess)
+        return EAGAIN;
+    if (ctx.was_running)
+        mwx_stop_finish(sc, &ctx);
+    mwx_intr_publish(sc, 0);
+    sc->sc_suspended = 1;
+    return 0;
+}
+
 void
 MtkMwx::suspend()
 {
-	struct mwx_softc *sc = com;
-	struct ifnet *ifp;
-
-	if (sc == NULL || sc->sc_suspended)
-		return;
-	ifp = &sc->sc_ic.ic_if;
-	MWX_DEV_LOG(sc, "suspend flags=0x%x fw_loaded=%d\n", ifp->if_flags,
-	    sc->sc_fw_loaded);
-	if (ifp->if_flags & IFF_RUNNING)
-		mwx_stop(ifp);
-	mwx_write(sc, MT_WFDMA0_HOST_INT_ENA, 0);
-	sc->sc_suspended = 1;
+	mwx_suspend_legacy(com);
 }
 
 /*
@@ -11105,26 +12387,64 @@ MtkMwx::suspend()
  * up is brought up again by that task; one the front end took down (the
  * native Wi-Fi interface) is initialized when it is enabled again.
  */
-void
-MtkMwx::resume()
+static int
+mwx_resume_legacy(struct mwx_softc *sc)
 {
-	struct mwx_softc *sc = com;
+	int rv;
 
 	if (sc == NULL || !sc->sc_suspended)
-		return;
+		return 0;
+	if (!sc->sc_memh || sc->sc_detaching)
+		return ENXIO;
+	if ((rv = mwx_ensure_drv_own(sc, "resume")) != 0)
+		return rv;
 	MWX_DEV_LOG(sc, "resume lpctl=0x%08x\n", mwx_read(sc, MT_CONN_ON_LPCTL));
-	mwx_ensure_drv_own(sc, "resume");
 	mwx_pci_disable_aspm(sc, sc->sc_tag);
 	mwx_set(sc, MT_MCU2HOST_SW_INT_ENA,
 	    MT_MCU_CMD_WAKE_RX_PCIE | MT_MCU_CMD_STOP_DMA |
 	    MT_MCU_CMD_STOP_DMA_FW_RELOAD);
-	mwx_write(sc, MT_WFDMA0_HOST_INT_ENA, 0);
+	mwx_intr_publish(sc, 0);
 	mwx_write(sc, MT_PCIE_MAC_INT_ENABLE, 0xff);
 	sc->sc_fw_loaded = 0;
 	sc->sc_suspended = 0;
 	sc->sc_hard_reset = 1;
 	mwx_reset(sc);
 	MWX_DEV_LOG(sc, "resume: firmware reload scheduled\n");
+	return 0;
+}
+
+IOReturn
+MtkMwx::legacyPower(bool doSuspend)
+{
+    if (!com || !getMainCommandGate() || getMainWorkLoop()->inGate())
+        return kIOReturnNotReady;
+    struct mwx_softc *sc = com;
+    IOReturn admitted = getMainCommandGate()->runAction([](OSObject *, void *arg, void *, void *, void *) -> IOReturn {
+        auto *sc = (struct mwx_softc *)arg;
+        if (sc->sc_detaching || sc->sc_frontend_closing)
+            return kIOReturnNotAttached;
+        if (sc->sc_resetting || sc->sc_syspm_request != MWX_SYSPM_REQUEST_IDLE || sc->sc_iface_changing)
+            return kIOReturnNotReady;
+        sc->sc_syspm_request = MWX_SYSPM_REQUEST_WAITING;
+        return kIOReturnSuccess;
+    }, sc);
+    if (admitted != kIOReturnSuccess)
+        return admitted;
+    int rv = doSuspend ? mwx_suspend_legacy(sc) : mwx_resume_legacy(sc);
+    getMainCommandGate()->runAction([](OSObject *, void *arg, void *, void *, void *) -> IOReturn {
+        auto *sc = (struct mwx_softc *)arg;
+        sc->sc_syspm_request = MWX_SYSPM_REQUEST_IDLE;
+        wakeup(sc);
+        (void)mwx_reset_admit_gated(NULL, sc, NULL, NULL, NULL);
+        return kIOReturnSuccess;
+    }, sc);
+    return rv == 0 ? kIOReturnSuccess : rv == EAGAIN ? kIOReturnNotReady : kIOReturnIOError;
+}
+
+void
+MtkMwx::resume()
+{
+	(void)mwx_resume_legacy(com);
 }
 
 #if defined(MTK_NATIVE_AWDL) && defined(AIRPORT_WCL) && __IO80211_TARGET == __MAC_26_0
@@ -12689,7 +14009,7 @@ MtkMwx::debugPoll()
 	int verbose;
 
 	if (sc == NULL || !sc->sc_fw_loaded || sc->sc_resetting ||
-	    sc->sc_suspended)
+	    sc->sc_suspended || sc->sc_intr_admit != sc->sc_intr_mask)
 		return;
 	ic = &sc->sc_ic;
 	polls++;

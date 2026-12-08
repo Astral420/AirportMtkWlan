@@ -27,6 +27,7 @@ void mwx_stop(ifnet*) {events.push_back(3);}
 void mwx_amsdu_purge(Soft *sc) {assert(sc->sc_detaching && !sc->sc_ih);events.push_back(13);}
 void pci_intr_disestablish(int,void*) {events.push_back(5);}
 void mwx_write(Soft*,int,int) {events.push_back(6);}
+void mwx_intr_arm(Soft *sc, unsigned mask) {mwx_write(sc, MT_WFDMA0_HOST_INT_ENA, mask);}
 void mwx_dma_disable(Soft*,int) {events.push_back(6);}
 void ieee80211_ifdetach(ifnet*) {events.push_back(7);}
 void mwx_txwi_free(Soft*) {events.push_back(9);}
@@ -34,6 +35,7 @@ void mwx_dma_free(Soft*) {events.push_back(10);}
 void bus_space_unmap(int,int,int) {events.push_back(11);}
 class MtkMwx {public: Soft *com=nullptr; PCI *pci=nullptr; bool taskQueueOwned=false;
 void releaseAll(){events.push_back(12);delete com;com=nullptr;delete pci;pci=nullptr;}
+bool drainFrontendCalls() { return true; }
 void detach(IOPCIDevice*);
 };
 '''

@@ -1,4 +1,5 @@
 *.cpp
+!detach-drain.cpp
 test-queue
 test-detach
 *-result.txt

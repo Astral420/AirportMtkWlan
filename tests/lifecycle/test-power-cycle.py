@@ -20,7 +20,13 @@ def extract_fn(sig: str) -> str:
     raise RuntimeError(f"Unmatched braces for {sig}")
 
 init_hw_fn = extract_fn("int\nmwx_init_hw(struct ifnet *ifp)")
-stop_fn = extract_fn("void\nmwx_stop(struct ifnet *ifp)")
+stop_fn = "\n".join([
+    re.search(r"^struct mwx_stop_ctx \{.*?^\};", src, re.M | re.S)[0],
+    extract_fn("static IOReturn\nmwx_stop_prepare_gated("),
+    extract_fn("static IOReturn\nmwx_stop_begin("),
+    extract_fn("static void\nmwx_stop_finish("),
+    extract_fn("void\nmwx_stop(struct ifnet *ifp)"),
+])
 reset_task_fn = extract_fn("void\nmwx_reset_task(void *arg)")
 
 # Strip NVRAM/WCL/EDCA-only calls not needed in this state-machine stub
@@ -32,6 +38,7 @@ pre = r"""
 #include <string>
 #include <vector>
 
+#define IEEE80211_F_TX_MGMT_ONLY 1
 #define IFF_UP 0x1
 #define IFF_RUNNING 0x40
 #define MWX_FLAG_SCANNING 0x01
@@ -70,10 +77,12 @@ enum ieee80211_state {
 
 struct ieee80211_node { void *ni_chan; };
 struct ifq_t { int d; };
-struct ifnet { void *if_softc; int if_flags; int if_timer; ifq_t if_snd; };
-struct arpcom { uint8_t ac_enaddr[6]; };
+struct ifnet { void *if_softc; int if_flags; int if_timer; unsigned if_oerrors; ifq_t if_snd; };
+struct arpcom { ifnet ac_if; uint8_t ac_enaddr[6]; };
 struct ieee80211com {
-    ifnet ic_if;
+    arpcom ic_ac;
+    int ic_mgtq;
+    uint32_t ic_xflags;
     int ic_opmode;
     ieee80211_state ic_state;
     ieee80211_node *ic_bss;
@@ -84,15 +93,22 @@ struct ieee80211com {
     int ic_wcl_scan_ssid_length;
     void (*ic_event_handler)(ieee80211com *, int, void *);
 };
+#define ic_if ic_ac.ac_if
 struct mwx_node { uint16_t wcid; };
 struct mwx_vif { mwx_node vif_mn; };
+enum { MWX_HW_MT7921, MWX_HW_MT7922, MWX_HW_MT7902 };
 struct mwx_softc {
     ieee80211com sc_ic;
     mwx_vif sc_vif;
+    int sc_hwtype;
     void *sc_nswq, *sc_reset_to, *sc_dma_to, *sc_intr_to;
     int sc_newstate_task, sc_bgscan_done_task, sc_setkey_task, sc_reset_task, sc_fullreset_task, sc_syspm_task, sc_scan_task, sc_edca_task, sc_ba_task;
     uint8_t sc_txba_start = 0, sc_txba_stop = 0;
     int sc_intr_pending;
+    uint32_t sc_iface_changing;
+    bool sc_output_blocked, sc_mac_active, sc_mac_restoring, sc_mac_repair, sc_mac_transition;
+    uint8_t sc_mac_previous[6], sc_mac_requested[6];
+    void *sc_ih;
     void *sc_bgscan_arg;
     size_t sc_bgscan_arg_size;
     unsigned sc_flags;
@@ -100,6 +116,7 @@ struct mwx_softc {
     int sc_fw_loaded;
     int sc_hard_reset;
     int sc_resetting;
+    bool sc_syspm_recovery = false;
     int sc_dma_stall_logged;
     int sc_coredump_cnt;
     uint64_t sc_last_bgscan_ns;
@@ -110,6 +127,21 @@ struct mwx_softc {
 
 static const uint8_t etheranyaddr[6] = {0};
 static void *systq = (void*)1;
+struct OSObject {};
+using IOReturn = int;
+constexpr int kIOReturnSuccess = 0, kIOReturnNotAttached = 1, kIOReturnNotReady = 2;
+struct HostWorkloop {
+    bool inGate() { return false; }
+    IOReturn runAction(IOReturn (*fn)(OSObject *, void *, void *, void *, void *), OSObject *owner, void *a, void *b) {
+        return fn(owner, a, b, nullptr, nullptr);
+    }
+};
+struct pci_intr_handle : OSObject { HostWorkloop *workloop; pci_intr_handle(HostWorkloop *p) : workloop(p) {} };
+using pci_intr_handle_t = pci_intr_handle *;
+static HostWorkloop loop;
+static pci_intr_handle ih{&loop};
+static bool mq_empty(int *) { return true; }
+static int mwx_tx_has_room(mwx_softc *, unsigned) { return 1; }
 static std::vector<std::string> calls;
 static int g_preinit_rv = 0;
 static int g_mac_enable_fail_once = 0;
@@ -192,15 +224,17 @@ int main() {
     auto init_sc = [&](mwx_softc &sc) {
         memset(&sc, 0, sizeof(sc));
         sc.sc_ic.ic_if.if_softc = &sc;
+        sc.sc_ih = &ih;
         sc.sc_ic.ic_opmode = IEEE80211_M_STA;
         sc.sc_ic.ic_bss = &bss;
         sc.sc_vif.vif_mn.wcid = 1;
         sc.sc_newstate = stub_newstate;
     };
 
-    // 1. mwx_stop while RUN must remove BSS + peer STA before uni_add_dev_off, and mac_enable_off before deep_sleep_on
-    {
+    // 1. Stop preserves teardown order and enables deep sleep only on MT7921/MT7922.
+    for (int chip : {MWX_HW_MT7921, MWX_HW_MT7922, MWX_HW_MT7902}) {
         mwx_softc sc; init_sc(sc);
+        sc.sc_hwtype = chip;
         sc.sc_fw_loaded = 1; sc.sc_sta_added = 1;
         sc.sc_ic.ic_state = IEEE80211_S_RUN;
         sc.sc_ic.ic_if.if_flags = IFF_UP | IFF_RUNNING;
@@ -211,7 +245,10 @@ int main() {
         assert(idx_of("bss_off") >= 0 && idx_of("sta_remove") > idx_of("bss_off"));
         assert(idx_of("uni_add_dev_off") > idx_of("sta_remove"));
         assert(idx_of("mac_enable_off") > idx_of("uni_add_dev_off"));
-        assert(idx_of("deep_sleep_on") > idx_of("mac_enable_off"));
+        if (chip == MWX_HW_MT7902)
+            assert(idx_of("deep_sleep_on") == -1);
+        else
+            assert(idx_of("deep_sleep_on") > idx_of("mac_enable_off"));
         assert(sc.sc_fw_loaded == 1 && sc.sc_hard_reset == 0);
     }
 

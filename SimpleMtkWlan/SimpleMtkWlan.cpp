@@ -42,7 +42,7 @@ IOCommandGate *_fCommandGate;
 
 bool SimpleMtkWlan::init(OSDictionary *properties)
 {
-    return super::init(properties);
+    return super::init(properties) && frontendLifecycle.init();
 }
 
 #define  PCI_MSI_FLAGS        2    /* Message Control */
@@ -363,6 +363,22 @@ bool SimpleMtkWlan::startImpl(IOService *provider)
         return false;
     }
     _fWorkloop->addEventSource(_fCommandGate);
+    if (!frontendLifecycle.prepare(this, _fWorkloop, provider->getWorkLoop())) {
+        super::stop(provider);
+        releaseAll();
+        return false;
+    }
+    stopThreadCall = thread_call_allocate([](thread_call_param_t arg, thread_call_param_t) {
+        auto *self = (SimpleMtkWlan *)arg;
+        self->stopProvider(self->stopProviderArgument);
+        self->frontendLifecycle.finishStop();
+    }, this);
+    if (!stopThreadCall) {
+        super::stop(provider);
+        releaseAll();
+        return false;
+    }
+
     const IONetworkMedium *primaryMedium;
     if (!createMediumTables(&primaryMedium) ||
         !setCurrentMedium(primaryMedium) || !setSelectedMedium(primaryMedium)) {
@@ -385,6 +401,7 @@ bool SimpleMtkWlan::startImpl(IOService *provider)
     }
     if (!attachInterface((IONetworkInterface **)&fNetIf, true)) {
         XYLog("attach to interface fail\n");
+        frontendLifecycle.closeAndDrain();
         fHalService->detach(pciNub);
         super::stop(pciNub);
         releaseAll();
@@ -393,6 +410,7 @@ bool SimpleMtkWlan::startImpl(IOService *provider)
     fWatchdogWorkLoop = IOWorkLoop::workLoop();
     if (fWatchdogWorkLoop == NULL) {
         XYLog("init watchdog workloop fail\n");
+        frontendLifecycle.closeAndDrain();
         fHalService->detach(pciNub);
         super::stop(pciNub);
         releaseAll();
@@ -401,6 +419,7 @@ bool SimpleMtkWlan::startImpl(IOService *provider)
     watchdogTimer = IOTimerEventSource::timerEventSource(this, OSMemberFunctionCast(IOTimerEventSource::Action, this, &SimpleMtkWlan::watchdogAction));
     if (!watchdogTimer) {
         XYLog("init watchdog fail\n");
+        frontendLifecycle.closeAndDrain();
         fHalService->detach(pciNub);
         super::stop(pciNub);
         releaseAll();
@@ -516,6 +535,32 @@ IOReturn SimpleMtkWlan::selectMedium(const IONetworkMedium *medium) {
 
 void SimpleMtkWlan::stop(IOService *provider)
 {
+    // IOKit stop and client-side finalize both require completion before the
+    // framework may close/detach the provider. No allocation occurs here.
+    bool owner = frontendLifecycle.claimStop();
+    if (!owner) {
+        frontendLifecycle.wait(true);
+        return;
+    }
+    if (auto *hal = OSDynamicCast(MtkMwx, fHalService))
+        hal->closeFrontendCalls();
+    if (frontendLifecycle.heldGate()) {
+        stopProviderArgument = provider;
+        thread_call_enter(stopThreadCall);
+        frontendLifecycle.wait(true);
+    } else {
+        stopProvider(provider);
+        frontendLifecycle.finishStop();
+    }
+}
+
+void SimpleMtkWlan::stopProvider(IOService *provider)
+{
+    frontendLifecycle.wait(false);
+    if (auto *hal = OSDynamicCast(MtkMwx, fHalService)) {
+        if (!hal->drainFrontendCalls())
+            return;
+    }
     XYLog("stop\n");
     mtk_dbg_publish();
     XYLog("%s\n", __FUNCTION__);
@@ -540,6 +585,11 @@ void SimpleMtkWlan::stop(IOService *provider)
 
 void SimpleMtkWlan::releaseAll()
 {
+    frontendLifecycle.closeAndDrain();
+    if (auto *hal = OSDynamicCast(MtkMwx, fHalService)) {
+        if (!hal->drainFrontendCalls())
+            return;
+    }
     if (fHalService) {
         fHalService->release();
         fHalService = NULL;
@@ -562,7 +612,6 @@ void SimpleMtkWlan::releaseAll()
         _fWorkloop->release();
         _fWorkloop = NULL;
     }
-    unregistPM();
 }
 
 void SimpleMtkWlan::free()
@@ -572,15 +621,27 @@ void SimpleMtkWlan::free()
         fHalService->release();
         fHalService = NULL;
     }
+    if (stopThreadCall) thread_call_free(stopThreadCall);
+    frontendLifecycle.free();
     super::free();
 }
 
 IOReturn SimpleMtkWlan::enable(IONetworkInterface *netif)
 {
+    MtkMwxFrontendCall frontendCall(this);
+    if (frontendCall.status != kIOReturnSuccess)
+        return frontendCall.status;
+
     XYLog("%s\n", __FUNCTION__);
-    super::enable(netif);
+    IOReturn prerequisite = super::enable(netif);
+    if (prerequisite != kIOReturnSuccess)
+        return prerequisite;
     _fCommandGate->enable();
-    fHalService->enable(netif);
+    IOReturn status = fHalService->enable(netif);
+    if (status != kIOReturnSuccess) {
+        super::disable(netif);
+        return status;
+    }
     watchdogTimer->setTimeoutMS(kWatchDogTimerPeriod);
     watchdogTimer->enable();
     return kIOReturnSuccess;
@@ -588,13 +649,19 @@ IOReturn SimpleMtkWlan::enable(IONetworkInterface *netif)
 
 IOReturn SimpleMtkWlan::disable(IONetworkInterface *netif)
 {
+    MtkMwxFrontendCall frontendCall(this);
+    if (frontendCall.status != kIOReturnSuccess)
+        return frontendCall.status;
+
     XYLog("%s\n", __FUNCTION__);
-    super::disable(netif);
+    IOReturn status = fHalService->disable(netif);
+    if (status != kIOReturnSuccess)
+        return status;
+    IOReturn prerequisite = super::disable(netif);
     watchdogTimer->cancelTimeout();
     watchdogTimer->disable();
-    fHalService->disable(netif);
     setLinkStatus(kIONetworkLinkValid);
-    return kIOReturnSuccess;
+    return prerequisite;
 }
 
 bool SimpleMtkWlan::
@@ -631,14 +698,57 @@ IOReturn SimpleMtkWlan::getHardwareAddress(IOEthernetAddress *addrP)
 
 IOReturn SimpleMtkWlan::setHardwareAddress(const IOEthernetAddress *addrP)
 {
+    MtkMwxFrontendCall frontendCall(this);
+    if (frontendCall.status != kIOReturnSuccess)
+        return frontendCall.status;
+
     if (!fNetIf || !addrP)
         return kIOReturnError;
-    if_setlladdr(&fHalService->get80211Controller()->ic_ac.ac_if, addrP->bytes);
-    if (fHalService->get80211Controller()->ic_state > IEEE80211_S_INIT) {
-        fHalService->disable(fNetIf);
-        fHalService->enable(fNetIf);
+    auto *hal = OSDynamicCast(MtkMwx, fHalService);
+    if (!hal)
+        return kIOReturnNotReady;
+    auto ic = fHalService->get80211Controller();
+    auto ifp = &ic->ic_ac.ac_if;
+    UInt8 previous[IEEE80211_ADDR_LEN];
+    bool wasRunning = false, replay = false;
+    uint32_t token = 0;
+    IOReturn status = hal->reserveMacChange(addrP->bytes, IEEE80211_ADDR_LEN,
+        &token, previous, &wasRunning, &replay, [](void *context) {
+            auto *self = static_cast<SimpleMtkWlan *>(context);
+            if (self->watchdogTimer) {
+                self->watchdogTimer->cancelTimeout();
+                self->watchdogTimer->disable();
+            }
+            self->setLinkStatus(kIONetworkLinkValid);
+        }, this);
+    if (status != kIOReturnSuccess)
+        return status;
+    if (!replay && wasRunning) {
+        status = hal->stopInterfaceOwned(token);
+        if (status != kIOReturnSuccess) {
+            IOReturn released = hal->finishMacChange(token, false);
+            return released == kIOReturnSuccess ? status : released;
+        }
+        status = hal->startInterfaceOwned(token);
     }
-    return kIOReturnSuccess;
+    if (status == kIOReturnSuccess && if_setlladdr(ifp, addrP->bytes))
+        status = kIOReturnError;
+    if (status == kIOReturnSuccess)
+        return hal->finishMacChange(token, true);
+
+    bool repair = if_setlladdr(ifp, previous) != 0;
+    if (!replay && wasRunning) {
+        IOReturn stopped = hal->stopInterfaceOwned(token);
+        if (stopped != kIOReturnSuccess)
+            repair = true;
+        else if (!repair)
+            repair = hal->startInterfaceOwned(token, true) != kIOReturnSuccess;
+    } else if (repair && wasRunning) {
+        if (hal->stopInterfaceOwned(token) != kIOReturnSuccess)
+            repair = true;
+    }
+    IOReturn released = hal->finishMacChange(token, false, repair);
+    return released == kIOReturnSuccess ? status : released;
 }
 
 bool SimpleMtkWlan::enqueuePacket(mbuf_t m)
@@ -651,7 +761,9 @@ bool SimpleMtkWlan::enqueuePacket(mbuf_t m)
             ifp->netStat->outputErrors++;
         return false;
     }
-    if (ic->ic_state != IEEE80211_S_RUN || ifp->if_snd.queue == NULL ||
+    auto hal = OSDynamicCast(MtkMwx, fHalService);
+    if (!(ifp->if_flags & IFF_RUNNING) || (hal && !hal->dataOutputAllowed()) ||
+        ic->ic_state != IEEE80211_S_RUN || ifp->if_snd.queue == NULL ||
         mbuf_type(m) == MBUF_TYPE_FREE || !(mbuf_flags(m) & MBUF_PKTHDR) ||
         !ifp->if_snd.queue->lockEnqueue(m)) {
         if (ifp->netStat && ic->ic_state == IEEE80211_S_RUN && ifp->if_snd.queue != NULL)
@@ -671,7 +783,9 @@ IOReturn SimpleMtkWlan::outputStartGated(OSObject *owner, void *arg0, void *, vo
     struct _ifnet *ifp = &self->fHalService->get80211Controller()->ic_ac.ac_if;
     mbuf_t m = NULL;
 
-    if (!interface || !ifp->if_snd.queue)
+    auto hal = OSDynamicCast(MtkMwx, self->fHalService);
+    if (!interface || !ifp->if_snd.queue || !(ifp->if_flags & IFF_RUNNING) ||
+        (hal && !hal->dataOutputAllowed()))
         return kIOReturnNoResources;
     if (!ifq_empty(&ifp->if_snd))
         (*ifp->if_start)(ifp);
@@ -702,8 +816,19 @@ IOReturn SimpleMtkWlan::outputStart(IONetworkInterface *interface, IOOptionBits 
 
 UInt32 SimpleMtkWlan::outputPacket(mbuf_t m, void *param)
 {
-    _ifnet *ifp = &fHalService->get80211Controller()->ic_ac.ac_if;
-    if (!enqueuePacket(m))
+    if (!_fCommandGate) {
+        if (m && mbuf_type(m) != MBUF_TYPE_FREE)
+            freePacket(m);
+        return kIOReturnOutputDropped;
+    }
+    return _fCommandGate->runAction(outputPacketGated, m);
+}
+
+IOReturn SimpleMtkWlan::outputPacketGated(OSObject *owner, void *arg0, void *, void *, void *)
+{
+    auto self = static_cast<SimpleMtkWlan *>(owner);
+    auto ifp = &self->fHalService->get80211Controller()->ic_ac.ac_if;
+    if (!self->enqueuePacket(static_cast<mbuf_t>(arg0)))
         return kIOReturnOutputDropped;
     (*ifp->if_start)(ifp);
     return kIOReturnOutputSuccess;

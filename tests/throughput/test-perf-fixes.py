@@ -17,6 +17,7 @@ def extract_fn(src: str, sig: str) -> str:
 
 fn_stream = extract_fn(mwx_src, "mwx_update_stream_caps(struct mwx_softc *sc)\n{")
 fn_intr = extract_fn(mwx_src, "mwx_intr(void *arg)\n{")
+fn_intr_pending = extract_fn(mwx_src, "mwx_intr_pending(struct mwx_softc *sc)\n{")
 fn_rx_deq = extract_fn(mwx_src, "mwx_dma_rx_dequeue(struct mwx_softc *sc,")
 fn_rx_done = extract_fn(mwx_src, "mwx_dma_rx_done(struct mwx_softc *sc,")
 fn_traffic = extract_fn(mwx_src, "mwx_traffic_active(struct mwx_softc *sc, uint64_t now_ns)\n{")
@@ -96,6 +97,7 @@ static bool mtk_awdl_diagnostics_enabled() { return awdl_diag_armed; }
 #define MT_INT_RX_DONE_WM2 0x00100000U
 #define MT_INT_MCU_CMD 0x20000000U
 #define MT_INT_TX_DONE_ALL 0x00000004U
+#define HOST_TX_DONE_INT_ENA15 0x02000000U
 #define MT_DMA_CTL_DMA_DONE 0x80000000U
 #define MT_DMA_CTL_LAST_SEC0 0x40000000U
 #define MT_DMA_CTL_SD_LEN0(l) (((uint32_t)(l) & 0x3fffU) << 16)
@@ -299,6 +301,7 @@ struct ieee80211com {
 };
 struct mwx_vif { uint8_t idx = 0, wmm_idx = 0; };
 struct mwx_softc {
+    bool sc_output_blocked = false;
     ieee80211com sc_ic;
     int sc_ns_state = 0;
     struct { bool active = false; uint64_t lastDataAckUS = 0, lastDataRxUS = 0; } sc_awdl_peer;
@@ -308,8 +311,10 @@ struct mwx_softc {
     mwx_vif sc_vif;
     uint32_t sc_flags = 0;
     uint32_t sc_intr_mask = MT_INT_RX_DONE_ALL_STUB;
+    uint32_t sc_intr_admit = sc_intr_mask;
     uint32_t sc_intr_pending = 0;
     bool sc_suspended = false;
+    bool sc_syspm_waking = false, sc_syspm_wake_fault = false;
     bool sc_detaching = false;
     void *sc_dmat = nullptr;
     CTimeout *sc_intr_to = nullptr;
@@ -925,7 +930,7 @@ cpp = out / "test-perf-fixes.cpp"
 exe = out / "test-perf-fixes"
 cpp.write_text("\n".join([
     harness, fn_stream, fn_rx_deq, fn_rx_done, fn_txwi_enq, fn_tx_done,
-    fn_intr, fn_start, fn_rx, fn_aspm_dev, fn_aspm, fn_traffic, fn_bgscan,
+    fn_intr_pending, fn_intr, fn_start, fn_rx, fn_aspm_dev, fn_aspm, fn_traffic, fn_bgscan,
     fn_set_tx, fn_rearm, tests,
 ]))
 subprocess.run(["clang++", "-std=c++14", "-fsanitize=address,undefined", "-g", str(cpp), "-o", str(exe)], check=True)
