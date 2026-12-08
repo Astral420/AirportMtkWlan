@@ -1,4 +1,3 @@
-// Host DMA mappings, ring indices and doorbells. No device or kernel access.
 #include <cassert>
 #include <cerrno>
 #include <cstdint>
@@ -56,9 +55,10 @@ using IOReturn = int;
 constexpr IOReturn kIOReturnSuccess = 0;
 struct IOWorkLoop {
     using Action = IOReturn (*)(OSObject *, void *, void *, void *, void *);
-    IOReturn runAction(Action action, OSObject *target, void *arg, void *arg1)
+    IOReturn runAction(Action action, OSObject *target, void *arg, void *arg1,
+        void *arg2 = nullptr)
     {
-        return action(target, arg, arg1, nullptr, nullptr);
+        return action(target, arg, arg1, arg2, nullptr);
     }
 };
 struct InterruptHandle : OSObject { IOWorkLoop *workloop; };
@@ -79,6 +79,10 @@ struct mwx_softc {
     pci_intr_handle_t sc_ih = fixtureInterrupt();
     uint32_t sc_dma_rebuilding = 0;
     bool sc_detaching = false;
+    // Mirrors the production rebuild admission inputs.
+    bool sc_memh = true;
+    int sc_syspm_waking = 0;
+    bool sc_syspm_wake_fault = false;
 };
 
 static void (*mapHook)(), (*cleanupHook)(), (*sleepHook)(), (*fillHook)();
@@ -131,6 +135,8 @@ static void mwx_dma_tx_cleanup(mwx_softc *, mwx_queue *)
         cleanupHook();
 }
 static void mwx_write(mwx_softc *, uint32_t, uint32_t value) { doorbells.push_back(value); }
+static uint32_t mwx_read(mwx_softc *, uint32_t) { return 0; }
+static bool mwx_dma_rings_allocated(mwx_softc *) { return true; }
 static int mwx_dma_disable(mwx_softc *, int) { return 0; }
 static int mwx_wfsys_reset(mwx_softc *) { return 0; }
 static void mwx_queue_reset(mwx_softc *, mwx_queue *q) { q->mq_prod = q->mq_cons = 0; }

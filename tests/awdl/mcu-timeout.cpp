@@ -5,6 +5,10 @@
 #include <cstring>
 #include <string>
 #include <vector>
+// glibc's <endian.h> already defines these as identity macros; drop its
+// versions so the host definitions below are used on both libc flavors.
+#undef le16toh
+#undef le32toh
 #define le16toh(x) uint16_t(x)
 #define le32toh(x) uint32_t(x)
 #define __packed __attribute__((packed))
@@ -12,6 +16,8 @@
 #define IEEE80211_ADDR_LEN 6
 #define IEEE80211_NWID_LEN 32
 #define GENMASK(high, low) ((UINT32_MAX >> (31 - (high))) & (UINT32_MAX << (low)))
+#undef htole16
+#undef htole32
 #define htole16(x) uint16_t(x)
 #define htole32(x) uint32_t(x)
 #include "if_mwxreg.h"

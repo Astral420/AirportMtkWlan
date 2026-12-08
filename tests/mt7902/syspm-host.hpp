@@ -231,6 +231,9 @@ public:
     void resume();
 };
 
+// glibc's <endian.h> defines htole16 as a macro; drop it so this host
+// definition is used identically on both host libc flavors.
+#undef htole16
 static uint16_t htole16(uint16_t value) { return value; }
 static void m_freem(mbuf *m) { assert(m == &response); ++freed; }
 static void tsleep_nsec(Wait *, int, const char *, int ns)
