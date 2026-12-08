@@ -739,6 +739,15 @@ static bool actualLookupAdmissionRace()
         if (closed) break;
         std::this_thread::yield();
     }
+    // claimStop publishes lifecycle closure first; the stop owner closes HAL
+    // admission on the shared gate afterwards. An entrant paused before its
+    // first HAL lookup is only deterministically rejected once that closure
+    // completed, so wait for it under the same gate before resuming it.
+    for (;;) {
+        std::lock_guard<std::recursive_mutex> gate(workloop.gate);
+        if (sc.sc_frontend_closing) break;
+        std::this_thread::yield();
+    }
     CHECK(!stopReturned && !app.resourcesReleased);
     { std::lock_guard<std::mutex> hold(mutex); resume = true; cv.notify_all(); }
     caller.join(); stop.join(); frontendLookupProbe = nullptr;
