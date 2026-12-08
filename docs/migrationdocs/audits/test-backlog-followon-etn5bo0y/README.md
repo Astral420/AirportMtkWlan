@@ -1,0 +1,15 @@
+# Follow-on host backlog implementation
+
+Tests/harness/docs only; no production changes, installs, hardware actions, branch changes, commits, pushes or delegation. Earlier partial report remains intact. See [coverage matrix](coverage-matrix.md), [source hashes](source-comparison.json), and [limits and reproduction](validation-procedures.md).
+
+Implemented additional whole loader/embedded lookup, scan sequence negatives, whole WCL finish/leave/abort, whole resume ownership branches, common RX dispatcher, production PBKDF2 independent KAT, malformed RSN body, real TX queue entry and two-instance retry scheduling. These are executable host tests, not procedures counted as implementation. Compatibility is separate from desired correctness. Firmware authenticity, RF behavior and long-term hardware survival remain unknown.
+
+New desired XFAILs: stale/canceled/duplicate scan callbacks; retained LQM cadence counters after leave; scan flags do not quiet real output queue entry; function-static retry state crosses instances; direct RSN body reads version beyond a one-byte allocation. RSN wrapper already rejects such lengths: no caller reachability claim. Existing expected wait/watchdog/other-chip LQM failures remain. Negative reference-bit and wrong-ring/blob controls demonstrate oracle sensitivity rather than driver defects.
+
+Production SHA256 values were compared against the earlier integration receipt: all baseline production files in SimpleMtkWlan, AirportMtkWlan, include and mtk80211 match. The receipt lists every exact hash. No production source was edited here. Existing prior production changes remain untouched.
+
+nohome1 skips optional initial tuning only; both configurations retain selected-AP AUTH tuning. mtk_skip is historical and currently absent. No repeated startup, reconnect, long-term stability or en1-survival conclusion follows from host results.
+
+Final command: `python3 tests/mt7902/run-backlog.py`, exit0. All23 command records pass; child results retain expected failures explicitly. Exact native compile/run arguments and exit codes: [execution receipt](execution-receipts.json); compiler/SDK and all input hashes: [integration receipt](/Volumes/Storage/DevShit/AirportMtkWlan-before-port-switch-20261205-151155/workspace/docs/findings/test-backlog-run-0ldie0er/results.json). Final contracts include24 native case records, including negative controls, expected violations and common RX segments. These records are not24 independent integration tests.
+
+Retained initial failures: `docs/findings/backlog-security-p23trmw4` and `backlog-security-sz25hhpn` (missing enum extraction/newline compile errors); `backlog-security-yejsj94z` (correct ASan finding initially classified FAIL due macOS SIGABRT instead of requested exit86); `test-backlog-run-0si1bj8s` (WCL extraction error); `backlog-contracts-8a86c1bu` (missing explicit_bzero host declaration). All corrected in harness only. Broad intermediate successful run `test-backlog-run-du8z0xqw` predates common RX extension; final run `test-backlog-run-0ldie0er` includes it. No failed artifact was removed.
