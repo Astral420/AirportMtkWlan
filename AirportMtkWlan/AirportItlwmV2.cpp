@@ -698,6 +698,7 @@ bool AirportItlwm::start(IOService *provider)
     XYLog("%s\n", __PRETTY_FUNCTION__);
     struct IOSkywalkEthernetInterface::RegistrationInfo registInfo;
     int boot_value = 0;
+
     UInt8 builtIn = 0;
     setProperty("built-in", OSData::withBytes(&builtIn, sizeof(builtIn)));
     setProperty("DriverKitDriver", kOSBooleanFalse);
@@ -1613,7 +1614,7 @@ getCARD_CAPABILITIES(OSObject *object,
 
     int no_awdl = 0, allow_awdl = 0, allow_rsdb = 0;
     PE_parse_boot_argn("-mtknoawdl", &no_awdl, sizeof(no_awdl));
-    PE_parse_boot_argn("-mtkawdl", &allow_awdl, sizeof(allow_awdl));
+    PE_parse_boot_argn("mtkawdl", &allow_awdl, sizeof(allow_awdl));
     PE_parse_boot_argn("-mtkrsdb", &allow_rsdb, sizeof(allow_rsdb));
 
 #if defined(MTK_NATIVE_AWDL) && defined(AIRPORT_WCL) && __IO80211_TARGET == __MAC_26_0
@@ -1687,7 +1688,9 @@ getCARD_CAPABILITIES(OSObject *object,
 //    cd->capabilities[2] |= 0x2;
 //
 //    cd->capabilities[3] |= 0x20;
+//
 //    cd->capabilities[0] |= 0x80;
+//
 //    cd->capabilities[3] |= 0x80;
 //    cd->capabilities[4] |= 0x4;
 //
@@ -2338,7 +2341,7 @@ void AirportItlwm::observeAwdlData(mbuf_t packet, uint32_t channel, bool batch)
         !IOLockTryLock(awdlRegistrationLock))
         return;
     if (mtk_awdl_diagnostics_enabled() && fAwdlIf && !fAwdlIf->isInactive())
-        static_cast<MtkAWDLInterface *>(fAwdlIf)->observeData(this, packet, channel, batch);
+        static_cast<MtkAWDLInterface *>(fAwdlIf)->observeData(packet, channel, batch);
     IOLockUnlock(awdlRegistrationLock);
 }
 
@@ -2438,3 +2441,6 @@ bool AirportItlwm::isMT7922()
 {
     return fHalService && fHalService->isMT7922();
 }
+
+
+
