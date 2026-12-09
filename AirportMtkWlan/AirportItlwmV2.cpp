@@ -2139,6 +2139,12 @@ IOReturn AirportItlwm::setPowerState(unsigned long ordinal, IOService *)
     return status == kIOReturnSuccess ? IOPMAckImplied : status;
 }
 
+IOReturn AirportItlwm::setWakeOnMagicPacket(bool active)
+{
+    magicPacketEnabled = active;
+    return kIOReturnSuccess;
+}
+
 IOReturn AirportItlwm::registerWithPolicyMaker(IOService *policyMaker)
 {
     pmPowerState = kPowerStateOn;

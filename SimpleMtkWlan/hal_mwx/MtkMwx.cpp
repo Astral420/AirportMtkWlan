@@ -10548,11 +10548,23 @@ struct mwx_mac_finish {
 	bool repair;
 };
 
+/* Off-gate tail of a MAC finish. The frontend stopped callback reconciles
+ * final link, watchdog and output state; it blocks in the frontend output
+ * shutdown, which an in-flight outputStart() can only finish once the
+ * shared IRQ/output gate is open again. The reservation token and ordinary
+ * output admission stay held until this reconciliation completes. */
+struct mwx_mac_reconcile {
+	uint32_t token;
+	void (*stopped)(void *);
+	void *context;
+};
+
 static IOReturn
-mwx_mac_finish_gated(OSObject *, void *arg, void *arg1, void *, void *)
+mwx_mac_finish_gated(OSObject *, void *arg, void *arg1, void *arg2, void *)
 {
 	struct mwx_softc *sc = (struct mwx_softc *)arg;
 	struct mwx_mac_finish *finish = (struct mwx_mac_finish *)arg1;
+	struct mwx_mac_reconcile *reconcile = (struct mwx_mac_reconcile *)arg2;
 
 	if (!mwx_iface_owned(sc, finish->token))
 		return kIOReturnNotReady;
@@ -10576,8 +10588,14 @@ mwx_mac_finish_gated(OSObject *, void *arg, void *arg1, void *, void *)
     const bool running = (sc->sc_ic.ic_if.if_flags & IFF_RUNNING) != 0;
     // Detach drains the token before retiring the frontend. The callback
     // reconciles a stopped interface while competing operations are excluded.
-    if (!running && (sc->sc_mac_transition || finish->repair) && sc->sc_mac_stopped)
-        sc->sc_mac_stopped(sc->sc_mac_context);
+    // It is never invoked under this gate: it waits for the frontend output
+    // thread, whose in-flight outputStart() needs the same gate to finish.
+    // The caller (or the late sync worker) runs it off the gate and only
+    // then releases the token and reopens ordinary output admission.
+    if (!running && (sc->sc_mac_transition || finish->repair) && sc->sc_mac_stopped) {
+        reconcile->stopped = sc->sc_mac_stopped;
+        reconcile->context = sc->sc_mac_context;
+    }
     sc->sc_mac_stopped = nullptr;
     sc->sc_mac_context = nullptr;
 #ifdef AIRPORT_WCL
@@ -10590,7 +10608,37 @@ mwx_mac_finish_gated(OSObject *, void *arg, void *arg1, void *, void *)
 #endif
 	sc->sc_mac_active = false;
 	sc->sc_mac_replay = false;
-	return mwx_iface_release_gated(NULL, sc, &finish->token, NULL, NULL);
+    if (!reconcile->stopped)
+        return mwx_iface_release_gated(NULL, sc, &finish->token, NULL, NULL);
+    reconcile->token = finish->token;
+    return kIOReturnSuccess;
+}
+
+static IOReturn
+mwx_mac_release_gated(OSObject *, void *arg, void *arg1, void *, void *)
+{
+	struct mwx_softc *sc = (struct mwx_softc *)arg;
+	uint32_t token = *(uint32_t *)arg1;
+
+	if (!mwx_iface_owned(sc, token))
+		return kIOReturnNotReady;
+	return mwx_iface_release_gated(NULL, sc, &token, NULL, NULL);
+}
+
+/* Run the staged frontend reconciliation off the shared gate, then release
+ * the reservation. Called on the synchronous frontend caller or the late
+ * sync worker thread, never on the IRQ event thread: the stopped callback
+ * blocks in the output-thread shutdown while the token stays held. */
+static IOReturn
+mwx_mac_reconcile_finish(struct mwx_softc *sc, struct mwx_mac_reconcile *reconcile)
+{
+	pci_intr_handle_t ih = (pci_intr_handle_t)sc->sc_ih;
+
+	if (!reconcile->stopped)
+		return kIOReturnSuccess;
+	reconcile->stopped(reconcile->context);
+	return ih->workloop->runAction(mwx_mac_release_gated, ih, sc,
+	    &reconcile->token);
 }
 
 static IOReturn
@@ -10623,6 +10671,7 @@ struct mwx_sync_work {
     uint32_t refs, token;
     bool start, restoring, mac, done, abandoned, submitted, enabling;
     IOReturn result;
+    struct mwx_mac_reconcile reconcile;
 };
 
 static void
@@ -10681,7 +10730,9 @@ mwx_sync_complete_gated(OSObject *, void *arg, void *arg1, void *, void *)
             if (sc->sc_mac_finish_pending) {
                 struct mwx_mac_finish finish = { work->token,
                     sc->sc_mac_finish_commit, sc->sc_mac_finish_repair };
-                (void)mwx_mac_finish_gated(NULL, sc, &finish, NULL, NULL);
+                // A staged frontend callback runs after this gated action
+                // returns, off the shared gate (see mwx_sync_task).
+                (void)mwx_mac_finish_gated(NULL, sc, &finish, &work->reconcile, NULL);
             } // otherwise caller publication/rollback still owns the token
         } else {
             if (work->enabling)
@@ -10713,6 +10764,11 @@ mwx_sync_task(void *arg)
         (void)mwx_sync_execute(work);
         work->gate->runAction(mwx_sync_complete_gated, work, work);
     }
+    // A parked MAC finish staged its frontend stopped callback. Run it here,
+    // off the shared gate, so an in-flight outputStart() can finish while
+    // the reservation token still excludes competing operations; the release
+    // inside mwx_mac_reconcile_finish then reopens admission.
+    (void)mwx_mac_reconcile_finish(work->sc, &work->reconcile);
     mwx_sync_drop(work);
 }
 
@@ -10955,7 +11011,17 @@ MtkMwx::finishMacChange(uint32_t token, bool commit, bool repair)
 	if (!ih || !ih->workloop)
 		return kIOReturnNotAttached;
 	struct mwx_mac_finish finish = { token, commit, repair };
-	return ih->workloop->runAction(mwx_mac_finish_gated, ih, sc, &finish);
+	struct mwx_mac_reconcile reconcile = {};
+	IOReturn status = ih->workloop->runAction(mwx_mac_finish_gated, ih, sc,
+	    &finish, &reconcile);
+	if (status != kIOReturnSuccess)
+		return status;
+	// The staged stopped callback reconciles final link, watchdog and output
+	// state. Run it with the shared gate open - it blocks in the frontend
+	// output shutdown, and an in-flight outputStart() needs that gate to
+	// finish - while the reservation token keeps competing enable and MAC
+	// requests excluded. The token is released only after it returns.
+	return mwx_mac_reconcile_finish(sc, &reconcile);
 }
 
 bool
