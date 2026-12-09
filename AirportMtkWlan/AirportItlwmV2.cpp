@@ -1207,7 +1207,7 @@ setLinkStatus(UInt32 status, const IONetworkMedium * activeMedium, UInt64 speed,
 #ifdef __PRIVATE_SPI__
             bsdInterface->startOutputThread();
 #endif
-            getCommandGate()->runAction(setLinkStateGated, (void *)kIO80211NetworkLinkUp, (void *)0);
+            getCommandGate()->runAction(setLinkStateGated, (void *)kIO80211NetworkLinkUp, (void *)0;
 //            fNetIf->setLinkQualityMetric(100);
         } else if (!(status & kIONetworkLinkNoNetworkChange)) {
 #ifdef __PRIVATE_SPI__
@@ -1216,7 +1216,7 @@ setLinkStatus(UInt32 status, const IONetworkMedium * activeMedium, UInt64 speed,
 #endif
             ifq_flush(&ifq->if_snd);
             mq_purge(&fHalService->get80211Controller()->ic_mgtq);
-            getCommandGate()->runAction(setLinkStateGated, (void *)kIO80211NetworkLinkDown, (void *)fHalService->get80211Controller()->ic_deauth_reason);
+            getCommandGate()->runAction(setLinkStateGated, (void *)kIO80211NetworkLinkDown, (void *)fHalService->get80211Controller()->ic_deauth_reason;
         }
     }
     return ret;
@@ -1614,7 +1614,7 @@ getCARD_CAPABILITIES(OSObject *object,
 
     int no_awdl = 0, allow_awdl = 0, allow_rsdb = 0;
     PE_parse_boot_argn("-mtknoawdl", &no_awdl, sizeof(no_awdl));
-    PE_parse_boot_argn("mtkawdl", &allow_awdl, sizeof(allow_awdl));
+    PE_parse_boot_argn("-mtkawdl", &allow_awdl, sizeof(allow_awdl));
     PE_parse_boot_argn("-mtkrsdb", &allow_rsdb, sizeof(allow_rsdb));
 
 #if defined(MTK_NATIVE_AWDL) && defined(AIRPORT_WCL) && __IO80211_TARGET == __MAC_26_0
@@ -1766,7 +1766,7 @@ static void collectModal11dCountry(struct ieee80211com *ic, char out[3])
         for (unsigned i = 0; i < IEEE80211_11D_MAX_SLOTS; ++i) {
             entries[i][0] = char(ic->ic_11d_seen[i].cc[0]);
             entries[i][1] = char(ic->ic_11d_seen[i].cc[1]);
-            counts[i] = ic->ic_11d_seen[i].count;
+            counts[i] = i->ic_11d_seen[i].count;
         }
     }
     mtkcc::pickModalCountry(entries, counts, IEEE80211_11D_MAX_SLOTS, out);
@@ -2210,7 +2210,7 @@ IOReturn AirportItlwm::setPowerStateOn()
 
 #if !defined(MTK_NATIVE_AWDL) || !defined(AIRPORT_WCL) || __IO80211_TARGET != __MAC_26_0
 __asm__(".globl __ZN23IO80211VirtualInterfaceC1EPK11OSMetaClass\n"
-        ".set __ZN23IO80211VirtualInterfaceC1EPK11OSMetaClass, __ZN23IO80211VirtualInterfaceC2EPK11OSMetaClass\n");
+        ".set __ZN23IO80VirtualInterfaceC1EPK11OSMetaClass, __ZN23IO80211VirtualInterfaceC2EPK11OSMetaClass\n");
 
 IO80211VirtualInterface* AirportItlwm::createVirtualInterface(ether_addr *ea, UInt role)
 {
@@ -2441,6 +2441,5 @@ bool AirportItlwm::isMT7922()
 {
     return fHalService && fHalService->isMT7922();
 }
-
 
 
