@@ -685,6 +685,109 @@ static bool frontendMacStoppedStateBeforeRelease()
     puts("PASS both MAC frontends reconcile link and watchdog before releasing failed or timed-out ownership");
     return true;
 }
+// Regression: an in-flight outputStart() is entering the shared gate while the
+// MAC rollback's frontend stopped callback blocks in the output-thread
+// shutdown. The finish must run that callback off the shared gate, keep the
+// reservation token and ordinary output admission held until outputStart()
+// has finished, and only then release; competing enable and MAC requests stay
+// excluded throughout. Covers the caller-thread rollback of a running replay
+// whose publication and rollback both fail (the traced Airport failure) and
+// the late-worker reconciliation after the caller's initial stop times out.
+template<class Frontend, class SetMac, class StartGated>
+static bool macRollbackWaitsForOutputStart(SetMac setMac, StartGated startGated)
+{
+    for (bool workerFinish : {false, true}) {
+        mwx_softc sc; MtkMwx hal; NetInterface net; WatchdogTimer dog;
+        prepare(sc, hal, IFF_UP | IFF_RUNNING, oldMac);
+        Frontend app;
+        app.fHalService = &hal; app.fNetIf = app.bsdInterface = &net; app.watchdogTimer = &dog;
+        dog.enable();
+        if (workerFinish) {
+            // No failure injection: the running change times out in its
+            // pre-publication owned stop; the caller parks its finish and the
+            // late worker runs the reconciliation.
+            deadlineMilliseconds = 30;
+            blockEntered = unblockWorker = false;
+            waitProbe = [] {
+                std::unique_lock<std::mutex> lock(blockedMutex);
+                blockEntered = true; blockedCv.notify_all();
+                blockedCv.wait(lock, [] { return unblockWorker; });
+            };
+        } else {
+            // Running replay whose publication and rollback both fail: the
+            // rollback repairs through the owned stop and reconciles here.
+            bsdPublishError = acPublishError = true;
+        }
+        std::mutex mutex; std::condition_variable cv;
+        bool outputStartReady = false, releaseOutputStart = false;
+        bool tokenHeldAfterOutputStart = false;
+        uint32_t competing = 0;
+        app.beforeLinkChange = [&] {
+            // Frontend stopped callback, before the link change: the watchdog
+            // already stopped and the reconciliation runs off the shared gate
+            // while the token excludes competing operations.
+            assert(!workloop.inGate());
+            assert(!dog.enabled && sc.sc_iface_changing && sc.sc_output_blocked);
+            assert(hal.reserveMacChange(thirdMac, 6, &competing) == kIOReturnBusy);
+            assert(hal.enableReal(&net) == kIOReturnNotReady);
+            { std::lock_guard<std::mutex> lock(mutex); releaseOutputStart = true; cv.notify_all(); }
+        };
+        app.afterLinkChange = [&] {
+            // The output-thread shutdown wait returned: outputStart() has
+            // finished while the reservation is still held.
+            tokenHeldAfterOutputStart = sc.sc_iface_changing != 0;
+        };
+        outputStartsFinished = outputThreadStops = 0;
+        IOReturn outputStartStatus = kIOReturnSuccess;
+        std::thread outputThread([&] {
+            { std::unique_lock<std::mutex> lock(outputThreadMutex); outputStartInFlight = true; }
+            { std::lock_guard<std::mutex> lock(mutex); outputStartReady = true; cv.notify_all(); }
+            { std::unique_lock<std::mutex> lock(mutex); cv.wait(lock, [&] { return releaseOutputStart; }); }
+            // outputStart() enters the shared gate on the output thread.
+            outputStartStatus = workloop.runAction(startGated, &app, &net);
+            { std::unique_lock<std::mutex> lock(outputThreadMutex);
+              outputStartInFlight = false; ++outputStartsFinished; outputThreadCv.notify_all(); }
+        });
+        { std::unique_lock<std::mutex> lock(mutex); cv.wait(lock, [&] { return outputStartReady; }); }
+        IOReturn status = setMac(app, workerFinish ? newMac : oldMac);
+        if (workerFinish) {
+            CHECK(status == kIOReturnTimeout && sc.sc_iface_changing);
+            { std::lock_guard<std::mutex> lock(blockedMutex); unblockWorker = true; blockedCv.notify_all(); }
+            while (hal.refs.load() != 1) std::this_thread::yield();
+            waitProbe = nullptr;
+            deadlineMilliseconds = 6000;
+        } else {
+            CHECK(status == kIOReturnError);
+        }
+        outputThread.join();
+        CHECK(outputStartsFinished == 1 && outputThreadStops == 1);
+        CHECK(outputStartStatus == kIOReturnNoResources); // admission closed while held
+        CHECK(tokenHeldAfterOutputStart);
+        CHECK(!sc.sc_iface_changing && sc.sc_mac_repair && sc.sc_output_blocked);
+        CHECK(!dog.enabled && dog.cancels == 1);
+        CHECK(!(sc.sc_ic.ic_if.if_flags & (IFF_UP | IFF_RUNNING)));
+        // The exclusion lifts with the release: a clean follow-up change and
+        // the next enable may enter again.
+        bsdPublishError = acPublishError = false;
+        CHECK(setMac(app, thirdMac) == kIOReturnSuccess && eq(sc.sc_ic.ic_myaddr, thirdMac));
+        CHECK(hal.enableReal(&net) == kIOReturnSuccess);
+        CHECK(sc.sc_ic.ic_if.if_flags & IFF_RUNNING);
+    }
+    return true;
+}
+static bool frontendMacRollbackWaitsForOutputStart()
+{
+    CHECK(macRollbackWaitsForOutputStart<AirportItlwm>([](AirportItlwm &app, const uint8_t *address) {
+        return app.setHardwareAddress(address, IEEE80211_ADDR_LEN);
+    }, &AirportItlwm::outputStartGated));
+    CHECK(macRollbackWaitsForOutputStart<SimpleMtkWlan>([](SimpleMtkWlan &app, const uint8_t *address) {
+        IOEthernetAddress value;
+        memcpy(value.bytes, address, IEEE80211_ADDR_LEN);
+        return app.setHardwareAddress(&value);
+    }, &SimpleMtkWlan::outputStartGated));
+    puts("PASS MAC rollback waits off the shared gate for the in-flight outputStart() before releasing the token; competing operations stay excluded (both frontends, caller and late-worker finishes)");
+    return true;
+}
 static bool publicPowerLease()
 {
     for (bool skywalk : {false, true}) {
@@ -777,7 +880,7 @@ static bool completionSetupFailures()
 // records it separately; no reachable ordinary IOKit chain was established.
 int main()
 {
-    for (auto test : {reservationAndRecovery, safeStopAndProgress, airportTransactions, simpleTransactions, deferredIrqAcrossStop, realOutputAndManagement, frontendStatus, realGatedCallbacks, timeoutAndDrain, queuedDrain, realFrontendStopTransfers, airportStopDrainsWatchdog, enableTimeoutNoStaleReady, macCompletionOwnership, macRestoreFailureAndEvents, frontendMacStoppedStateBeforeRelease, publicPowerLease, actualLookupAdmissionRace, completionSetupFailures})
+    for (auto test : {reservationAndRecovery, safeStopAndProgress, airportTransactions, simpleTransactions, deferredIrqAcrossStop, realOutputAndManagement, frontendStatus, realGatedCallbacks, timeoutAndDrain, queuedDrain, realFrontendStopTransfers, airportStopDrainsWatchdog, enableTimeoutNoStaleReady, macCompletionOwnership, macRestoreFailureAndEvents, frontendMacStoppedStateBeforeRelease, frontendMacRollbackWaitsForOutputStart, publicPowerLease, actualLookupAdmissionRace, completionSetupFailures})
         if (!test()) return 1;
     puts("PASS real init/preinit/owned stop, replay ordering, reset debt, rollback/publication repair and frontend status");
 }

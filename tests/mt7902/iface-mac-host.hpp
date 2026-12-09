@@ -38,6 +38,7 @@ constexpr IOReturn kIOReturnNotReady = 4, kIOReturnBusy = 5;
 constexpr IOReturn kIOReturnError = 6, kIOReturnTimeout = 10, kIOReturnNoMemory = 11;
 constexpr uint32_t MWX_FULLRESET_SER = 2;
 constexpr UInt32 kIONetworkLinkValid = 0x1;
+constexpr UInt32 kIONetworkLinkActive = 0x2, kIONetworkLinkNoNetworkChange = 0x4;
 constexpr const char *kIOMACAddress = "IOMACAddress";
 constexpr int kWatchDogTimerPeriod = 1000;
 constexpr int kWatchDogBusyRetryPeriod = 20;
@@ -540,6 +541,16 @@ static uint64_t mwx_now_us(void) { return nowUs; }
 static std::function<void()> frontendLookupProbe;
 // PRODUCTION_FRONTEND_CALL
 
+/* Host model of the framework output thread. A real outputStart() takes the
+ * shared command gate on its own output thread; setLinkStatus() away from an
+ * active link calls stopOutputThread(), which blocks the caller until an
+ * in-flight outputStart() has finished (IOEthernetInterface semantics). The
+ * previous stub returned immediately and never exercised that wait. */
+static std::mutex outputThreadMutex;
+static std::condition_variable outputThreadCv;
+static bool outputStartInFlight = false;
+static int outputStartsFinished = 0, outputThreadStops = 0;
+
 
 using thread_call_param_t = void *;
 struct ThreadCall { void (*fn)(void *, void *); void *arg; };
@@ -566,7 +577,6 @@ public:
     HostBase() { assert(frontendLifecycle.init());  }
     virtual ~HostBase() { while (refs.load() != 1) std::this_thread::yield(); if (stopThreadCall) thread_call_free(stopThreadCall); frontendLifecycle.free(); }
     void stop(IOService *) {}
-    std::function<void()> beforeLinkChange;
     void detachInterface(NetInterface *, bool) {}
     void freePacket(mbuf *m) { delete m; }
     IOReturn enable(IONetworkInterface *) { ++baseEnables; return kIOReturnSuccess; }
@@ -579,8 +589,19 @@ public:
         if (beforeLinkChange) beforeLinkChange();
         ++linkStatusCalls;
         lastLinkStatus = status;
+        if (!(status & kIONetworkLinkActive) &&
+            !(status & kIONetworkLinkNoNetworkChange)) {
+            // stopOutputThread(): the framework blocks this caller until the
+            // output thread finishes an in-flight outputStart(). The wait is
+            // a no-op unless a start is actually in flight.
+            std::unique_lock<std::mutex> lock(outputThreadMutex);
+            ++outputThreadStops;
+            outputThreadCv.wait(lock, [] { return !outputStartInFlight; });
+            if (afterLinkChange) afterLinkChange();
+        }
         return true;
     }
+    std::function<void()> beforeLinkChange, afterLinkChange;
 };
 #define super HostBase
 

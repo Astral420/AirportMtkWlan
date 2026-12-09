@@ -29,7 +29,7 @@ def build(source, here, output, variant, defines):
 
     hal_static = (
         "mwx_iface_claim_gated", "mwx_iface_change_gated", "mwx_iface_owned", "mwx_iface_release_gated", "mwx_iface_finish_gated", "mwx_mac_address_valid",
-        "mwx_mac_reserve_gated", "mwx_mac_finish_gated", "mwx_mac_start_gated",
+        "mwx_mac_reserve_gated", "mwx_mac_finish_gated", "mwx_mac_release_gated", "mwx_mac_reconcile_finish", "mwx_mac_start_gated",
         "mwx_intr_pending", "mwx_intr", "mwx_intr_timeout", "mwx_intr_arm",
         "mwx_start", "mwx_stop_prepare_gated", "mwx_stop_begin", "mwx_stop_finish", "mwx_stop",
         "mwx_reset_admit_gated", "mwx_reset_request_submit", "mwx_request_fullreset", "mwx_syspm_collect_gated",
@@ -51,6 +51,7 @@ def build(source, here, output, variant, defines):
         extract(r"^struct mwx_mac_request \{.*?^\};", hal),
         extract(r"^struct mwx_reset_request \{.*?^\};", hal),
         extract(r"^struct mwx_mac_finish \{.*?^\};", hal),
+        extract(r"^struct mwx_mac_reconcile \{.*?^\};", hal),
         host,
         (here / "iface-mac-hardware.hpp").read_text(),
         extract(r"^int\nmwx_preinit\(.*?^\}", hal),
