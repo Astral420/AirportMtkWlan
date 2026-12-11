@@ -127,6 +127,11 @@ public:
     static IOReturn setLinkStateGated(OSObject *target, void *arg0, void *arg1, void *arg2, void *arg3);
     void setEAPOLTransport(bool enabled);
     static IOReturn setEAPOLTransportGated(OSObject *target, void *arg0, void *, void *, void *);
+    /* MAC-change reconciliation (see mwx_mac_stop_ops): drain output, then reconcile link. */
+    static IOReturn macDrain(void *context);
+    static IOReturn macReconcile(void *context, struct mwx_reconcile_state *state);
+    static IOReturn macLatchGated(OSObject *target, void *arg0, void *, void *, void *);
+    static IOReturn macPublishGated(OSObject *target, void *arg0, void *, void *, void *);
     bool countryCodeAnnounceNeeded();
     void publishSystemPowerStats(MtkMwx *hal);
     

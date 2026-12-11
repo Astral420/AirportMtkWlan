@@ -29,6 +29,7 @@ def build(source, here, output, variant, defines):
 
     hal_static = (
         "mwx_iface_claim_gated", "mwx_iface_change_gated", "mwx_iface_owned", "mwx_iface_release_gated", "mwx_iface_finish_gated", "mwx_mac_address_valid",
+        "mwx_mac_drain_free", "mwx_mac_drain_complete_gated", "mwx_mac_drain_arm", "mwx_mac_drain_advance", "mwx_mac_drain_fire", "mwx_mac_drain_alloc",
         "mwx_mac_reserve_gated", "mwx_mac_finish_gated", "mwx_mac_release_gated", "mwx_mac_reconcile_finish", "mwx_mac_start_gated",
         "mwx_intr_pending", "mwx_intr", "mwx_intr_timeout", "mwx_intr_arm",
         "mwx_start", "mwx_stop_prepare_gated", "mwx_stop_begin", "mwx_stop_finish", "mwx_stop",
@@ -40,24 +41,27 @@ def build(source, here, output, variant, defines):
     )
     airport_member = (
         "setHardwareAddress", "enable", "disable", "enableAdapter",
-        "disableAdapter",
+        "disableAdapter", "macDrain", "macReconcile", "macLatchGated", "macPublishGated",
     )
-    simple_member = ("setHardwareAddress", "enable", "disable")
+    simple_member = ("setHardwareAddress", "enable", "disable", "macDrain", "macReconcile")
 
     code.write_text("\n".join((
-        "#include <cstdint>", "using IOReturn = int;", "#define IEEE80211_ADDR_LEN 6",
+        "#include <cstdint>", "using IOReturn = int;", "#define IEEE80211_ADDR_LEN 6", "struct OSObject;", "struct mwx_mac_drain;", "using thread_call_param_t = void *;",
+        extract(r"^enum \{ MWX_PUB_NONE.*?^enum mwx_mac_step \{[^}]*\};", header),
         extract(r"^struct mwx_stop_ctx \{.*?^\};", hal),
         extract(r"^struct mwx_iface_change \{.*?^\};", hal),
         extract(r"^struct mwx_mac_request \{.*?^\};", hal),
+        extract(r"^#define MWX_MAC_DRAIN_BACKOFF_MS.*?\n#define MWX_MAC_DRAIN_BACKOFF_MAX_MS.*?\n", hal),
         extract(r"^struct mwx_reset_request \{.*?^\};", hal),
         extract(r"^struct mwx_mac_finish \{.*?^\};", hal),
         extract(r"^struct mwx_mac_reconcile \{.*?^\};", hal),
         host,
+        extract(r"^struct mwx_mac_drain \{.*?^\};", hal),
         (here / "iface-mac-hardware.hpp").read_text(),
         extract(r"^int\nmwx_preinit\(.*?^\}", hal),
         extract(r"^int\nmwx_init\(.*?^\}", hal).replace("rv = mwx_init_hw(ifp);", "++inits; rv = mwx_init_hw(ifp);").replace("return mwx_init_hw(ifp);", "++inits; return mwx_init_hw(ifp);"),
         extract(r"^int\nmwx_init_hw\(.*?^\}", hal),
-        *(extract(rf"^(?:static )?(?:int|void|bool|uint32_t|IOReturn)\n{name}\([^;{{]+^\{{.*?^\}}", hal)
+        *(extract(rf"^(?:static )?(?:int|void|bool|uint32_t|IOReturn|struct mwx_mac_drain \*)\n{name}\([^;{{]+^\{{.*?^\}}", hal)
           for name in hal_static),
         extract(r"^void\nmwx_reset\(.*?^\}", hal),
         extract(r"^struct mwx_sync_work \{.*?^\};", hal),
@@ -114,8 +118,8 @@ def main():
     output.mkdir()
     status = 0
     for variant, defines in (
-        ("wcl", ["-DAIRPORT_WCL=1"]),
-        ("plain", []),
+        ("wcl", ["-DAIRPORT_WCL=1", "-D__PRIVATE_SPI__=1"]),
+        ("plain", ["-D__PRIVATE_SPI__=1"]),
     ):
         status |= build(args.source, here, output, variant, defines)
     return status

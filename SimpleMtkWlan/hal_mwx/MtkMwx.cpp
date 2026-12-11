@@ -28,6 +28,7 @@
  * OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.
  */
 
+#include <kern/thread_call.h>
 #include <HAL/MtkPerf.hpp>
 #include "MtkMwx.hpp"
 #include <IOKit/IODeviceTreeSupport.h>
@@ -555,6 +556,8 @@ enum {
 	MWX_SYSPM_REQUEST_DONE,
 };
 
+struct mwx_mac_drain;
+
 struct mwx_softc {
 	struct device		sc_dev;
 	struct ieee80211com	sc_ic;
@@ -688,8 +691,7 @@ struct mwx_softc {
 	uint32_t		sc_iface_change_seq; /* token generator, protected by the gate */
 	bool sc_mac_active, sc_mac_replay, sc_mac_restoring;
     bool sc_mac_transition, sc_mac_finish_pending, sc_mac_cleanup_repair;
-    void (*sc_mac_stopped)(void *);
-    void *sc_mac_context;
+    struct mwx_mac_drain *sc_mac_drain_owner; /* pre-reserved deferred owner of the staged reconcile, or NULL */
     bool sc_mac_finish_commit, sc_mac_finish_repair;
 	bool sc_mac_repair; /* OS publication must reconcile before output reopens */
 	bool sc_output_blocked;
@@ -10494,14 +10496,181 @@ mwx_mac_address_valid(const uint8_t *address, uint32_t length)
 	return bits != 0;
 }
 
+/* Deferred owner of a MAC change's frontend reconciliation. It is reserved
+ * before admission (so allocation failure never leaves a token held), parked
+ * in sc_mac_drain_owner while the reservation lives, and records the next
+ * operation owed. A failed step re-arms a delayed thread call that resumes at
+ * the recorded step; the token and exclusion stay held until the required
+ * reconciliation succeeded and the completion action has run. */
+#define MWX_MAC_DRAIN_BACKOFF_MS	100
+#define MWX_MAC_DRAIN_BACKOFF_MAX_MS	2000
+
+struct mwx_mac_drain {
+	thread_call_t call;
+	MtkMwx *hal;
+	struct mwx_softc *sc;
+	IOCommandGate *gate;
+	OSObject *frontend;
+	struct mwx_mac_stop_ops ops;
+	uint32_t token;
+	uint32_t backoff_ms;
+	uint8_t step;			/* next operation owed */
+	bool completion_observed;	/* written only by the completion action */
+	struct mwx_reconcile_state rstate;
+};
+
+static void
+mwx_mac_drain_free(struct mwx_mac_drain *owner)
+{
+	MtkMwx *hal = owner->hal;
+	IOCommandGate *gate = owner->gate;
+	OSObject *frontend = owner->frontend;
+
+	/* Only a never-armed or running-and-not-re-armed owner is disposed. XNU
+	 * refuses (FALSE) only for a queued or reschedule-marked call, and defers
+	 * the free of an executing call until its invocation finishes, so freeing
+	 * from the owner's own callback is supported. */
+	(void)thread_call_free(owner->call);
+	IOFree(owner, sizeof(*owner));
+	if (frontend)
+		frontend->release();
+	gate->release();
+	hal->release();
+}
+
+/* Gate-held completion. completion_observed is set only once this owner is
+ * unlinked and its token released, or the slot is seen to belong to someone
+ * else; pre-entry dispatch failures of any code leave it false. */
+static IOReturn
+mwx_mac_drain_complete_gated(OSObject *, void *arg, void *arg1, void *, void *)
+{
+	struct mwx_softc *sc = (struct mwx_softc *)arg;
+	struct mwx_mac_drain *owner = (struct mwx_mac_drain *)arg1;
+
+	if (sc->sc_mac_drain_owner != owner) {
+		owner->completion_observed = true;
+		return kIOReturnNotReady;
+	}
+	if (!mwx_iface_owned(sc, owner->token)) {
+		sc->sc_mac_drain_owner = NULL;
+		owner->completion_observed = true;
+		MWX_LOG("MAC drain: token 0x%08x lost while owner armed\n", owner->token);
+		return kIOReturnNotReady;
+	}
+	sc->sc_mac_drain_owner = NULL;
+	IOReturn status = mwx_iface_release_gated(NULL, sc, &owner->token, NULL, NULL);
+	if (status != kIOReturnSuccess) {
+		/* Unreachable at 13e9530 (release fails only on a token mismatch,
+		 * excluded above under this same gate hold). Kept so the invariant
+		 * survives a future failure condition. */
+		sc->sc_mac_drain_owner = owner;
+		return status;
+	}
+	owner->completion_observed = true;
+	return kIOReturnSuccess;
+}
+
+static void
+mwx_mac_drain_arm(struct mwx_mac_drain *owner)
+{
+	uint64_t deadline;
+
+	clock_interval_to_deadline(owner->backoff_ms, kMillisecondScale, &deadline);
+	if (owner->backoff_ms < MWX_MAC_DRAIN_BACKOFF_MAX_MS) {
+		owner->backoff_ms *= 2;
+		if (owner->backoff_ms > MWX_MAC_DRAIN_BACKOFF_MAX_MS)
+			owner->backoff_ms = MWX_MAC_DRAIN_BACKOFF_MAX_MS;
+	}
+	/* Only one arm is ever outstanding: the transferring thread arms before
+	 * any fire exists, and a fire re-arms only from its own callback, where
+	 * ONCE defers the re-enqueue until the callback has returned. */
+	thread_call_enter_delayed(owner->call, deadline);
+}
+
+/* One routine for the transferring thread (owner unarmed) and the fire. The
+ * caller-visible result is the failing operation's actual status, or the
+ * completion status; progress lives in owner->step, never in the status. All
+ * owner state is written before arming, and the owner is not touched after. */
+static IOReturn
+mwx_mac_drain_advance(struct mwx_mac_drain *owner)
+{
+	IOReturn status;
+
+	switch (owner->step) {
+	case MWX_STEP_DRAIN:
+		status = owner->ops.drain(owner->ops.context);
+		if (status != kIOReturnSuccess)
+			goto retry;
+		owner->step = MWX_STEP_RECONCILE;
+		/* FALLTHROUGH */
+	case MWX_STEP_RECONCILE:
+		status = owner->ops.reconcile(owner->ops.context, &owner->rstate);
+		if (status != kIOReturnSuccess)
+			goto retry;
+		owner->step = MWX_STEP_RELEASE;
+		/* FALLTHROUGH */
+	default:
+		break;
+	}
+	owner->completion_observed = false;
+	status = owner->gate->runAction(mwx_mac_drain_complete_gated, owner->sc, owner);
+	if (owner->completion_observed) {
+		if (status != kIOReturnSuccess && status != kIOReturnNotReady)
+			MWX_LOG("MAC drain completion 0x%08x\n", status);
+		mwx_mac_drain_free(owner);
+		return status;
+	}
+retry:
+	mwx_mac_drain_arm(owner);
+	return status;
+}
+
+static void
+mwx_mac_drain_fire(thread_call_param_t param0, thread_call_param_t)
+{
+	(void)mwx_mac_drain_advance((struct mwx_mac_drain *)param0);
+}
+
+static struct mwx_mac_drain *
+mwx_mac_drain_alloc(MtkMwx *hal, struct mwx_softc *sc, IOCommandGate *gate,
+    const struct mwx_mac_stop_ops *ops)
+{
+	struct mwx_mac_drain *owner =
+	    (struct mwx_mac_drain *)IOMalloc(sizeof(struct mwx_mac_drain));
+
+	if (!owner)
+		return NULL;
+	bzero(owner, sizeof(*owner));
+	/* ONCE: a re-arm made while the call is executing is held until the callback
+	 * returns, so invocations never overlap. KERNEL priority is a parallel group,
+	 * which tolerates the drain step blocking in the output-thread shutdown. */
+	owner->call = thread_call_allocate_with_options(mwx_mac_drain_fire, owner,
+	    THREAD_CALL_PRIORITY_KERNEL, THREAD_CALL_OPTIONS_ONCE);
+	if (!owner->call) {
+		IOFree(owner, sizeof(*owner));
+		return NULL;
+	}
+	owner->hal = hal;
+	owner->sc = sc;
+	owner->gate = gate;
+	owner->ops = *ops;
+	owner->frontend = ops->frontend;
+	owner->backoff_ms = MWX_MAC_DRAIN_BACKOFF_MS;
+	owner->step = MWX_STEP_DRAIN;
+	hal->retain();
+	gate->retain();
+	if (owner->frontend)
+		owner->frontend->retain();
+	return owner;
+}
+
 struct mwx_mac_request {
 	const uint8_t *address;
 	uint32_t length;
 	uint32_t token;
 	uint8_t previous[IEEE80211_ADDR_LEN];
 	bool was_running, replay;
-	void (*stopped)(void *);
-	void *context;
+	struct mwx_mac_drain *owner;
 };
 
 static IOReturn
@@ -10531,13 +10700,14 @@ mwx_mac_reserve_gated(OSObject *, void *arg, void *arg1, void *, void *)
 	IEEE80211_ADDR_COPY(sc->sc_mac_previous, ic->ic_myaddr);
 	IEEE80211_ADDR_COPY(sc->sc_mac_requested, request->address);
 	sc->sc_mac_active = true;
-	sc->sc_mac_stopped = request->stopped;
-	sc->sc_mac_context = request->context;
+	sc->sc_mac_drain_owner = request->owner;
     sc->sc_mac_transition = sc->sc_mac_finish_pending = sc->sc_mac_cleanup_repair = false;
 	sc->sc_mac_restoring = false;
 	sc->sc_mac_replay = request->replay;
 	/* Replay publication owns a token too; it never restarts firmware. */
 	request->token = mwx_iface_claim_gated(sc);
+	if (request->owner)
+		request->owner->token = request->token;
 	sc->sc_output_blocked = true;
 	return kIOReturnSuccess;
 }
@@ -10554,9 +10724,8 @@ struct mwx_mac_finish {
  * shared IRQ/output gate is open again. The reservation token and ordinary
  * output admission stay held until this reconciliation completes. */
 struct mwx_mac_reconcile {
-	uint32_t token;
-	void (*stopped)(void *);
-	void *context;
+	struct mwx_mac_drain *owner;	/* the pre-reserved owner, or NULL */
+	bool staged;			/* true: linked and armed by the finisher; false: unlinked, finisher frees */
 };
 
 static IOReturn
@@ -10592,12 +10761,17 @@ mwx_mac_finish_gated(OSObject *, void *arg, void *arg1, void *arg2, void *)
     // thread, whose in-flight outputStart() needs the same gate to finish.
     // The caller (or the late sync worker) runs it off the gate and only
     // then releases the token and reopens ordinary output admission.
-    if (!running && (sc->sc_mac_transition || finish->repair) && sc->sc_mac_stopped) {
-        reconcile->stopped = sc->sc_mac_stopped;
-        reconcile->context = sc->sc_mac_context;
+    struct mwx_mac_drain *owner = sc->sc_mac_drain_owner;
+    if (owner) {
+        if (!running && (sc->sc_mac_transition || finish->repair)) {
+            reconcile->owner = owner;       // staged: stays linked, token held until completion
+            reconcile->staged = true;
+        } else {
+            sc->sc_mac_drain_owner = NULL;  // unstaged: unlink here, never-armed owner freed off-gate
+            reconcile->owner = owner;
+            reconcile->staged = false;
+        }
     }
-    sc->sc_mac_stopped = nullptr;
-    sc->sc_mac_context = nullptr;
 #ifdef AIRPORT_WCL
     if (sc->sc_mac_transition && sc->sc_ic.ic_event_handler)
         sc->sc_ic.ic_event_handler(&sc->sc_ic,
@@ -10608,9 +10782,8 @@ mwx_mac_finish_gated(OSObject *, void *arg, void *arg1, void *arg2, void *)
 #endif
 	sc->sc_mac_active = false;
 	sc->sc_mac_replay = false;
-    if (!reconcile->stopped)
+    if (!reconcile->staged)
         return mwx_iface_release_gated(NULL, sc, &finish->token, NULL, NULL);
-    reconcile->token = finish->token;
     return kIOReturnSuccess;
 }
 
@@ -10630,15 +10803,23 @@ mwx_mac_release_gated(OSObject *, void *arg, void *arg1, void *, void *)
  * sync worker thread, never on the IRQ event thread: the stopped callback
  * blocks in the output-thread shutdown while the token stays held. */
 static IOReturn
-mwx_mac_reconcile_finish(struct mwx_softc *sc, struct mwx_mac_reconcile *reconcile)
+mwx_mac_reconcile_finish(struct mwx_softc *, struct mwx_mac_reconcile *reconcile)
 {
-	pci_intr_handle_t ih = (pci_intr_handle_t)sc->sc_ih;
+	struct mwx_mac_drain *owner = reconcile->owner;
 
-	if (!reconcile->stopped)
+	if (!owner)
 		return kIOReturnSuccess;
-	reconcile->stopped(reconcile->context);
-	return ih->workloop->runAction(mwx_mac_release_gated, ih, sc,
-	    &reconcile->token);
+	reconcile->owner = NULL;
+	if (!reconcile->staged) {
+		/* Already unlinked and released under the finish gate. */
+		mwx_mac_drain_free(owner);
+		return kIOReturnSuccess;
+	}
+	/* The first attempt runs here, off the shared gate, on the synchronous
+	 * caller or the late sync worker. A failed step arms the owner, which
+	 * keeps the token and the frontend until recovery completes; the failing
+	 * operation's actual status is returned to this caller. */
+	return mwx_mac_drain_advance(owner);
 }
 
 static IOReturn
@@ -10956,7 +11137,7 @@ MtkMwx::disable(IONetworkInterface *interface)
 IOReturn
 MtkMwx::reserveMacChange(const uint8_t *address, uint32_t addrBytes,
     uint32_t *token, uint8_t *previous, bool *wasRunning, bool *replay,
-    void (*stopped)(void *), void *context)
+    const struct mwx_mac_stop_ops *ops)
 {
 	if (token == NULL)
 		return kIOReturnBadArgument;
@@ -10970,10 +11151,21 @@ MtkMwx::reserveMacChange(const uint8_t *address, uint32_t addrBytes,
 	struct mwx_mac_request request = {};
 	request.address = address;
 	request.length = addrBytes;
-	request.stopped = stopped;
-	request.context = context;
+	struct mwx_mac_drain *owner = NULL;
+	if (ops && ops->drain && ops->reconcile) {
+		IOCommandGate *gate = getMainCommandGate();
+		if (!gate)
+			return kIOReturnNotAttached;
+		/* Reserved before admission: failure here holds no token. */
+		owner = mwx_mac_drain_alloc(this, sc, gate, ops);
+		if (!owner)
+			return kIOReturnNoMemory;
+	}
+	request.owner = owner;
 	IOReturn status = ih->workloop->runAction(mwx_mac_reserve_gated, ih, sc,
 	    &request);
+	if (status != kIOReturnSuccess && owner)
+		mwx_mac_drain_free(owner);
 	if (status == kIOReturnSuccess) {
 		*token = request.token;
 		if (previous) IEEE80211_ADDR_COPY(previous, request.previous);

@@ -36,6 +36,15 @@ constexpr IOReturn kIOReturnSuccess = 0, kIOReturnNotAttached = 1;
 constexpr IOReturn kIOReturnIOError = 2, kIOReturnBadArgument = 3;
 constexpr IOReturn kIOReturnNotReady = 4, kIOReturnBusy = 5;
 constexpr IOReturn kIOReturnError = 6, kIOReturnTimeout = 10, kIOReturnNoMemory = 11;
+constexpr IOReturn kIOReturnInternalError = 12;
+enum IO80211LinkState { kIO80211NetworkLinkDown = 1, kIO80211NetworkLinkUp = 2 };
+// Link-publication knobs/counters for the MAC reconcile checks.
+static IOReturn stdPubResult = 0;
+static bool bsdLinkStateResult = true;
+static unsigned stdPubAttempts = 0, stdPubSuccess = 0, bsdDownCalls = 0, flushCalls = 0;
+static bool hostLinkStatusResult = true;
+static int failGateDispatch = 0;          // next N Gate::runAction calls fail before entry
+static bool failThreadCallAlloc = false;
 constexpr uint32_t MWX_FULLRESET_SER = 2;
 constexpr UInt32 kIONetworkLinkValid = 0x1;
 constexpr UInt32 kIONetworkLinkActive = 0x2, kIONetworkLinkNoNetworkChange = 0x4;
@@ -92,6 +101,7 @@ struct ieee80211com {
     uint32_t ic_xflags = 0;
     ifqueue ic_mgtq;
     bool ic_wcl_mac_reconfig = false;
+    uint32_t ic_deauth_reason = 0;
 };
 #define ic_if ic_ac.ac_if
 
@@ -115,7 +125,7 @@ static mbuf *mbuf_nextpkt(mbuf *m) { return m->next; }
 static void mbuf_setnextpkt(mbuf *m, mbuf *n) { m->next = n; }
 constexpr int kIOReturnNoResources = 7, kIOReturnOutputDropped = 8, kIOReturnOutputSuccess = 0;
 #define MIN(a,b) ((a)<(b)?(a):(b))
-struct OSObject {};
+struct OSObject { int objRefs = 0; void retain() { ++objRefs; } void release() { --objRefs; } };
 struct IOService : OSObject {
     std::atomic<int> refs{1};
     void retain() { ++refs; }
@@ -197,7 +207,12 @@ struct WatchdogTimer {
 using IOTimerEventSource = WatchdogTimer;
 
 static std::function<void()> finalPowerCallback;
+static IOReturn outputStopResult = 0;
+static unsigned outputStopCalls = 0, outputFlushes = 0;
 struct NetInterface : IONetworkInterface {
+    IOReturn stopOutputThread() { ++outputStopCalls; return outputStopResult; }   // __PRIVATE_SPI__ drain stop
+    void flushOutputQueue() { ++outputFlushes; }
+    bool setLinkState(IO80211LinkState) { ++bsdDownCalls; return bsdLinkStateResult; }
     void handleWCLEvent(int, void *) {}
     void postMessage(int, void *, int, bool) { if (finalPowerCallback) finalPowerCallback(); }
     void stopWCL() {}
@@ -230,6 +245,7 @@ constexpr int APPLE80211_M_POWER_CHANGED = 1, kPowerStateOn = 1;
 constexpr int APPLE80211_M_COUNTRY_CODE_CHANGED = 2, IEEE80211_EVT_COUNTRY_CODE_UPDATE = 3;
 static void *defaultInterruptHandle();
 
+struct mwx_mac_drain;
 struct mwx_softc {
     ieee80211com sc_ic;
     mwx_softc *sc_st = this;
@@ -248,8 +264,7 @@ struct mwx_softc {
     uint32_t sc_iface_changing = 0, sc_iface_change_seq = 0;
     bool sc_mac_active = false, sc_mac_replay = false, sc_mac_restoring = false;
     bool sc_mac_transition = false, sc_mac_finish_pending = false, sc_mac_cleanup_repair = false;
-    void (*sc_mac_stopped)(void *) = nullptr;
-    void *sc_mac_context = nullptr;
+    struct mwx_mac_drain *sc_mac_drain_owner = nullptr;
     bool sc_mac_finish_commit = false, sc_mac_finish_repair = false;
     bool sc_mac_repair = false, sc_output_blocked = false;
     uint8_t sc_mac_previous[6] = {}, sc_mac_requested[6] = {};
@@ -298,7 +313,8 @@ enum {
 #define XYLog(...) ((void)0)
 #define IOLog(...) ((void)0)
 static void mtk_dbg_publish() {}
-#define OSDynamicCast(type, value) (value)
+template <class T, class V> static T *host_cast(V *v) { return (T *)v; }
+#define OSDynamicCast(type, value) host_cast<type>(value)
 
 static IOReturn mwx_reset_admit_gated(OSObject *, void *, void *, void *, void *);
 static IOReturn mwx_stop_prepare_gated(OSObject *, void *, void *, void *, void *);
@@ -349,7 +365,7 @@ static void *defaultInterruptHandle() { return &interruptHandle; }
 
 static std::condition_variable_any gateEvents;
 static std::map<void *, uint64_t> gateEventCounts;
-int Gate::runAction(Action fn, void *a, void *b) { return (loop ? loop : &workloop)->runAction(fn, owner, a, b); }
+int Gate::runAction(Action fn, void *a, void *b) { if (failGateDispatch > 0) { --failGateDispatch; return kIOReturnNotReady; } return (loop ? loop : &workloop)->runAction(fn, owner, a, b); }
 int Gate::attemptAction(Action fn) {
     auto &target = *(loop ? loop : &workloop);
     std::unique_lock<std::recursive_mutex> lock(target.gate, std::try_to_lock);
@@ -430,7 +446,7 @@ public:
     IOReturn disable(IONetworkInterface *);
     IOReturn reserveMacChange(const uint8_t *address, uint32_t addrBytes,
         uint32_t *token, uint8_t *previous = nullptr, bool *wasRunning = nullptr,
-        bool *replay = nullptr, void (*stopped)(void *) = nullptr, void *context = nullptr);
+        bool *replay = nullptr, const struct mwx_mac_stop_ops *ops = nullptr);
     IOReturn stopInterfaceOwned(uint32_t token);
     IOReturn startInterfaceOwned(uint32_t token, bool restoring = false);
     IOReturn finishMacChange(uint32_t token, bool commit, bool repair = false);
@@ -497,6 +513,8 @@ static inline int if_setlladdr(_ifnet *ifp, const uint8_t *lladdr)
 static unsigned room = 128, txResult, doorbells;
 static unsigned continuations;
 static void timeout_add_msec(int *, uint32_t) { ++continuations; }
+static void ifq_flush(ifqueue *q) { ++flushCalls; for (auto *m : q->queue->packets) delete m; q->queue->packets.clear(); }
+static void mq_purge(ifqueue *q) { ifq_flush(q); }
 static void ifq_clr_oactive(ifqueue *q) { q->oactive = false; }
 static void ifq_set_oactive(ifqueue *q) { q->oactive = true; }
 static bool ifq_is_oactive(ifqueue *q) { return q->oactive; }
@@ -553,14 +571,62 @@ static int outputStartsFinished = 0, outputThreadStops = 0;
 
 
 using thread_call_param_t = void *;
-struct ThreadCall { void (*fn)(void *, void *); void *arg; };
+enum thread_call_priority_t { THREAD_CALL_PRIORITY_HIGH = 0, THREAD_CALL_PRIORITY_KERNEL = 1 };
+enum { THREAD_CALL_OPTIONS_ONCE = 1 };
+// Models XNU thread_call (xnu-7195): with ONCE, a (re-)enqueue while the call executes is held
+// (RESCHEDULE) until the callback returns; thread_call_free refuses a queued or reschedule-marked
+// call and defers the free of an executing one until its invocation finishes.
+struct ThreadCall {
+    void (*fn)(void *, void *); void *arg;
+    std::atomic<bool> pending{false};
+    bool once = false, running = false, reschedule = false, freed = false; uint64_t deadline = 0;
+};
 using thread_call_t = ThreadCall *;
-static thread_call_t thread_call_allocate(void (*fn)(void *, void *), void *arg) { return failAllocations ? nullptr : new ThreadCall{fn, arg}; }
+static std::vector<ThreadCall *> liveThreadCalls;
+static bool failThreadCallAllocOnce = false;
+static thread_call_t thread_call_allocate_with_options(void (*fn)(void *, void *), void *arg,
+                                                       thread_call_priority_t, unsigned options) {
+    if (failAllocations || failThreadCallAlloc) return nullptr;
+    auto *call = new ThreadCall{fn, arg}; call->once = options & THREAD_CALL_OPTIONS_ONCE;
+    liveThreadCalls.push_back(call); return call;
+}
+static thread_call_t thread_call_allocate(void (*fn)(void *, void *), void *arg) {
+    return thread_call_allocate_with_options(fn, arg, THREAD_CALL_PRIORITY_HIGH, 0);
+}
+static bool thread_call_enter_delayed(thread_call_t call, uint64_t deadline) {
+    if (call->once && call->running) { bool was = call->reschedule; call->reschedule = true; call->deadline = deadline; return was; }
+    bool was = call->pending; call->pending = true; call->deadline = deadline; return was;
+}
+static unsigned overlappingInvocations = 0;   // would be non-zero if a ONCE call ran concurrently
+static unsigned pumpThreadCalls(unsigned limit = 64) {
+    unsigned fired = 0;
+    for (bool any = true; any && fired < limit;) {
+        any = false;
+        for (auto *call : std::vector<ThreadCall *>(liveThreadCalls))
+            if (call->pending) {
+                call->pending = false; call->running = true;
+                auto fn = call->fn; auto arg = call->arg;
+                fn(arg, nullptr); ++fired; any = true;
+                call->running = false;                       // memory kept until here even if freed in the callback
+                if (call->reschedule) { call->reschedule = false; call->pending = true; }
+                if (call->freed) delete call;
+                break;
+            }
+    }
+    return fired;
+}
+static bool anyThreadCallPending() { for (auto *c : liveThreadCalls) if (c->pending) return true; return false; }
 static bool thread_call_enter(thread_call_t call) {
     auto fn = call->fn; auto arg = call->arg;
     std::thread([=] { fn(arg, nullptr); }).detach(); return false;
 }
-static bool thread_call_free(thread_call_t call) { delete call; return true; }
+static bool thread_call_free(thread_call_t call) {
+    if (call->pending || call->reschedule) return false;     // XNU: queued or reschedule-marked
+    for (size_t i = 0; i < liveThreadCalls.size(); ++i)
+        if (liveThreadCalls[i] == call) { liveThreadCalls.erase(liveThreadCalls.begin() + i); break; }
+    if (call->running) call->freed = true; else delete call;  // executing: freed when the invocation finishes
+    return true;
+}
 class HostBase : public OSObject {
 public:
     std::atomic<int> refs{1}, resourcesReleased{0};
@@ -599,7 +665,7 @@ public:
             outputThreadCv.wait(lock, [] { return !outputStartInFlight; });
             if (afterLinkChange) afterLinkChange();
         }
-        return true;
+        return hostLinkStatusResult;
     }
     std::function<void()> beforeLinkChange, afterLinkChange;
 };
@@ -607,6 +673,10 @@ public:
 
 class AirportItlwm : public HostBase {
 public:
+    // As in production, the frontend command gate is owned by the frontend.
+    OSObject *gateOwnerSaved;
+    AirportItlwm() : gateOwnerSaved(defaultGate.owner) { defaultGate.owner = this; }
+    ~AirportItlwm() { defaultGate.owner = gateOwnerSaved; }
     void stop(IOService *);
     void stopProvider(IOService *);
     void releaseAll() {
@@ -619,6 +689,14 @@ public:
     NetInterface *fNetIf = nullptr;
     NetInterface *bsdInterface = nullptr;
     WatchdogTimer *watchdogTimer = nullptr;
+    UInt32 currentStatus = kIONetworkLinkValid | kIONetworkLinkActive;
+    bool eapolTransportActive = false;
+    static IOReturn macDrain(void *);
+    static IOReturn macReconcile(void *, struct mwx_reconcile_state *);
+    static IOReturn macLatchGated(OSObject *, void *, void *, void *, void *);
+    static IOReturn macPublishGated(OSObject *, void *, void *, void *, void *);
+    static IOReturn setLinkStateGated(OSObject *, void *, void *, void *, void *)
+    { ++stdPubAttempts; if (stdPubResult == 0) ++stdPubSuccess; return stdPubResult; }
     unsigned watchdogBusyCount = 0;
     bool countryCodeAnnounceNeeded() const { return false; }
     static IOReturn halDebugPollGated(OSObject *, void *, void *, void *, void *);
@@ -657,6 +735,8 @@ public:
     NetInterface *fNetIf = nullptr;
     NetInterface *bsdInterface = nullptr;
     WatchdogTimer *watchdogTimer = nullptr;
+    static IOReturn macDrain(void *);
+    static IOReturn macReconcile(void *, struct mwx_reconcile_state *);
     IOReturn enable(IONetworkInterface *);
     IOReturn disable(IONetworkInterface *);
     IOReturn setHardwareAddress(const IOEthernetAddress *);

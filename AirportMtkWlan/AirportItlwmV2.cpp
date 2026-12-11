@@ -1226,13 +1226,15 @@ IOReturn AirportItlwm::
 setLinkStateGated(OSObject *target, void *arg0, void *arg1, void *arg2, void *arg3)
 {
     AirportItlwm *that = OSDynamicCast(AirportItlwm, target);
+    /* Both link-state setters return bool. Success is kIOReturnSuccess (0);
+     * a bool is never stored in or returned as an IOReturn. */
 #ifdef AIRPORT_WCL
-    that->bsdInterface->setLinkState((IO80211LinkState)(uint64_t)arg0);
+    bool bsdOk = that->bsdInterface->setLinkState((IO80211LinkState)(uint64_t)arg0);
     static_cast<AirportItlwmSkywalkInterface *>(that->fNetIf)->handleWCLLink(
         (IO80211LinkState)(uint64_t)arg0 == kIO80211NetworkLinkUp);
-    return kIOReturnSuccess;
+    return bsdOk ? kIOReturnSuccess : kIOReturnError;
 #else
-    IOReturn ret = that->fNetIf->setLinkState((IO80211LinkState)(uint64_t)arg0, (unsigned int)(uint64_t)arg1);
+    bool skywalkOk = that->fNetIf->setLinkState((IO80211LinkState)(uint64_t)arg0, (unsigned int)(uint64_t)arg1);
     that->fNetIf->setRunningState((IO80211LinkState)(uint64_t)arg0 == kIO80211NetworkLinkUp);
     that->fNetIf->postMessage(APPLE80211_M_LINK_CHANGED, NULL, 0, false);
     that->fNetIf->postMessage(APPLE80211_M_BSSID_CHANGED, NULL, 0, false);
@@ -1242,8 +1244,10 @@ setLinkStateGated(OSObject *target, void *arg0, void *arg1, void *arg2, void *ar
     } else {
         that->fNetIf->reportLinkStatus(1, 0);
     }
-    that->bsdInterface->setLinkState((IO80211LinkState)(uint64_t)arg0);
-    return ret;
+    /* Both halves run on every entry; the BSD flags converge even when the
+     * Skywalk setter fails. */
+    bool bsdOk = that->bsdInterface->setLinkState((IO80211LinkState)(uint64_t)arg0);
+    return (skywalkOk && bsdOk) ? kIOReturnSuccess : kIOReturnError;
 #endif
 }
 
@@ -1289,6 +1293,87 @@ IOReturn AirportItlwm::setEAPOLTransportGated(
     }
     XYLog("AirportMtkWlan-wcl: EAPOL transport=%d state=%d\n",
           enabled, ic ? ic->ic_state : -1);
+    return kIOReturnSuccess;
+}
+
+IOReturn AirportItlwm::macDrain(void *context)
+{
+    auto *self = static_cast<AirportItlwm *>(context);
+    self->stopAdapterWatchdog();                       // idempotent
+#ifdef __PRIVATE_SPI__
+    /* Off the gate, authoritative: Success only when the output thread is stopped. */
+    return self->bsdInterface->stopOutputThread();
+#else
+    return kIOReturnSuccess;
+#endif
+}
+
+IOReturn AirportItlwm::macLatchGated(OSObject *target, void *arg0, void *, void *, void *)
+{
+    auto *self = OSDynamicCast(AirportItlwm, target);
+    auto *state = static_cast<struct mwx_reconcile_state *>(arg0);
+    if (!self || !state)
+        return kIOReturnNotReady;
+    /* The publication obligation is derived once, before bookkeeping changes
+     * currentStatus, and never recomputed on retry. Clearing the EAPOL flag
+     * and latching are one gated step. */
+    state->pub = (self->currentStatus != kIONetworkLinkValid) ? MWX_PUB_STANDARD
+               : self->eapolTransportActive                   ? MWX_PUB_DIRECT
+                                                              : MWX_PUB_NONE;
+    self->eapolTransportActive = false;
+    state->latched = true;
+    return kIOReturnSuccess;
+}
+
+IOReturn AirportItlwm::macPublishGated(OSObject *target, void *arg0, void *, void *, void *)
+{
+    auto *self = OSDynamicCast(AirportItlwm, target);
+    auto *state = static_cast<struct mwx_reconcile_state *>(arg0);
+    if (!self || !state)
+        return kIOReturnNotReady;
+    IOReturn status = kIOReturnSuccess;
+    if (state->pub == MWX_PUB_STANDARD)
+        /* Success only if the Skywalk setter (plain) and the BSD helper both succeeded. */
+        status = setLinkStateGated(self, (void *)kIO80211NetworkLinkDown,
+            (void *)self->fHalService->get80211Controller()->ic_deauth_reason, NULL, NULL);
+    else if (state->pub == MWX_PUB_DIRECT)
+        status = self->bsdInterface->setLinkState(kIO80211NetworkLinkDown)
+            ? kIOReturnSuccess : kIOReturnError;
+    if (status == kIOReturnSuccess)
+        state->pub_done = true;
+    return status;
+}
+
+IOReturn AirportItlwm::macReconcile(void *context, struct mwx_reconcile_state *state)
+{
+    auto *self = static_cast<AirportItlwm *>(context);
+    IOReturn status;
+
+    if (!state->latched) {
+        status = self->getCommandGate()->runAction(macLatchGated, state);
+        if (!state->latched)
+            return status != kIOReturnSuccess ? status : kIOReturnInternalError;
+    }
+    /* Bookkeeping first: the LINK_CHANGED event data derives isLinkDown from
+     * currentStatus, so it must already be "not active" when the down
+     * publication is posted. */
+    if (state->pub == MWX_PUB_STANDARD && !state->status_set) {
+        if (!self->super::setLinkStatus(kIONetworkLinkValid, nullptr, 0, nullptr))
+            return kIOReturnError;
+        self->currentStatus = kIONetworkLinkValid;
+        state->status_set = true;
+    }
+    auto ic = self->fHalService->get80211Controller();
+#ifdef __PRIVATE_SPI__
+    self->bsdInterface->flushOutputQueue();
+#endif
+    ifq_flush(&ic->ic_ac.ac_if.if_snd);
+    mq_purge(&ic->ic_mgtq);
+    if (!state->pub_done) {
+        status = self->getCommandGate()->runAction(macPublishGated, state);
+        if (!state->pub_done)
+            return status != kIOReturnSuccess ? status : kIOReturnInternalError;
+    }
     return kIOReturnSuccess;
 }
 
@@ -1445,12 +1530,9 @@ IOReturn AirportItlwm::setHardwareAddress(const void *addrP, UInt32 addrBytes)
     UInt8 previous[IEEE80211_ADDR_LEN];
     bool wasRunning = false, replay = false;
     uint32_t token = 0;
+    const struct mwx_mac_stop_ops stopOps = { this, macDrain, macReconcile, this };
     IOReturn status = hal->reserveMacChange(address, addrBytes, &token,
-        previous, &wasRunning, &replay, [](void *context) {
-            auto *self = static_cast<AirportItlwm *>(context);
-            self->stopAdapterWatchdog();
-            self->setLinkStatus(kIONetworkLinkValid);
-        }, this);
+        previous, &wasRunning, &replay, &stopOps);
     if (status != kIOReturnSuccess)
         return status;
 #ifdef AIRPORT_WCL

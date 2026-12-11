@@ -24,6 +24,25 @@
 struct mwx_softc;
 struct pci_attach_args;
 
+// Frontend reconciliation after a MAC change owns two ordered operations:
+// drain output, then reconcile link state. Each returns kIOReturnSuccess only
+// when that operation is complete; any other status means it must be retried,
+// and the status is reported as-is, never used to decide what to resume.
+enum { MWX_PUB_NONE, MWX_PUB_STANDARD, MWX_PUB_DIRECT };
+struct mwx_reconcile_state {
+    bool latched;      // written only by the frontend's gated latch step
+    uint8_t pub;       // link-down publication obligation, latched once
+    bool status_set;   // link-status bookkeeping succeeded
+    bool pub_done;     // written only after a successful publication
+};
+struct mwx_mac_stop_ops {
+    void *context;
+    IOReturn (*drain)(void *context);   // watchdog stop + output-thread stop
+    IOReturn (*reconcile)(void *context, struct mwx_reconcile_state *state);
+    OSObject *frontend;   // retained by the deferred owner for its lifetime; may be NULL
+};
+enum mwx_mac_step { MWX_STEP_DRAIN, MWX_STEP_RECONCILE, MWX_STEP_RELEASE };
+
 // This admission/completion state belongs to the controller, not the retiring
 // HAL. Its lock lives from init to free; wait gates remain attached through
 // every stop caller's commandSleep reacquisition.
@@ -142,8 +161,7 @@ public:
     // Every publication, including replay, owns the snapshot until finish.
     IOReturn reserveMacChange(const uint8_t *address, uint32_t addrBytes,
         uint32_t *token, uint8_t *previous = nullptr, bool *wasRunning = nullptr,
-        bool *replay = nullptr, void (*stopped)(void *) = nullptr,
-        void *context = nullptr);
+        bool *replay = nullptr, const struct mwx_mac_stop_ops *ops = nullptr);
     IOReturn stopInterfaceOwned(uint32_t token);
     IOReturn startInterfaceOwned(uint32_t token, bool restoring = false);
     IOReturn finishMacChange(uint32_t token, bool commit, bool repair = false);

@@ -630,6 +630,8 @@ static bool macStoppedStateBeforeRelease(SetMac setMac)
         prepare(sc, hal, IFF_UP | IFF_RUNNING, oldMac);
         Frontend app;
         app.fHalService = &hal; app.fNetIf = app.bsdInterface = &net; app.watchdogTimer = &dog;
+        OSObject *savedGateOwner = defaultGate.owner;
+        defaultGate.owner = &app;   // the production frontend gate is owned by the frontend
         dog.enable();
         unsigned stoppedCallbacks = 0;
         app.beforeLinkChange = [&] {
@@ -668,6 +670,7 @@ static bool macStoppedStateBeforeRelease(SetMac setMac)
         CHECK(setMac(app, thirdMac) == kIOReturnSuccess && eq(sc.sc_ic.ic_myaddr, thirdMac));
         CHECK(hal.enableReal(&net) == kIOReturnSuccess);
         CHECK(sc.sc_ic.ic_if.if_flags & IFF_RUNNING);
+        defaultGate.owner = savedGateOwner;
     }
     return true;
 }
@@ -701,6 +704,8 @@ static bool macRollbackWaitsForOutputStart(SetMac setMac, StartGated startGated)
         prepare(sc, hal, IFF_UP | IFF_RUNNING, oldMac);
         Frontend app;
         app.fHalService = &hal; app.fNetIf = app.bsdInterface = &net; app.watchdogTimer = &dog;
+        OSObject *savedGateOwner = defaultGate.owner;
+        defaultGate.owner = &app;   // the production frontend gate is owned by the frontend
         dog.enable();
         if (workerFinish) {
             // No failure injection: the running change times out in its
@@ -772,6 +777,7 @@ static bool macRollbackWaitsForOutputStart(SetMac setMac, StartGated startGated)
         CHECK(setMac(app, thirdMac) == kIOReturnSuccess && eq(sc.sc_ic.ic_myaddr, thirdMac));
         CHECK(hal.enableReal(&net) == kIOReturnSuccess);
         CHECK(sc.sc_ic.ic_if.if_flags & IFF_RUNNING);
+        defaultGate.owner = savedGateOwner;
     }
     return true;
 }
@@ -875,12 +881,252 @@ static bool completionSetupFailures()
     puts("PASS completion resource setup failures: each allocation/attachment boundary balances shared and distinct workloop references without removing unattached gates");
     return true;
 }
+
+// ---- P2b-2: deferred owner, driven through the real reserve/finish/late-worker paths ----
+static void resetPublication()
+{
+    stdPubResult = 0; bsdLinkStateResult = true; hostLinkStatusResult = true;
+    stdPubAttempts = stdPubSuccess = bsdDownCalls = flushCalls = 0;
+    linkStatusCalls = 0; failGateDispatch = 0; failThreadCallAlloc = false;
+    outputStopResult = 0; outputStopCalls = outputFlushes = 0;
+}
+struct StubOps { unsigned drains = 0, reconciles = 0; IOReturn drainResult = 0, reconcileResult = 0; };
+static IOReturn stubDrain(void *c) { auto *s = static_cast<StubOps *>(c); ++s->drains; return s->drainResult; }
+static IOReturn stubReconcile(void *c, mwx_reconcile_state *) { auto *s = static_cast<StubOps *>(c); ++s->reconciles; return s->reconcileResult; }
+
+struct OwnerRig {
+    mwx_softc sc; MtkMwx hal; NetInterface net; uint32_t token = 0;
+    OwnerRig() { prepare(sc, hal, IFF_UP | IFF_RUNNING, oldMac); resetPublication(); }
+    IOReturn reserve(const mwx_mac_stop_ops &ops)
+    { uint8_t prev[6]; bool wasRunning, replay; return hal.reserveMacChange(newMac, 6, &token, prev, &wasRunning, &replay, &ops); }
+    mwx_mac_drain *owner() { return sc.sc_mac_drain_owner; }
+    bool held() { return sc.sc_iface_changing == token && token != 0 && owner() && anyThreadCallPending(); }
+    bool idle() { return !sc.sc_iface_changing && !sc.sc_mac_drain_owner && liveThreadCalls.empty() && hal.refs.load() == 1; }
+    bool excluded() { uint32_t competing; return hal.reserveMacChange(thirdMac, 6, &competing) == kIOReturnBusy &&
+                                              hal.enableReal(&net) == kIOReturnNotReady && sc.sc_output_blocked; }
+};
+
+static bool ownerRecordsStepAndRetainsToken()
+{
+    OwnerRig r; StubOps stub; OSObject frontend;
+    mwx_mac_stop_ops ops = { &stub, stubDrain, stubReconcile, &frontend };
+    CHECK(r.reserve(ops) == kIOReturnSuccess && r.owner() && r.owner()->token == r.token && frontend.objRefs == 1);
+    stub.drainResult = kIOReturnTimeout;                                   // stage DRAIN
+    CHECK(r.hal.finishMacChange(r.token, false, true) == kIOReturnTimeout); // the actual error reaches the caller
+    CHECK(r.held() && r.excluded() && r.owner()->step == MWX_STEP_DRAIN && stub.drains == 1 && stub.reconciles == 0);
+    CHECK(pumpThreadCalls(1) == 1 && stub.drains == 2 && stub.reconciles == 0 && r.held());
+    stub.drainResult = 0; stub.reconcileResult = kIOReturnTimeout;         // same status, next stage
+    CHECK(pumpThreadCalls(1) == 1 && r.owner()->step == MWX_STEP_RECONCILE && stub.drains == 3 && stub.reconciles == 1);
+    CHECK(pumpThreadCalls(1) == 1 && stub.drains == 3 && stub.reconciles == 2 && r.held() && r.excluded());
+    stub.reconcileResult = 0;
+    CHECK(pumpThreadCalls() == 1);
+    CHECK(stub.drains == 3 && stub.reconciles == 3 && r.idle() && frontend.objRefs == 0);
+    puts("PASS owner keeps the token and exclusion through failed drain and reconcile; the same Timeout at two stages resumes the right operation; no repeated drain");
+    return true;
+}
+
+static bool ownerRetriesCompletionOnly()
+{
+    OwnerRig r; StubOps stub;
+    mwx_mac_stop_ops ops = { &stub, stubDrain, stubReconcile, nullptr };
+    CHECK(r.reserve(ops) == kIOReturnSuccess);
+    failGateDispatch = 1;                                                   // completion misses dispatch before entry
+    CHECK(r.hal.finishMacChange(r.token, false, true) == kIOReturnNotReady); // dispatch error reaches the caller
+    CHECK(r.held() && r.excluded() && r.owner()->step == MWX_STEP_RELEASE && !r.owner()->completion_observed);
+    CHECK(stub.drains == 1 && stub.reconciles == 1);
+    CHECK(pumpThreadCalls() == 1);
+    CHECK(stub.drains == 1 && stub.reconciles == 1 && r.idle());           // completion only: no repeated drain or reconcile
+    puts("PASS HAL completion dispatch miss: owner retained, token held, retry runs completion only and the frontend callback count is unchanged");
+    return true;
+}
+
+static bool ownerUnstagedAndAllocationPaths()
+{
+    {   // Unstaged finish (running commit): owner unlinked under the gate, never-armed owner freed by the caller.
+        OwnerRig r; StubOps stub; OSObject frontend;
+        mwx_mac_stop_ops ops = { &stub, stubDrain, stubReconcile, &frontend };
+        CHECK(r.reserve(ops) == kIOReturnSuccess && r.owner());
+        CHECK(r.hal.finishMacChange(r.token, true, false) == kIOReturnSuccess);
+        CHECK(stub.drains == 0 && stub.reconciles == 0 && r.idle() && frontend.objRefs == 0);
+    }
+    {   // Pre-admission allocation failures hold no token and leave no state.
+        for (int mode = 0; mode < 2; ++mode) {
+            OwnerRig r; StubOps stub; mwx_mac_stop_ops ops = { &stub, stubDrain, stubReconcile, nullptr };
+            if (mode == 0) failAllocations = true; else failThreadCallAlloc = true;
+            CHECK(r.reserve(ops) == kIOReturnNoMemory);
+            failAllocations = false; failThreadCallAlloc = false;
+            CHECK(!r.sc.sc_iface_changing && !r.sc.sc_mac_active && r.idle());
+        }
+    }
+    {   // A rejected reservation frees its pre-reserved owner.
+        OwnerRig r; StubOps stub; OSObject frontend;
+        mwx_mac_stop_ops ops = { &stub, stubDrain, stubReconcile, &frontend };
+        CHECK(r.reserve(ops) == kIOReturnSuccess);
+        uint32_t competing; uint8_t prev[6]; bool wr, rp;
+        CHECK(r.hal.reserveMacChange(thirdMac, 6, &competing, prev, &wr, &rp, &ops) == kIOReturnBusy);
+        CHECK(liveThreadCalls.size() == 1 && frontend.objRefs == 1);
+        CHECK(r.hal.finishMacChange(r.token, true, false) == kIOReturnSuccess && r.idle() && frontend.objRefs == 0);
+    }
+    {   // Stale owner storage while a successor holds the slot: completion observes a foreign slot,
+        // permits disposal, and leaves the successor's owner pointer and token untouched.
+        OwnerRig r; StubOps stub; mwx_mac_stop_ops ops = { &stub, stubDrain, stubReconcile, nullptr };
+        CHECK(r.reserve(ops) == kIOReturnSuccess);
+        mwx_mac_drain *successor = r.owner();
+        mwx_mac_drain *stale = mwx_mac_drain_alloc(&r.hal, &r.sc, &defaultGate, &ops);
+        CHECK(stale != nullptr);
+        stale->step = MWX_STEP_RELEASE; stale->token = r.token - 1;
+        CHECK(mwx_mac_drain_advance(stale) == kIOReturnNotReady);
+        CHECK(r.owner() == successor && r.sc.sc_iface_changing == r.token && liveThreadCalls.size() == 1);
+        CHECK(stub.drains == 0 && stub.reconciles == 0);
+        CHECK(r.hal.finishMacChange(r.token, true, false) == kIOReturnSuccess && r.idle());
+    }
+    puts("PASS owner paths: unstaged free, pre-admission allocation failures, rejected reservation frees owner, stale owner observes foreign slot");
+    return true;
+}
+
+struct AirportOwnerRig : OwnerRig {
+    WatchdogTimer dog; AirportItlwm app; OSObject *savedOwner;
+    AirportOwnerRig() {
+        app.fHalService = &hal; app.fNetIf = app.bsdInterface = &net; app.watchdogTimer = &dog;
+        savedOwner = defaultGate.owner; defaultGate.owner = &app; dog.enable();
+    }
+    ~AirportOwnerRig() { defaultGate.owner = savedOwner; }
+    IOReturn begin() {
+        mwx_mac_stop_ops ops = { &app, AirportItlwm::macDrain, AirportItlwm::macReconcile, &app };
+        if (reserve(ops) != kIOReturnSuccess) return kIOReturnError;
+        return hal.finishMacChange(token, false, true);
+    }
+};
+
+static bool airportPublicationFailuresEndToEnd()
+{
+    {   // Decisive: different status, EAPOL inactive, first standard publication fails.
+        AirportOwnerRig r; stdPubResult = kIOReturnError;
+        CHECK(r.begin() == kIOReturnError);                                // publication error reaches the caller
+        CHECK(r.held() && r.excluded());
+        auto *o = r.owner();
+        CHECK(o->step == MWX_STEP_RECONCILE && o->rstate.pub == MWX_PUB_STANDARD && o->rstate.status_set && !o->rstate.pub_done);
+        CHECK(r.app.currentStatus == kIONetworkLinkValid && stdPubAttempts == 1 && r.dog.cancels == 1 && linkStatusCalls == 1);
+        stdPubResult = 0;
+        CHECK(pumpThreadCalls() == 1);
+        CHECK(stdPubAttempts == 2 && stdPubSuccess == 1 && r.dog.cancels == 1 && linkStatusCalls == 1);
+        CHECK(r.idle() && r.app.objRefs == 0);
+    }
+    {   // The same Timeout at the publication stage resumes reconcile, not drain.
+        AirportOwnerRig r; stdPubResult = kIOReturnTimeout;
+        CHECK(r.begin() == kIOReturnTimeout && r.owner()->step == MWX_STEP_RECONCILE);
+        stdPubResult = 0;
+        CHECK(pumpThreadCalls() == 1 && r.dog.cancels == 1 && stdPubSuccess == 1 && r.idle());
+    }
+    {   // Bookkeeping failure: nothing published, obligation intact, retried before publishing.
+        AirportOwnerRig r; hostLinkStatusResult = false;
+        CHECK(r.begin() == kIOReturnError && !r.owner()->rstate.status_set && stdPubAttempts == 0);
+        CHECK(r.app.currentStatus != kIONetworkLinkValid && r.held());
+        hostLinkStatusResult = true;
+        CHECK(pumpThreadCalls() == 1 && linkStatusCalls == 2 && stdPubAttempts == 1 && r.dog.cancels == 1 && r.idle());
+    }
+    {   // Same status with EAPOL activity: a latch dispatch miss loses nothing; one direct publication succeeds.
+        AirportOwnerRig r; r.app.currentStatus = kIONetworkLinkValid; r.app.eapolTransportActive = true;
+        defaultGate.owner = nullptr;
+        CHECK(r.begin() != kIOReturnSuccess && !r.owner()->rstate.latched && r.app.eapolTransportActive);
+        defaultGate.owner = &r.app; bsdLinkStateResult = false;            // first direct publication fails
+        CHECK(pumpThreadCalls(1) == 1 && r.owner()->rstate.pub == MWX_PUB_DIRECT && !r.app.eapolTransportActive && !r.owner()->rstate.pub_done);
+        bsdLinkStateResult = true;
+        CHECK(pumpThreadCalls() == 1 && bsdDownCalls == 2 && stdPubAttempts == 0 && r.dog.cancels == 1 && r.idle());
+    }
+    {   // Same status, no EAPOL activity: nothing to publish; completes on the first attempt.
+        AirportOwnerRig r; r.app.currentStatus = kIONetworkLinkValid;
+        CHECK(r.begin() == kIOReturnSuccess && stdPubAttempts == 0 && bsdDownCalls == 0 && linkStatusCalls == 0 && r.idle());
+    }
+    puts("PASS Airport end-to-end: latched publication survives failures with the token held, one drain, honest results, completion after the successful publication");
+    return true;
+}
+
+static bool simpleBookkeepingFailureEndToEnd()
+{
+    OwnerRig r; WatchdogTimer dog; SimpleMtkWlan app;
+    app.fHalService = &r.hal; app.fNetIf = app.bsdInterface = &r.net; app.watchdogTimer = &dog; dog.enable();
+    mwx_mac_stop_ops ops = { &app, SimpleMtkWlan::macDrain, SimpleMtkWlan::macReconcile, &app };
+    CHECK(r.reserve(ops) == kIOReturnSuccess);
+    hostLinkStatusResult = false;
+    CHECK(r.hal.finishMacChange(r.token, false, true) == kIOReturnError && r.held() && r.excluded());
+    CHECK(dog.cancels == 1 && linkStatusCalls == 1);
+    hostLinkStatusResult = true;
+    CHECK(pumpThreadCalls() == 1 && dog.cancels == 1 && linkStatusCalls == 2 && r.idle());
+    puts("PASS Simple end-to-end: failed bookkeeping keeps the token and is retried without a second drain");
+    return true;
+}
+
+
+// The authoritative output stop (compiled under __PRIVATE_SPI__): a failed stop blocks any
+// reconciliation, a later stage failing with the same numeric status never repeats a stop
+// that succeeded.
+static bool outputStopSpiDrainAndStages()
+{
+    {
+        AirportOwnerRig r; outputStopResult = kIOReturnTimeout;
+        CHECK(r.begin() == kIOReturnTimeout && r.owner()->step == MWX_STEP_DRAIN);
+        CHECK(outputStopCalls == 1 && linkStatusCalls == 0 && stdPubAttempts == 0 && outputFlushes == 0);
+        CHECK(r.held() && r.excluded());
+        outputStopResult = 0; stdPubResult = kIOReturnTimeout;          // output drains; publication then times out
+        CHECK(pumpThreadCalls(1) == 1 && r.owner()->step == MWX_STEP_RECONCILE && outputStopCalls == 2);
+        stdPubResult = 0;
+        CHECK(pumpThreadCalls() == 1);
+        CHECK(outputStopCalls == 2 && outputFlushes == 2 && r.dog.cancels == 2 && r.idle());
+    }
+    {
+        OwnerRig r; WatchdogTimer dog; SimpleMtkWlan app;
+        app.fHalService = &r.hal; app.fNetIf = app.bsdInterface = &r.net; app.watchdogTimer = &dog; dog.enable();
+        mwx_mac_stop_ops ops = { &app, SimpleMtkWlan::macDrain, SimpleMtkWlan::macReconcile, &app };
+        CHECK(r.reserve(ops) == kIOReturnSuccess);
+        outputStopResult = kIOReturnTimeout;
+        CHECK(r.hal.finishMacChange(r.token, false, true) == kIOReturnTimeout && outputStopCalls == 1 && linkStatusCalls == 0);
+        outputStopResult = 0;
+        CHECK(pumpThreadCalls() == 1 && outputStopCalls == 2 && linkStatusCalls == 1 && r.idle());
+    }
+    puts("PASS SPI output stop: a failed stop blocks reconciliation and is retried alone; a stop that succeeded is never repeated by later-stage failures");
+    return true;
+}
+
+// The late sync worker owns the finish after the caller's stop times out: a failing
+// reconcile there must also leave the owner armed with the token held.
+static bool lateWorkerFailureHoldsToken()
+{
+    mwx_softc sc; MtkMwx hal; NetInterface net; WatchdogTimer dog;
+    prepare(sc, hal, IFF_UP | IFF_RUNNING, oldMac); resetPublication();
+    AirportItlwm app; app.fHalService = &hal; app.fNetIf = app.bsdInterface = &net; app.watchdogTimer = &dog;
+    OSObject *savedOwner = defaultGate.owner; defaultGate.owner = &app;
+    dog.enable();
+    blockEntered = unblockWorker = false;
+    waitProbe = [] {
+        std::unique_lock<std::mutex> lock(blockedMutex);
+        blockEntered = true; blockedCv.notify_all();
+        blockedCv.wait(lock, [] { return unblockWorker; });
+    };
+    deadlineMilliseconds = 30;
+    stdPubResult = kIOReturnError;
+    CHECK(app.setHardwareAddress(newMac, 6) == kIOReturnTimeout && sc.sc_iface_changing);
+    { std::lock_guard<std::mutex> lock(blockedMutex); unblockWorker = true; blockedCv.notify_all(); }
+    for (int i = 0; i < 20000 && !anyThreadCallPending(); ++i) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    waitProbe = nullptr; deadlineMilliseconds = 6000;
+    CHECK(anyThreadCallPending() && sc.sc_iface_changing && sc.sc_mac_drain_owner && dog.cancels == 1);
+    CHECK(sc.sc_output_blocked && hal.enableReal(&net) == kIOReturnNotReady);
+    stdPubResult = 0;
+    CHECK(pumpThreadCalls() == 1);
+    while (hal.refs.load() != 1) std::this_thread::yield();
+    CHECK(!sc.sc_iface_changing && !sc.sc_mac_drain_owner && liveThreadCalls.empty());
+    CHECK(dog.cancels == 1 && stdPubAttempts == 2 && stdPubSuccess == 1);
+    defaultGate.owner = savedOwner;
+    puts("PASS late-worker finish: failed reconcile arms the owner, token and exclusion stay held, recovery runs once and releases");
+    return true;
+}
+
 // Synthetic self-stop from the interface worker or caller publication is
 // intentionally not a framework acceptance case. The retained previous model
 // records it separately; no reachable ordinary IOKit chain was established.
 int main()
 {
-    for (auto test : {reservationAndRecovery, safeStopAndProgress, airportTransactions, simpleTransactions, deferredIrqAcrossStop, realOutputAndManagement, frontendStatus, realGatedCallbacks, timeoutAndDrain, queuedDrain, realFrontendStopTransfers, airportStopDrainsWatchdog, enableTimeoutNoStaleReady, macCompletionOwnership, macRestoreFailureAndEvents, frontendMacStoppedStateBeforeRelease, frontendMacRollbackWaitsForOutputStart, publicPowerLease, actualLookupAdmissionRace, completionSetupFailures})
+    for (auto test : {reservationAndRecovery, safeStopAndProgress, airportTransactions, simpleTransactions, deferredIrqAcrossStop, realOutputAndManagement, frontendStatus, realGatedCallbacks, timeoutAndDrain, queuedDrain, realFrontendStopTransfers, airportStopDrainsWatchdog, enableTimeoutNoStaleReady, macCompletionOwnership, macRestoreFailureAndEvents, frontendMacStoppedStateBeforeRelease, frontendMacRollbackWaitsForOutputStart, ownerRecordsStepAndRetainsToken, ownerRetriesCompletionOnly, ownerUnstagedAndAllocationPaths, airportPublicationFailuresEndToEnd, simpleBookkeepingFailureEndToEnd, lateWorkerFailureHoldsToken, outputStopSpiDrainAndStages, publicPowerLease, actualLookupAdmissionRace, completionSetupFailures})
         if (!test()) return 1;
     puts("PASS real init/preinit/owned stop, replay ordering, reset debt, rollback/publication repair and frontend status");
 }

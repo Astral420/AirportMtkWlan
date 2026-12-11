@@ -686,6 +686,40 @@ setLinkStatus(UInt32 status, const IONetworkMedium * activeMedium, UInt64 speed,
     return ret;
 }
 
+IOReturn SimpleMtkWlan::macDrain(void *context)
+{
+    auto *self = static_cast<SimpleMtkWlan *>(context);
+    if (self->watchdogTimer) {
+        self->watchdogTimer->cancelTimeout();
+        self->watchdogTimer->disable();
+    }
+#ifdef __PRIVATE_SPI__
+    if (self->fNetIf)
+        return self->fNetIf->stopOutputThread();   // Success only when stopped
+#endif
+    return kIOReturnSuccess;
+}
+
+IOReturn SimpleMtkWlan::macReconcile(void *context, struct mwx_reconcile_state *state)
+{
+    auto *self = static_cast<SimpleMtkWlan *>(context);
+    if (!state->status_set) {
+        if (!self->super::setLinkStatus(kIONetworkLinkValid, nullptr, 0, nullptr))
+            return kIOReturnError;                 // bookkeeping retried, output not re-stopped
+        state->status_set = true;
+    }
+    if (self->fNetIf) {
+        auto ic = self->fHalService->get80211Controller();
+#ifdef __PRIVATE_SPI__
+        self->fNetIf->flushOutputQueue();
+#endif
+        ifq_flush(&ic->ic_ac.ac_if.if_snd);
+        mq_purge(&ic->ic_mgtq);
+    }
+    state->pub_done = true;                        // no standalone publication for this frontend
+    return kIOReturnSuccess;
+}
+
 IOReturn SimpleMtkWlan::getHardwareAddress(IOEthernetAddress *addrP)
 {
     if (IEEE80211_ADDR_EQ(etheranyaddr, fHalService->get80211Controller()->ic_myaddr)) {
@@ -712,15 +746,9 @@ IOReturn SimpleMtkWlan::setHardwareAddress(const IOEthernetAddress *addrP)
     UInt8 previous[IEEE80211_ADDR_LEN];
     bool wasRunning = false, replay = false;
     uint32_t token = 0;
+    const struct mwx_mac_stop_ops stopOps = { this, macDrain, macReconcile, this };
     IOReturn status = hal->reserveMacChange(addrP->bytes, IEEE80211_ADDR_LEN,
-        &token, previous, &wasRunning, &replay, [](void *context) {
-            auto *self = static_cast<SimpleMtkWlan *>(context);
-            if (self->watchdogTimer) {
-                self->watchdogTimer->cancelTimeout();
-                self->watchdogTimer->disable();
-            }
-            self->setLinkStatus(kIONetworkLinkValid);
-        }, this);
+        &token, previous, &wasRunning, &replay, &stopOps);
     if (status != kIOReturnSuccess)
         return status;
     if (!replay && wasRunning) {

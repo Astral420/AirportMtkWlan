@@ -72,6 +72,9 @@ public:
     virtual IOWorkLoop* getWorkLoop() const override;
     virtual const OSString * newVendorString() const override;
     virtual const OSString * newModelString() const override;
+    /* MAC-change reconciliation (see mwx_mac_stop_ops): drain output, then reconcile link. */
+    static IOReturn macDrain(void *context);
+    static IOReturn macReconcile(void *context, struct mwx_reconcile_state *state);
     virtual bool setLinkStatus(
                                UInt32                  status,
                                const IONetworkMedium * activeMedium = 0,

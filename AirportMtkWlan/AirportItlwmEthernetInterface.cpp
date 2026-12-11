@@ -121,10 +121,16 @@ bpfTap(ifnet_t interface, u_int32_t data_link_type, bpf_tap_mode direction)
 bool AirportItlwmEthernetInterface::
 setLinkState(IO80211LinkState state)
 {
-    if (state == kIO80211NetworkLinkUp) {
-        ifnet_set_flags(getIfnet(), ifnet_flags(getIfnet()) | (IFF_UP | IFF_RUNNING), (IFF_UP | IFF_RUNNING));
-    } else {
-        ifnet_set_flags(getIfnet(), ifnet_flags(getIfnet()) & ~(IFF_UP | IFF_RUNNING), 0);
+    /* ifnet_set_flags(ifp, new_flags, mask) changes only the bits selected by
+     * mask: flags = (flags & ~mask) | (new_flags & mask). The same two bits are
+     * set on link up and cleared on link down. */
+    const u_int32_t linkFlags = IFF_UP | IFF_RUNNING;
+    errno_t err = ifnet_set_flags(getIfnet(),
+        state == kIO80211NetworkLinkUp ? linkFlags : 0, linkFlags);
+    if (err) {
+        XYLog("%s: ifnet_set_flags(link %s) failed: %d\n", __FUNCTION__,
+              state == kIO80211NetworkLinkUp ? "up" : "down", (int)err);
+        return false;
     }
     return true;
 }
