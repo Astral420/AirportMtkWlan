@@ -882,16 +882,17 @@ static bool completionSetupFailures()
     return true;
 }
 
+#ifndef P2B_BASELINE
 // ---- P2b-2: deferred owner, driven through the real reserve/finish/late-worker paths ----
 static void resetPublication()
 {
     stdPubResult = 0; bsdLinkStateResult = true; hostLinkStatusResult = true;
     stdPubAttempts = stdPubSuccess = bsdDownCalls = flushCalls = 0;
     linkStatusCalls = 0; failGateDispatch = 0; failThreadCallAlloc = false;
-    outputStopResult = 0; outputStopCalls = outputFlushes = 0;
+    outputStopResult = 0; outputStopCalls = outputFlushes = 0; linkOrder.clear();
 }
-struct StubOps { unsigned drains = 0, reconciles = 0; IOReturn drainResult = 0, reconcileResult = 0; };
-static IOReturn stubDrain(void *c) { auto *s = static_cast<StubOps *>(c); ++s->drains; return s->drainResult; }
+struct StubOps { unsigned drains = 0, reconciles = 0, failDrains = 0; IOReturn drainResult = 0, reconcileResult = 0; };
+static IOReturn stubDrain(void *c) { auto *s = static_cast<StubOps *>(c); ++s->drains; if (s->failDrains) { --s->failDrains; return kIOReturnTimeout; } return s->drainResult; }
 static IOReturn stubReconcile(void *c, mwx_reconcile_state *) { auto *s = static_cast<StubOps *>(c); ++s->reconciles; return s->reconcileResult; }
 
 struct OwnerRig {
@@ -1058,6 +1059,140 @@ static bool simpleBookkeepingFailureEndToEnd()
 }
 
 
+// Standing from revs 3-4: the fire may complete (release + free) before the submitter resumes.
+static bool ownerFireCompletesBeforeSubmitterResumes()
+{
+    OwnerRig r; StubOps stub; OSObject frontend;
+    mwx_mac_stop_ops ops = { &stub, stubDrain, stubReconcile, &frontend };
+    CHECK(r.reserve(ops) == kIOReturnSuccess);
+    stub.failDrains = 1; fireOnEnter = true;
+    CHECK(r.hal.finishMacChange(r.token, false, true) == kIOReturnTimeout);   // the saved status of the caller's own attempt
+    CHECK(stub.drains == 2 && stub.reconciles == 1);                          // the fire ran attempt 2 to completion first
+    CHECK(r.idle() && frontend.objRefs == 0);                                // ASan: no touch of the freed owner afterwards
+    puts("PASS handoff race: the fire completes and frees the owner before the submitter resumes; the caller returns its saved status without touching the owner");
+    return true;
+}
+
+static bool ownerBackoffProgression()
+{
+    OwnerRig r; StubOps stub; mwx_mac_stop_ops ops = { &stub, stubDrain, stubReconcile, nullptr };
+    CHECK(r.reserve(ops) == kIOReturnSuccess);
+    stub.drainResult = kIOReturnTimeout;
+    CHECK(r.hal.finishMacChange(r.token, false, true) == kIOReturnTimeout);
+    ThreadCall *call = liveThreadCalls.front();
+    const unsigned expectNext[] = { 200, 400, 800, 1000, 1000, 1000 };      // 100 -> x2 -> 1 s cap
+    uint64_t prev = call->deadline;
+    for (unsigned next : expectNext) {
+        CHECK(r.owner() && r.owner()->backoff_ms == next && r.held());
+        CHECK(pumpThreadCalls(1) == 1);
+        CHECK(call->deadline >= prev); prev = call->deadline;                // absolute, never in the past
+    }
+    stub.drainResult = 0;
+    CHECK(pumpThreadCalls() == 1 && r.idle());
+    puts("PASS owner backoff: 100 -> 200 -> 400 -> 800 -> 1000 ms cap, absolute deadlines, one drain attempt per fire");
+    return true;
+}
+
+static bool ownerRecoveryAdmitsNextChange()
+{
+    OwnerRig r; StubOps stub; mwx_mac_stop_ops ops = { &stub, stubDrain, stubReconcile, nullptr };
+    CHECK(r.reserve(ops) == kIOReturnSuccess);
+    stub.reconcileResult = kIOReturnError;
+    CHECK(r.hal.finishMacChange(r.token, false, true) == kIOReturnError && r.held() && r.excluded());
+    uint8_t before[6]; memcpy(before, r.sc.sc_ic.ic_myaddr, 6);
+    uint32_t competing; uint8_t prev[6]; bool wr, rp;
+    CHECK(r.hal.reserveMacChange(thirdMac, 6, &competing, prev, &wr, &rp) == kIOReturnBusy);   // no identity change while held
+    CHECK(eq(r.sc.sc_ic.ic_myaddr, before));
+    stub.reconcileResult = 0;
+    CHECK(pumpThreadCalls() == 1 && r.idle());
+    CHECK(r.sc.sc_mac_repair && r.sc.sc_output_blocked);                       // repair debt as reviewed
+    stub = StubOps();                                                           // a later change is admitted only now, and commits
+    CHECK(r.reserve(ops) == kIOReturnSuccess && r.hal.finishMacChange(r.token, true, false) == kIOReturnSuccess && r.idle());
+    puts("PASS recovery: no identity change while the owner holds the token; after confirmed reconciliation the next MAC change is admitted and commits");
+    return true;
+}
+
+static bool ownerParksDetachUntilRecovered()
+{
+    OwnerRig r; StubOps stub; OSObject frontend;
+    mwx_mac_stop_ops ops = { &stub, stubDrain, stubReconcile, &frontend };
+    CHECK(r.reserve(ops) == kIOReturnSuccess);
+    stub.drainResult = kIOReturnTimeout;
+    CHECK(r.hal.finishMacChange(r.token, false, true) == kIOReturnTimeout && r.held());
+    std::atomic<bool> drained{false};
+    std::thread detach([&] { assert(r.hal.drainFrontendCalls()); drained = true; });
+    while (!gatedInvoke([&] { return r.sc.sc_frontend_closing ? 1 : 0; })) std::this_thread::yield();
+    CHECK(!drained && r.hal.beginFrontendCall() == kIOReturnNotAttached);
+    uint32_t competing; uint8_t prev[6]; bool wr, rp;
+    CHECK(r.hal.reserveMacChange(thirdMac, 6, &competing, prev, &wr, &rp) == kIOReturnNotAttached);
+    CHECK(r.sc.sc_iface_changing && r.owner() && r.hal.refs.load() > 1 && frontend.objRefs == 1);   // resources stay live
+    stub.drainResult = 0;
+    CHECK(pumpThreadCalls() == 1);                                              // owner confirms, releases, wakes the parked drain
+    detach.join();
+    while (r.hal.refs.load() != 1) std::this_thread::yield();
+    CHECK(drained && r.idle() && frontend.objRefs == 0);
+    puts("PASS detach run: a pending owner parks frontend drain, resources stay live and new reservations are refused, then retire after the owner completes");
+    return true;
+}
+
+// Standing from rev 6: a recovery that cleared EAPOL state must not leave a stale flag that makes a
+// later eligible enable return early. The assertions are on resulting state, not counters.
+static bool eapolEnableAfterMacRecoveryIsNotStale()
+{
+    AirportOwnerRig r;
+    auto *ic = r.hal.get80211Controller();
+    auto makeEligible = [&] { ic->ic_wcl_enterprise = true; ic->ic_state = IEEE80211_S_RUN; ic->ic_if.if_flags |= IFF_RUNNING; };
+    auto enable = [&] { return r.app.getCommandGate()->runAction(AirportItlwm::setEAPOLTransportGated, (void *)(uintptr_t)1); };
+    r.app.currentStatus = kIONetworkLinkValid;            // same status: the link was already published down
+    makeEligible();
+    CHECK(enable() == kIOReturnSuccess);
+    CHECK(r.app.eapolTransportActive && r.net.bsdLinkUp && r.net.outputRunning);
+    ic->ic_if.if_snd.queue->lockEnqueue(new mbuf());       // EAPOL-era packet sits in the output queue
+    CHECK(r.begin() == kIOReturnSuccess);                 // MAC-change rollback recovery
+    CHECK(!r.app.eapolTransportActive && !r.net.bsdLinkUp && !r.net.outputRunning);
+    CHECK(bsdDownCalls == 1 && outputStopCalls == 1 && stdPubAttempts == 0 && linkStatusCalls == 0);
+    CHECK(ic->ic_if.if_snd.queue->packets.empty() && r.idle());
+    makeEligible();                                       // eligibility restored by a successful re-enable
+    CHECK(enable() == kIOReturnSuccess);
+    CHECK(r.app.eapolTransportActive && r.net.bsdLinkUp && r.net.outputRunning);   // a stale flag would return early
+    puts("PASS EAPOL: recovery from an EAPOL-active same-status state publishes one BSD down, clears the flag and queues, and a later eligible enable really raises the link and restarts output");
+    return true;
+}
+
+// Ordinary link transitions (no MAC change) keep their reviewed order, stop exactly once, and the
+// stop result is only logged: the production setLinkStatus of both frontends, not a fake.
+static bool ordinaryLinkTransitionsKeepOrderAndStopOnce()
+{
+    {   // Airport
+        OwnerRig r; AirportItlwm app; app.fHalService = &r.hal; app.fNetIf = app.bsdInterface = &r.net;
+        const UInt32 valid = kIONetworkLinkValid, active = kIONetworkLinkValid | kIONetworkLinkActive;
+        app.currentStatus = active; resetPublication();
+        CHECK(app.setLinkStatus(valid, nullptr, 0, nullptr));
+        CHECK(linkOrder == "STFD");                            // framework first, then stop, flush, gated down publication
+        CHECK(outputStopCalls == 1 && outputFlushes == 1 && stdPubAttempts == 1 && app.currentStatus == valid);
+        CHECK(app.setLinkStatus(valid, nullptr, 0, nullptr) && linkOrder == "STFD" && outputStopCalls == 1);   // unchanged: early return
+        resetPublication(); app.currentStatus = active; outputStopResult = kIOReturnTimeout;
+        CHECK(app.setLinkStatus(valid, nullptr, 0, nullptr));  // a failed stop is logged, effects still complete once
+        CHECK(linkOrder == "STFD" && outputStopCalls == 1 && stdPubAttempts == 1);
+        resetPublication();
+        CHECK(app.setLinkStatus(active, nullptr, 0, nullptr) && linkOrder == "SUL" && outputStopCalls == 0);
+        resetPublication();
+        CHECK(app.setLinkStatus(valid | kIONetworkLinkNoNetworkChange, nullptr, 0, nullptr) && linkOrder == "S" && outputStopCalls == 0);
+    }
+    {   // Simple: no currentStatus, no early return, no standalone publication
+        OwnerRig r; SimpleMtkWlan app; app.fHalService = &r.hal; app.fNetIf = app.bsdInterface = &r.net; resetPublication();
+        const UInt32 valid = kIONetworkLinkValid, active = kIONetworkLinkValid | kIONetworkLinkActive;
+        CHECK(app.setLinkStatus(valid, nullptr, 0, nullptr) && linkOrder == "STF" && outputStopCalls == 1);
+        CHECK(app.setLinkStatus(valid, nullptr, 0, nullptr) && linkOrder == "STFSTF" && outputStopCalls == 2);   // no early return
+        resetPublication(); outputStopResult = kIOReturnTimeout;
+        CHECK(app.setLinkStatus(valid, nullptr, 0, nullptr) && linkOrder == "STF" && outputStopCalls == 1);
+        resetPublication();
+        CHECK(app.setLinkStatus(active, nullptr, 0, nullptr) && linkOrder == "SU" && outputStopCalls == 0);
+    }
+    puts("PASS ordinary link transitions: framework status first, exactly one stop, flush and publication in the reviewed order, a failed stop is only logged");
+    return true;
+}
+
 // The authoritative output stop (compiled under __PRIVATE_SPI__): a failed stop blocks any
 // reconciliation, a later stage failing with the same numeric status never repeats a stop
 // that succeeded.
@@ -1121,12 +1256,57 @@ static bool lateWorkerFailureHoldsToken()
     return true;
 }
 
+#endif  // P2B_BASELINE
+
+// ---- Negative control: compiles against the pre-owner baseline (3397c90) and against the owner. ----
+// A failed output drain must not release the MAC reservation. The baseline discards the stop
+// result and releases the token, so the first assertion fails there; the owner holds it.
+template<class Frontend, class SetMac>
+static bool drainTimeoutKeepsReservationHeld(SetMac setMac)
+{
+    mwx_softc sc; MtkMwx hal; NetInterface net; WatchdogTimer dog;
+    prepare(sc, hal, IFF_UP | IFF_RUNNING, oldMac);
+    Frontend app;
+    app.fHalService = &hal; app.fNetIf = app.bsdInterface = &net; app.watchdogTimer = &dog;
+    dog.enable();
+    outputStopResult = kIOReturnTimeout;                    // the output thread does not drain
+    acFailAt = 1; rejectSyncAt = 4;                         // rollback path: reconcile is staged
+    CHECK(setMac(app, newMac) != kIOReturnSuccess);
+    CHECK(sc.sc_iface_changing != 0);                       // BASELINE FAILS HERE: token already released
+#ifndef P2B_BASELINE
+    uint32_t competing; uint8_t prev[6]; bool wr, rp;
+    CHECK(hal.reserveMacChange(thirdMac, 6, &competing, prev, &wr, &rp) == kIOReturnBusy);
+    outputStopResult = 0;                                   // output drains; recovery completes
+    CHECK(pumpThreadCalls() >= 1);
+    while (hal.refs.load() != 1) std::this_thread::yield();
+    CHECK(!sc.sc_iface_changing && setMac(app, thirdMac) == kIOReturnSuccess);
+#endif
+    outputStopResult = 0; acFailAt = rejectSyncAt = 0;
+    return true;
+}
+static void resetPublication_() { outputStopResult = 0; outputStopCalls = outputFlushes = 0; acFailAt = rejectSyncAt = 0; }
+static bool outputDrainTimeoutKeepsReservationHeld()
+{
+    bool airport = drainTimeoutKeepsReservationHeld<AirportItlwm>([](AirportItlwm &app, const uint8_t *address) { return app.setHardwareAddress(address, 6); });
+    resetPublication_();
+    bool simple = drainTimeoutKeepsReservationHeld<SimpleMtkWlan>([](SimpleMtkWlan &app, const uint8_t *address) {
+        IOEthernetAddress a; memcpy(a.bytes, address, 6); return app.setHardwareAddress(&a); });
+    if (!airport || !simple) return false;      // each frontend is judged on its own: both fail on the baseline
+    puts("PASS control: a failed output drain keeps the MAC reservation held (fails on the 3397c90 baseline)");
+    return true;
+}
+
 // Synthetic self-stop from the interface worker or caller publication is
 // intentionally not a framework acceptance case. The retained previous model
 // records it separately; no reachable ordinary IOKit chain was established.
 int main()
 {
-    for (auto test : {reservationAndRecovery, safeStopAndProgress, airportTransactions, simpleTransactions, deferredIrqAcrossStop, realOutputAndManagement, frontendStatus, realGatedCallbacks, timeoutAndDrain, queuedDrain, realFrontendStopTransfers, airportStopDrainsWatchdog, enableTimeoutNoStaleReady, macCompletionOwnership, macRestoreFailureAndEvents, frontendMacStoppedStateBeforeRelease, frontendMacRollbackWaitsForOutputStart, ownerRecordsStepAndRetainsToken, ownerRetriesCompletionOnly, ownerUnstagedAndAllocationPaths, airportPublicationFailuresEndToEnd, simpleBookkeepingFailureEndToEnd, lateWorkerFailureHoldsToken, outputStopSpiDrainAndStages, publicPowerLease, actualLookupAdmissionRace, completionSetupFailures})
+#ifdef P2B_BASELINE
+    for (auto test : {outputDrainTimeoutKeepsReservationHeld})
         if (!test()) return 1;
+#else
+    for (auto test : {reservationAndRecovery, safeStopAndProgress, airportTransactions, simpleTransactions, deferredIrqAcrossStop, realOutputAndManagement, frontendStatus, realGatedCallbacks, timeoutAndDrain, queuedDrain, realFrontendStopTransfers, airportStopDrainsWatchdog, enableTimeoutNoStaleReady, macCompletionOwnership, macRestoreFailureAndEvents, frontendMacStoppedStateBeforeRelease, frontendMacRollbackWaitsForOutputStart, ownerRecordsStepAndRetainsToken, ownerRetriesCompletionOnly, ownerFireCompletesBeforeSubmitterResumes, ownerBackoffProgression, ownerRecoveryAdmitsNextChange, ownerParksDetachUntilRecovered, eapolEnableAfterMacRecoveryIsNotStale, ordinaryLinkTransitionsKeepOrderAndStopOnce, ownerUnstagedAndAllocationPaths, airportPublicationFailuresEndToEnd, simpleBookkeepingFailureEndToEnd, lateWorkerFailureHoldsToken, outputStopSpiDrainAndStages, publicPowerLease, actualLookupAdmissionRace, completionSetupFailures, outputDrainTimeoutKeepsReservationHeld})
+        if (!test()) return 1;
+#endif
     puts("PASS real init/preinit/owned stop, replay ordering, reset debt, rollback/publication repair and frontend status");
 }

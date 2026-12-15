@@ -1,0 +1,578 @@
+{
+  "integration": "/Volumes/Storage/DevShit/AirportMtkWlan/docs/findings/test-backlog-run-0ldie0er/results.json",
+  "command": [
+    "python3",
+    "tests/mt7902/run-backlog.py"
+  ],
+  "exit": 0,
+  "records": 23,
+  "children": [
+    {
+      "receipt": "docs/findings/test-backlog-run-0ldie0er/workspace/docs/findings/backlog-contracts-aza00jfg/results.json",
+      "runs": [
+        {
+          "name": "T02-pci-identity",
+          "status": "PASS",
+          "kind": "compatibility",
+          "compile": [
+            "clang++",
+            "-std=c++14",
+            "-g",
+            "-fsanitize=address,undefined",
+            "-fno-sanitize-recover=all",
+            "/Volumes/Storage/DevShit/AirportMtkWlan/docs/findings/test-backlog-run-0ldie0er/workspace/docs/findings/backlog-contracts-aza00jfg/T02-pci-identity.cpp",
+            "-o",
+            "/Volumes/Storage/DevShit/AirportMtkWlan/docs/findings/test-backlog-run-0ldie0er/workspace/docs/findings/backlog-contracts-aza00jfg/T02-pci-identity"
+          ],
+          "compile_exit": 0,
+          "run": [
+            "/Volumes/Storage/DevShit/AirportMtkWlan/docs/findings/test-backlog-run-0ldie0er/workspace/docs/findings/backlog-contracts-aza00jfg/T02-pci-identity"
+          ],
+          "exit": 0
+        },
+        {
+          "name": "T02-dma-allocation",
+          "status": "PASS",
+          "kind": "compatibility",
+          "compile": [
+            "clang++",
+            "-std=c++14",
+            "-g",
+            "-fsanitize=address,undefined",
+            "-fno-sanitize-recover=all",
+            "/Volumes/Storage/DevShit/AirportMtkWlan/docs/findings/test-backlog-run-0ldie0er/workspace/docs/findings/backlog-contracts-aza00jfg/T02-dma-allocation.cpp",
+            "-o",
+            "/Volumes/Storage/DevShit/AirportMtkWlan/docs/findings/test-backlog-run-0ldie0er/workspace/docs/findings/backlog-contracts-aza00jfg/T02-dma-allocation"
+          ],
+          "compile_exit": 0,
+          "run": [
+            "/Volumes/Storage/DevShit/AirportMtkWlan/docs/findings/test-backlog-run-0ldie0er/workspace/docs/findings/backlog-contracts-aza00jfg/T02-dma-allocation"
+          ],
+          "exit": 0
+        },
+        {
+          "name": "T02-negative-ring",
+          "status": "XFAIL",
+          "kind": "negative-control",
+          "compile": [
+            "clang++",
+            "-std=c++14",
+            "-g",
+            "-fsanitize=address,undefined",
+            "-fno-sanitize-recover=all",
+            "/Volumes/Storage/DevShit/AirportMtkWlan/docs/findings/test-backlog-run-0ldie0er/workspace/docs/findings/backlog-contracts-aza00jfg/T02-negative-ring.cpp",
+            "-o",
+            "/Volumes/Storage/DevShit/AirportMtkWlan/docs/findings/test-backlog-run-0ldie0er/workspace/docs/findings/backlog-contracts-aza00jfg/T02-negative-ring"
+          ],
+          "compile_exit": 0,
+          "run": [
+            "/Volumes/Storage/DevShit/AirportMtkWlan/docs/findings/test-backlog-run-0ldie0er/workspace/docs/findings/backlog-contracts-aza00jfg/T02-negative-ring"
+          ],
+          "exit": 42
+        },
+        {
+          "name": "T03-firmware-selection",
+          "status": "PASS",
+          "kind": "compatibility",
+          "compile": [
+            "clang++",
+            "-std=c++14",
+            "-g",
+            "-fsanitize=address,undefined",
+            "-fno-sanitize-recover=all",
+            "/Volumes/Storage/DevShit/AirportMtkWlan/docs/findings/test-backlog-run-0ldie0er/workspace/docs/findings/backlog-contracts-aza00jfg/T03-firmware-selection.cpp",
+            "-o",
+            "/Volumes/Storage/DevShit/AirportMtkWlan/docs/findings/test-backlog-run-0ldie0er/workspace/docs/findings/backlog-contracts-aza00jfg/T03-firmware-selection"
+          ],
+          "compile_exit": 0,
+          "run": [
+            "/Volumes/Storage/DevShit/AirportMtkWlan/docs/findings/test-backlog-run-0ldie0er/workspace/docs/findings/backlog-contracts-aza00jfg/T03-firmware-selection"
+          ],
+          "exit": 0
+        },
+        {
+          "name": "T03-negative-blob",
+          "status": "XFAIL",
+          "kind": "negative-control",
+          "compile": [
+            "clang++",
+            "-std=c++14",
+            "-g",
+            "-fsanitize=address,undefined",
+            "-fno-sanitize-recover=all",
+            "/Volumes/Storage/DevShit/AirportMtkWlan/docs/findings/test-backlog-run-0ldie0er/workspace/docs/findings/backlog-contracts-aza00jfg/T03-negative-blob.cpp",
+            "-o",
+            "/Volumes/Storage/DevShit/AirportMtkWlan/docs/findings/test-backlog-run-0ldie0er/workspace/docs/findings/backlog-contracts-aza00jfg/T03-negative-blob"
+          ],
+          "compile_exit": 0,
+          "run": [
+            "/Volumes/Storage/DevShit/AirportMtkWlan/docs/findings/test-backlog-run-0ldie0er/workspace/docs/findings/backlog-contracts-aza00jfg/T03-negative-blob"
+          ],
+          "exit": 42
+        },
+        {
+          "name": "T01-wait-boundary",
+          "status": "XFAIL",
+          "kind": "desired-correctness",
+          "compile": [
+            "clang++",
+            "-std=c++14",
+            "-g",
+            "-fsanitize=address,undefined",
+            "-fno-sanitize-recover=all",
+            "/Volumes/Storage/DevShit/AirportMtkWlan/docs/findings/test-backlog-run-0ldie0er/workspace/docs/findings/backlog-contracts-aza00jfg/T01-wait-boundary.cpp",
+            "-o",
+            "/Volumes/Storage/DevShit/AirportMtkWlan/docs/findings/test-backlog-run-0ldie0er/workspace/docs/findings/backlog-contracts-aza00jfg/T01-wait-boundary"
+          ],
+          "compile_exit": 0,
+          "run": [
+            "/Volumes/Storage/DevShit/AirportMtkWlan/docs/findings/test-backlog-run-0ldie0er/workspace/docs/findings/backlog-contracts-aza00jfg/T01-wait-boundary"
+          ],
+          "exit": 42
+        },
+        {
+          "name": "T06-valid-completion",
+          "status": "PASS",
+          "kind": "compatibility",
+          "compile": [
+            "clang++",
+            "-std=c++14",
+            "-g",
+            "-fsanitize=address,undefined",
+            "-fno-sanitize-recover=all",
+            "/Volumes/Storage/DevShit/AirportMtkWlan/docs/findings/test-backlog-run-0ldie0er/workspace/docs/findings/backlog-contracts-aza00jfg/T06-valid-completion.cpp",
+            "-o",
+            "/Volumes/Storage/DevShit/AirportMtkWlan/docs/findings/test-backlog-run-0ldie0er/workspace/docs/findings/backlog-contracts-aza00jfg/T06-valid-completion"
+          ],
+          "compile_exit": 0,
+          "run": [
+            "/Volumes/Storage/DevShit/AirportMtkWlan/docs/findings/test-backlog-run-0ldie0er/workspace/docs/findings/backlog-contracts-aza00jfg/T06-valid-completion"
+          ],
+          "exit": 0
+        },
+        {
+          "name": "T06-short-event-rejection",
+          "status": "XFAIL",
+          "kind": "desired-correctness",
+          "compile": [
+            "clang++",
+            "-std=c++14",
+            "-g",
+            "-fsanitize=address,undefined",
+            "-fno-sanitize-recover=all",
+            "/Volumes/Storage/DevShit/AirportMtkWlan/docs/findings/test-backlog-run-0ldie0er/workspace/docs/findings/backlog-contracts-aza00jfg/T06-short-event-rejection.cpp",
+            "-o",
+            "/Volumes/Storage/DevShit/AirportMtkWlan/docs/findings/test-backlog-run-0ldie0er/workspace/docs/findings/backlog-contracts-aza00jfg/T06-short-event-rejection"
+          ],
+          "compile_exit": 0,
+          "run": [
+            "/Volumes/Storage/DevShit/AirportMtkWlan/docs/findings/test-backlog-run-0ldie0er/workspace/docs/findings/backlog-contracts-aza00jfg/T06-short-event-rejection"
+          ],
+          "exit": 42
+        },
+        {
+          "name": "T06-unsolicited-rejection",
+          "status": "XFAIL",
+          "kind": "desired-correctness",
+          "compile": [
+            "clang++",
+            "-std=c++14",
+            "-g",
+            "-fsanitize=address,undefined",
+            "-fno-sanitize-recover=all",
+            "/Volumes/Storage/DevShit/AirportMtkWlan/docs/findings/test-backlog-run-0ldie0er/workspace/docs/findings/backlog-contracts-aza00jfg/T06-unsolicited-rejection.cpp",
+            "-o",
+            "/Volumes/Storage/DevShit/AirportMtkWlan/docs/findings/test-backlog-run-0ldie0er/workspace/docs/findings/backlog-contracts-aza00jfg/T06-unsolicited-rejection"
+          ],
+          "compile_exit": 0,
+          "run": [
+            "/Volumes/Storage/DevShit/AirportMtkWlan/docs/findings/test-backlog-run-0ldie0er/workspace/docs/findings/backlog-contracts-aza00jfg/T06-unsolicited-rejection"
+          ],
+          "exit": 42
+        },
+        {
+          "name": "T20-watchdog-budget-seam",
+          "status": "XFAIL",
+          "kind": "desired-correctness",
+          "compile": [
+            "clang++",
+            "-std=c++14",
+            "-g",
+            "-fsanitize=address,undefined",
+            "-fno-sanitize-recover=all",
+            "/Volumes/Storage/DevShit/AirportMtkWlan/docs/findings/test-backlog-run-0ldie0er/workspace/docs/findings/backlog-contracts-aza00jfg/T20-watchdog-budget-seam.cpp",
+            "-o",
+            "/Volumes/Storage/DevShit/AirportMtkWlan/docs/findings/test-backlog-run-0ldie0er/workspace/docs/findings/backlog-contracts-aza00jfg/T20-watchdog-budget-seam"
+          ],
+          "compile_exit": 0,
+          "run": [
+            "/Volumes/Storage/DevShit/AirportMtkWlan/docs/findings/test-backlog-run-0ldie0er/workspace/docs/findings/backlog-contracts-aza00jfg/T20-watchdog-budget-seam"
+          ],
+          "exit": 42
+        },
+        {
+          "name": "T03-whole-loader",
+          "status": "PASS",
+          "kind": "compatibility",
+          "compile": [
+            "clang++",
+            "-std=c++14",
+            "-g",
+            "-fsanitize=address,undefined",
+            "-fno-sanitize-recover=all",
+            "/Volumes/Storage/DevShit/AirportMtkWlan/docs/findings/test-backlog-run-0ldie0er/workspace/docs/findings/backlog-contracts-aza00jfg/T03-whole-loader.cpp",
+            "-o",
+            "/Volumes/Storage/DevShit/AirportMtkWlan/docs/findings/test-backlog-run-0ldie0er/workspace/docs/findings/backlog-contracts-aza00jfg/T03-whole-loader"
+          ],
+          "compile_exit": 0,
+          "run": [
+            "/Volumes/Storage/DevShit/AirportMtkWlan/docs/findings/test-backlog-run-0ldie0er/workspace/docs/findings/backlog-contracts-aza00jfg/T03-whole-loader"
+          ],
+          "exit": 0
+        },
+        {
+          "name": "T06-sequence-current",
+          "status": "PASS",
+          "kind": "compatibility",
+          "compile": [
+            "clang++",
+            "-std=c++14",
+            "-g",
+            "-fsanitize=address,undefined",
+            "-fno-sanitize-recover=all",
+            "/Volumes/Storage/DevShit/AirportMtkWlan/docs/findings/test-backlog-run-0ldie0er/workspace/docs/findings/backlog-contracts-aza00jfg/T06-sequence-current.cpp",
+            "-o",
+            "/Volumes/Storage/DevShit/AirportMtkWlan/docs/findings/test-backlog-run-0ldie0er/workspace/docs/findings/backlog-contracts-aza00jfg/T06-sequence-current"
+          ],
+          "compile_exit": 0,
+          "run": [
+            "/Volumes/Storage/DevShit/AirportMtkWlan/docs/findings/test-backlog-run-0ldie0er/workspace/docs/findings/backlog-contracts-aza00jfg/T06-sequence-current"
+          ],
+          "exit": 0
+        },
+        {
+          "name": "T06-sequence-wrap",
+          "status": "PASS",
+          "kind": "compatibility",
+          "compile": [
+            "clang++",
+            "-std=c++14",
+            "-g",
+            "-fsanitize=address,undefined",
+            "-fno-sanitize-recover=all",
+            "/Volumes/Storage/DevShit/AirportMtkWlan/docs/findings/test-backlog-run-0ldie0er/workspace/docs/findings/backlog-contracts-aza00jfg/T06-sequence-wrap.cpp",
+            "-o",
+            "/Volumes/Storage/DevShit/AirportMtkWlan/docs/findings/test-backlog-run-0ldie0er/workspace/docs/findings/backlog-contracts-aza00jfg/T06-sequence-wrap"
+          ],
+          "compile_exit": 0,
+          "run": [
+            "/Volumes/Storage/DevShit/AirportMtkWlan/docs/findings/test-backlog-run-0ldie0er/workspace/docs/findings/backlog-contracts-aza00jfg/T06-sequence-wrap"
+          ],
+          "exit": 0
+        },
+        {
+          "name": "T06-sequence-stale",
+          "status": "XFAIL",
+          "kind": "desired-correctness",
+          "compile": [
+            "clang++",
+            "-std=c++14",
+            "-g",
+            "-fsanitize=address,undefined",
+            "-fno-sanitize-recover=all",
+            "/Volumes/Storage/DevShit/AirportMtkWlan/docs/findings/test-backlog-run-0ldie0er/workspace/docs/findings/backlog-contracts-aza00jfg/T06-sequence-stale.cpp",
+            "-o",
+            "/Volumes/Storage/DevShit/AirportMtkWlan/docs/findings/test-backlog-run-0ldie0er/workspace/docs/findings/backlog-contracts-aza00jfg/T06-sequence-stale"
+          ],
+          "compile_exit": 0,
+          "run": [
+            "/Volumes/Storage/DevShit/AirportMtkWlan/docs/findings/test-backlog-run-0ldie0er/workspace/docs/findings/backlog-contracts-aza00jfg/T06-sequence-stale"
+          ],
+          "exit": 42
+        },
+        {
+          "name": "T06-sequence-canceled",
+          "status": "XFAIL",
+          "kind": "desired-correctness",
+          "compile": [
+            "clang++",
+            "-std=c++14",
+            "-g",
+            "-fsanitize=address,undefined",
+            "-fno-sanitize-recover=all",
+            "/Volumes/Storage/DevShit/AirportMtkWlan/docs/findings/test-backlog-run-0ldie0er/workspace/docs/findings/backlog-contracts-aza00jfg/T06-sequence-canceled.cpp",
+            "-o",
+            "/Volumes/Storage/DevShit/AirportMtkWlan/docs/findings/test-backlog-run-0ldie0er/workspace/docs/findings/backlog-contracts-aza00jfg/T06-sequence-canceled"
+          ],
+          "compile_exit": 0,
+          "run": [
+            "/Volumes/Storage/DevShit/AirportMtkWlan/docs/findings/test-backlog-run-0ldie0er/workspace/docs/findings/backlog-contracts-aza00jfg/T06-sequence-canceled"
+          ],
+          "exit": 42
+        },
+        {
+          "name": "T06-sequence-duplicate",
+          "status": "XFAIL",
+          "kind": "desired-correctness",
+          "compile": [
+            "clang++",
+            "-std=c++14",
+            "-g",
+            "-fsanitize=address,undefined",
+            "-fno-sanitize-recover=all",
+            "/Volumes/Storage/DevShit/AirportMtkWlan/docs/findings/test-backlog-run-0ldie0er/workspace/docs/findings/backlog-contracts-aza00jfg/T06-sequence-duplicate.cpp",
+            "-o",
+            "/Volumes/Storage/DevShit/AirportMtkWlan/docs/findings/test-backlog-run-0ldie0er/workspace/docs/findings/backlog-contracts-aza00jfg/T06-sequence-duplicate"
+          ],
+          "compile_exit": 0,
+          "run": [
+            "/Volumes/Storage/DevShit/AirportMtkWlan/docs/findings/test-backlog-run-0ldie0er/workspace/docs/findings/backlog-contracts-aza00jfg/T06-sequence-duplicate"
+          ],
+          "exit": 42
+        },
+        {
+          "name": "T21-output-compatibility",
+          "status": "PASS",
+          "kind": "compatibility",
+          "compile": [
+            "clang++",
+            "-std=c++14",
+            "-g",
+            "-fsanitize=address,undefined",
+            "-fno-sanitize-recover=all",
+            "/Volumes/Storage/DevShit/AirportMtkWlan/docs/findings/test-backlog-run-0ldie0er/workspace/docs/findings/backlog-contracts-aza00jfg/T21-output-compatibility.cpp",
+            "-o",
+            "/Volumes/Storage/DevShit/AirportMtkWlan/docs/findings/test-backlog-run-0ldie0er/workspace/docs/findings/backlog-contracts-aza00jfg/T21-output-compatibility"
+          ],
+          "compile_exit": 0,
+          "run": [
+            "/Volumes/Storage/DevShit/AirportMtkWlan/docs/findings/test-backlog-run-0ldie0er/workspace/docs/findings/backlog-contracts-aza00jfg/T21-output-compatibility"
+          ],
+          "exit": 0
+        },
+        {
+          "name": "T21-output-quiet-desired",
+          "status": "XFAIL",
+          "kind": "desired-correctness",
+          "compile": [
+            "clang++",
+            "-std=c++14",
+            "-g",
+            "-fsanitize=address,undefined",
+            "-fno-sanitize-recover=all",
+            "/Volumes/Storage/DevShit/AirportMtkWlan/docs/findings/test-backlog-run-0ldie0er/workspace/docs/findings/backlog-contracts-aza00jfg/T21-output-quiet-desired.cpp",
+            "-o",
+            "/Volumes/Storage/DevShit/AirportMtkWlan/docs/findings/test-backlog-run-0ldie0er/workspace/docs/findings/backlog-contracts-aza00jfg/T21-output-quiet-desired"
+          ],
+          "compile_exit": 0,
+          "run": [
+            "/Volumes/Storage/DevShit/AirportMtkWlan/docs/findings/test-backlog-run-0ldie0er/workspace/docs/findings/backlog-contracts-aza00jfg/T21-output-quiet-desired"
+          ],
+          "exit": 42
+        },
+        {
+          "name": "T27-retry-instance-isolation",
+          "status": "XFAIL",
+          "kind": "desired-correctness",
+          "compile": [
+            "clang++",
+            "-std=c++14",
+            "-g",
+            "-fsanitize=address,undefined",
+            "-fno-sanitize-recover=all",
+            "/Volumes/Storage/DevShit/AirportMtkWlan/docs/findings/test-backlog-run-0ldie0er/workspace/docs/findings/backlog-contracts-aza00jfg/T27-retry-instance-isolation.cpp",
+            "-o",
+            "/Volumes/Storage/DevShit/AirportMtkWlan/docs/findings/test-backlog-run-0ldie0er/workspace/docs/findings/backlog-contracts-aza00jfg/T27-retry-instance-isolation"
+          ],
+          "compile_exit": 0,
+          "run": [
+            "/Volumes/Storage/DevShit/AirportMtkWlan/docs/findings/test-backlog-run-0ldie0er/workspace/docs/findings/backlog-contracts-aza00jfg/T27-retry-instance-isolation"
+          ],
+          "exit": 42
+        },
+        {
+          "name": "T03-real-embedded-lookup",
+          "status": "PASS",
+          "kind": "compatibility",
+          "compile": [
+            "clang++",
+            "-std=c++14",
+            "-g",
+            "-fsanitize=address,undefined",
+            "-fno-sanitize-recover=all",
+            "/Volumes/Storage/DevShit/AirportMtkWlan/docs/findings/test-backlog-run-0ldie0er/workspace/docs/findings/backlog-contracts-aza00jfg/T03-real-embedded-lookup.cpp",
+            "-o",
+            "/Volumes/Storage/DevShit/AirportMtkWlan/docs/findings/test-backlog-run-0ldie0er/workspace/docs/findings/backlog-contracts-aza00jfg/T03-real-embedded-lookup"
+          ],
+          "compile_exit": 0,
+          "run": [
+            "/Volumes/Storage/DevShit/AirportMtkWlan/docs/findings/test-backlog-run-0ldie0er/workspace/docs/findings/backlog-contracts-aza00jfg/T03-real-embedded-lookup"
+          ],
+          "exit": 0
+        },
+        {
+          "name": "T09-resume-ownership-chain",
+          "status": "PASS",
+          "kind": "compatibility",
+          "compile": [
+            "clang++",
+            "-std=c++14",
+            "-g",
+            "-fsanitize=address,undefined",
+            "-fno-sanitize-recover=all",
+            "/Volumes/Storage/DevShit/AirportMtkWlan/docs/findings/test-backlog-run-0ldie0er/workspace/docs/findings/backlog-contracts-aza00jfg/T09-resume-ownership-chain.cpp",
+            "-o",
+            "/Volumes/Storage/DevShit/AirportMtkWlan/docs/findings/test-backlog-run-0ldie0er/workspace/docs/findings/backlog-contracts-aza00jfg/T09-resume-ownership-chain"
+          ],
+          "compile_exit": 0,
+          "run": [
+            "/Volumes/Storage/DevShit/AirportMtkWlan/docs/findings/test-backlog-run-0ldie0er/workspace/docs/findings/backlog-contracts-aza00jfg/T09-resume-ownership-chain"
+          ],
+          "exit": 0
+        },
+        {
+          "name": "T07-whole-finish-leave-abort",
+          "status": "PASS",
+          "kind": "compatibility",
+          "compile": [
+            "clang++",
+            "-std=c++14",
+            "-g",
+            "-fsanitize=address,undefined",
+            "-fno-sanitize-recover=all",
+            "/Volumes/Storage/DevShit/AirportMtkWlan/docs/findings/test-backlog-run-0ldie0er/workspace/docs/findings/backlog-contracts-aza00jfg/T07-whole-finish-leave-abort.cpp",
+            "-o",
+            "/Volumes/Storage/DevShit/AirportMtkWlan/docs/findings/test-backlog-run-0ldie0er/workspace/docs/findings/backlog-contracts-aza00jfg/T07-whole-finish-leave-abort"
+          ],
+          "compile_exit": 0,
+          "run": [
+            "/Volumes/Storage/DevShit/AirportMtkWlan/docs/findings/test-backlog-run-0ldie0er/workspace/docs/findings/backlog-contracts-aza00jfg/T07-whole-finish-leave-abort"
+          ],
+          "exit": 0
+        },
+        {
+          "name": "T07-leave-LQM-reset-desired",
+          "status": "XFAIL",
+          "kind": "desired-correctness",
+          "compile": [
+            "clang++",
+            "-std=c++14",
+            "-g",
+            "-fsanitize=address,undefined",
+            "-fno-sanitize-recover=all",
+            "/Volumes/Storage/DevShit/AirportMtkWlan/docs/findings/test-backlog-run-0ldie0er/workspace/docs/findings/backlog-contracts-aza00jfg/T07-leave-LQM-reset-desired.cpp",
+            "-o",
+            "/Volumes/Storage/DevShit/AirportMtkWlan/docs/findings/test-backlog-run-0ldie0er/workspace/docs/findings/backlog-contracts-aza00jfg/T07-leave-LQM-reset-desired"
+          ],
+          "compile_exit": 0,
+          "run": [
+            "/Volumes/Storage/DevShit/AirportMtkWlan/docs/findings/test-backlog-run-0ldie0er/workspace/docs/findings/backlog-contracts-aza00jfg/T07-leave-LQM-reset-desired"
+          ],
+          "exit": 42
+        },
+        {
+          "name": "T11-common-RX-segments",
+          "status": "PASS",
+          "kind": "compatibility",
+          "compile": [
+            "clang++",
+            "-std=c++14",
+            "-g",
+            "-fsanitize=address,undefined",
+            "-fno-sanitize-recover=all",
+            "/Volumes/Storage/DevShit/AirportMtkWlan/docs/findings/test-backlog-run-0ldie0er/workspace/docs/findings/backlog-contracts-aza00jfg/T11-common-RX-segments.cpp",
+            "-o",
+            "/Volumes/Storage/DevShit/AirportMtkWlan/docs/findings/test-backlog-run-0ldie0er/workspace/docs/findings/backlog-contracts-aza00jfg/T11-common-RX-segments"
+          ],
+          "compile_exit": 0,
+          "run": [
+            "/Volumes/Storage/DevShit/AirportMtkWlan/docs/findings/test-backlog-run-0ldie0er/workspace/docs/findings/backlog-contracts-aza00jfg/T11-common-RX-segments"
+          ],
+          "exit": 0
+        }
+      ]
+    },
+    {
+      "receipt": "docs/findings/test-backlog-run-0ldie0er/workspace/docs/findings/backlog-security-ongy_1zn/results.json",
+      "runs": [
+        {
+          "name": "T14-production-pbkdf2-rfc6070",
+          "status": "PASS",
+          "compile": [
+            "clang++",
+            "-std=c++14",
+            "-fsanitize=address,undefined",
+            "-fno-sanitize-recover=all",
+            "-g",
+            "/Volumes/Storage/DevShit/AirportMtkWlan/docs/findings/test-backlog-run-0ldie0er/workspace/docs/findings/backlog-security-ongy_1zn/T14-production-pbkdf2-rfc6070.cpp",
+            "-o",
+            "/Volumes/Storage/DevShit/AirportMtkWlan/docs/findings/test-backlog-run-0ldie0er/workspace/docs/findings/backlog-security-ongy_1zn/T14-production-pbkdf2-rfc6070"
+          ],
+          "compile_exit": 0,
+          "command": [
+            "/Volumes/Storage/DevShit/AirportMtkWlan/docs/findings/test-backlog-run-0ldie0er/workspace/docs/findings/backlog-security-ongy_1zn/T14-production-pbkdf2-rfc6070"
+          ],
+          "exit": 0
+        },
+        {
+          "name": "T14-negative-reference-bit",
+          "status": "DETECTED",
+          "compile": [
+            "clang++",
+            "-std=c++14",
+            "-fsanitize=address,undefined",
+            "-fno-sanitize-recover=all",
+            "-g",
+            "/Volumes/Storage/DevShit/AirportMtkWlan/docs/findings/test-backlog-run-0ldie0er/workspace/docs/findings/backlog-security-ongy_1zn/T14-negative-reference-bit.cpp",
+            "-o",
+            "/Volumes/Storage/DevShit/AirportMtkWlan/docs/findings/test-backlog-run-0ldie0er/workspace/docs/findings/backlog-security-ongy_1zn/T14-negative-reference-bit"
+          ],
+          "compile_exit": 0,
+          "command": [
+            "/Volumes/Storage/DevShit/AirportMtkWlan/docs/findings/test-backlog-run-0ldie0er/workspace/docs/findings/backlog-security-ongy_1zn/T14-negative-reference-bit"
+          ],
+          "exit": -6
+        },
+        {
+          "name": "T15-production-rsn-corpus",
+          "status": "PASS",
+          "compile": [
+            "clang++",
+            "-std=c++14",
+            "-fsanitize=address,undefined",
+            "-fno-sanitize-recover=all",
+            "-g",
+            "/Volumes/Storage/DevShit/AirportMtkWlan/docs/findings/test-backlog-run-0ldie0er/workspace/docs/findings/backlog-security-ongy_1zn/T15-production-rsn-corpus.cpp",
+            "-o",
+            "/Volumes/Storage/DevShit/AirportMtkWlan/docs/findings/test-backlog-run-0ldie0er/workspace/docs/findings/backlog-security-ongy_1zn/T15-production-rsn-corpus"
+          ],
+          "compile_exit": 0,
+          "command": [
+            "/Volumes/Storage/DevShit/AirportMtkWlan/docs/findings/test-backlog-run-0ldie0er/workspace/docs/findings/backlog-security-ongy_1zn/T15-production-rsn-corpus"
+          ],
+          "exit": 0
+        },
+        {
+          "name": "T15-rsn-body-short-version",
+          "status": "XFAIL",
+          "compile": [
+            "clang++",
+            "-std=c++14",
+            "-fsanitize=address,undefined",
+            "-fno-sanitize-recover=all",
+            "-g",
+            "/Volumes/Storage/DevShit/AirportMtkWlan/docs/findings/test-backlog-run-0ldie0er/workspace/docs/findings/backlog-security-ongy_1zn/T15-rsn-body-short-version.cpp",
+            "-o",
+            "/Volumes/Storage/DevShit/AirportMtkWlan/docs/findings/test-backlog-run-0ldie0er/workspace/docs/findings/backlog-security-ongy_1zn/T15-rsn-body-short-version"
+          ],
+          "compile_exit": 0,
+          "command": [
+            "/Volumes/Storage/DevShit/AirportMtkWlan/docs/findings/test-backlog-run-0ldie0er/workspace/docs/findings/backlog-security-ongy_1zn/T15-rsn-body-short-version"
+          ],
+          "exit": -6
+        }
+      ]
+    }
+  ],
+  "source_changes_since_baseline": []
+}

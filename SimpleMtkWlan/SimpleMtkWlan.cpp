@@ -676,7 +676,9 @@ setLinkStatus(UInt32 status, const IONetworkMedium * activeMedium, UInt64 speed,
 #endif
         } else if (!(status & kIONetworkLinkNoNetworkChange)) {
 #ifdef __PRIVATE_SPI__
-            fNetIf->stopOutputThread();
+            IOReturn stopped = fNetIf->stopOutputThread();   // result captured, not discarded
+            if (stopped != kIOReturnSuccess)
+                XYLog("%s: stopOutputThread 0x%08x\n", __FUNCTION__, stopped);
             fNetIf->flushOutputQueue();
 #endif
             ifq_flush(&ifq->if_snd);

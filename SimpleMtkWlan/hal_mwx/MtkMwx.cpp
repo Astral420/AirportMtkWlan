@@ -10503,7 +10503,7 @@ mwx_mac_address_valid(const uint8_t *address, uint32_t length)
  * the recorded step; the token and exclusion stay held until the required
  * reconciliation succeeded and the completion action has run. */
 #define MWX_MAC_DRAIN_BACKOFF_MS	100
-#define MWX_MAC_DRAIN_BACKOFF_MAX_MS	2000
+#define MWX_MAC_DRAIN_BACKOFF_MAX_MS	1000
 
 struct mwx_mac_drain {
 	thread_call_t call;
@@ -10515,6 +10515,7 @@ struct mwx_mac_drain {
 	uint32_t token;
 	uint32_t backoff_ms;
 	uint8_t step;			/* next operation owed */
+	uint32_t attempts;		/* failed attempts so far, for rate-limited logging */
 	bool completion_observed;	/* written only by the completion action */
 	struct mwx_reconcile_state rstate;
 };
@@ -10621,6 +10622,12 @@ mwx_mac_drain_advance(struct mwx_mac_drain *owner)
 		return status;
 	}
 retry:
+	/* Unbounded by design (rev 2): the token is held until quiescence is confirmed.
+	 * Logged on a doubling schedule so a wedged step is visible without flooding. */
+	owner->attempts++;
+	if ((owner->attempts & (owner->attempts - 1)) == 0)
+		MWX_LOG("MAC drain owner: token 0x%08x step %u failed %u time(s), status 0x%08x, retry in %u ms\n",
+		    owner->token, (unsigned)owner->step, owner->attempts, status, owner->backoff_ms);
 	mwx_mac_drain_arm(owner);
 	return status;
 }
@@ -10641,11 +10648,10 @@ mwx_mac_drain_alloc(MtkMwx *hal, struct mwx_softc *sc, IOCommandGate *gate,
 	if (!owner)
 		return NULL;
 	bzero(owner, sizeof(*owner));
-	/* ONCE: a re-arm made while the call is executing is held until the callback
-	 * returns, so invocations never overlap. KERNEL priority is a parallel group,
-	 * which tolerates the drain step blocking in the output-thread shutdown. */
+	/* LOW priority, as in rev 4. ONCE: a re-arm made while the call is executing
+	 * is held until the callback returns, so invocations never overlap. */
 	owner->call = thread_call_allocate_with_options(mwx_mac_drain_fire, owner,
-	    THREAD_CALL_PRIORITY_KERNEL, THREAD_CALL_OPTIONS_ONCE);
+	    THREAD_CALL_PRIORITY_LOW, THREAD_CALL_OPTIONS_ONCE);
 	if (!owner->call) {
 		IOFree(owner, sizeof(*owner));
 		return NULL;

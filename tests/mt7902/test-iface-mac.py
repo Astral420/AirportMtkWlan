@@ -18,7 +18,7 @@ def extract(pattern, source):
     return match[0]
 
 
-def build(source, here, output, variant, defines):
+def build(source, here, output, variant, defines, baseline=False):
     code = output / f"{variant}.cpp"
     hal = (source / "SimpleMtkWlan/hal_mwx/MtkMwx.cpp").read_text()
     airport = (source / "AirportMtkWlan/AirportItlwmV2.cpp").read_text()
@@ -41,22 +41,27 @@ def build(source, here, output, variant, defines):
     )
     airport_member = (
         "setHardwareAddress", "enable", "disable", "enableAdapter",
-        "disableAdapter", "macDrain", "macReconcile", "macLatchGated", "macPublishGated",
+        "disableAdapter", "macDrain", "macReconcile", "macLatchGated", "macPublishGated", "setEAPOLTransportGated",
     )
     simple_member = ("setHardwareAddress", "enable", "disable", "macDrain", "macReconcile")
+    if baseline:   # pre-owner sources (3397c90): keep only what they define
+        hal_static = tuple(n for n in hal_static if re.search(rf"\n{n}\(", hal))
+        airport_member = tuple(n for n in airport_member if f"AirportItlwm::{n}(" in airport)
+        simple_member = tuple(n for n in simple_member if f"SimpleMtkWlan::{n}(" in simple)
+    new_api = [] if baseline else [True]
 
     code.write_text("\n".join((
         "#include <cstdint>", "using IOReturn = int;", "#define IEEE80211_ADDR_LEN 6", "struct OSObject;", "struct mwx_mac_drain;", "using thread_call_param_t = void *;",
-        extract(r"^enum \{ MWX_PUB_NONE.*?^enum mwx_mac_step \{[^}]*\};", header),
+        *(extract(r"^enum \{ MWX_PUB_NONE.*?^enum mwx_mac_step \{[^}]*\};", header) for _ in new_api),
         extract(r"^struct mwx_stop_ctx \{.*?^\};", hal),
         extract(r"^struct mwx_iface_change \{.*?^\};", hal),
         extract(r"^struct mwx_mac_request \{.*?^\};", hal),
-        extract(r"^#define MWX_MAC_DRAIN_BACKOFF_MS.*?\n#define MWX_MAC_DRAIN_BACKOFF_MAX_MS.*?\n", hal),
+        *(extract(r"^#define MWX_MAC_DRAIN_BACKOFF_MS.*?\n#define MWX_MAC_DRAIN_BACKOFF_MAX_MS.*?\n", hal) for _ in new_api),
         extract(r"^struct mwx_reset_request \{.*?^\};", hal),
         extract(r"^struct mwx_mac_finish \{.*?^\};", hal),
         extract(r"^struct mwx_mac_reconcile \{.*?^\};", hal),
         host,
-        extract(r"^struct mwx_mac_drain \{.*?^\};", hal),
+        *(extract(r"^struct mwx_mac_drain \{.*?^\};", hal) for _ in new_api),
         (here / "iface-mac-hardware.hpp").read_text(),
         extract(r"^int\nmwx_preinit\(.*?^\}", hal),
         extract(r"^int\nmwx_init\(.*?^\}", hal).replace("rv = mwx_init_hw(ifp);", "++inits; rv = mwx_init_hw(ifp);").replace("return mwx_init_hw(ifp);", "++inits; return mwx_init_hw(ifp);"),
@@ -86,6 +91,8 @@ def build(source, here, output, variant, defines):
           for name in airport_member),
         extract(r"^IOReturn AirportItlwm::\nsetPOWER\(.*?^\}", airport),
         "namespace AirportWCL {" + extract(r"^inline bool consumeMacReconfiguration\(.*?^\}", (source / "AirportMtkWlan/WCL/WCL.hpp").read_text()) + "}",
+        extract(r"^bool AirportItlwm::\nsetLinkStatus\(.*?^\}", airport),
+        extract(r"^bool SimpleMtkWlan::\nsetLinkStatus\(.*?^\}", simple),
         *(extract(rf"^IOReturn SimpleMtkWlan::{name}\(.*?^\}}", simple)
           for name in simple_member),
         *(extract(rf"^void {cls}::stopProvider\(.*?^\}}", body) for cls, body in (("AirportItlwm", airport), ("SimpleMtkWlan", simple))),
@@ -112,6 +119,8 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--source", required=True, type=Path)
     parser.add_argument("--output", required=True, type=Path)
+    parser.add_argument("--baseline", action="store_true",
+                        help="source predates the deferred owner (3397c90): build only the negative control, which must FAIL")
     args = parser.parse_args()
     here = Path(__file__).resolve().parent
     output = args.output.resolve()
@@ -121,7 +130,7 @@ def main():
         ("wcl", ["-DAIRPORT_WCL=1", "-D__PRIVATE_SPI__=1"]),
         ("plain", ["-D__PRIVATE_SPI__=1"]),
     ):
-        status |= build(args.source, here, output, variant, defines)
+        status |= build(args.source, here, output, variant, defines + (["-DP2B_BASELINE=1"] if args.baseline else []), args.baseline)
     return status
 
 

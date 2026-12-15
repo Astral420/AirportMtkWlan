@@ -2,6 +2,7 @@
 #include <cassert>
 #include <cerrno>
 #include <cstdint>
+#include <string>
 #include <cstdio>
 #include <cstring>
 #include <deque>
@@ -43,6 +44,7 @@ static IOReturn stdPubResult = 0;
 static bool bsdLinkStateResult = true;
 static unsigned stdPubAttempts = 0, stdPubSuccess = 0, bsdDownCalls = 0, flushCalls = 0;
 static bool hostLinkStatusResult = true;
+static std::string linkOrder;   // S=framework setLinkStatus, T=stop, F=flush, U=start, D/L=gated down/up publication
 static int failGateDispatch = 0;          // next N Gate::runAction calls fail before entry
 static bool failThreadCallAlloc = false;
 constexpr uint32_t MWX_FULLRESET_SER = 2;
@@ -102,6 +104,7 @@ struct ieee80211com {
     ifqueue ic_mgtq;
     bool ic_wcl_mac_reconfig = false;
     uint32_t ic_deauth_reason = 0;
+    bool ic_wcl_enterprise = false;
 };
 #define ic_if ic_ac.ac_if
 
@@ -210,9 +213,11 @@ static std::function<void()> finalPowerCallback;
 static IOReturn outputStopResult = 0;
 static unsigned outputStopCalls = 0, outputFlushes = 0;
 struct NetInterface : IONetworkInterface {
-    IOReturn stopOutputThread() { ++outputStopCalls; return outputStopResult; }   // __PRIVATE_SPI__ drain stop
-    void flushOutputQueue() { ++outputFlushes; }
-    bool setLinkState(IO80211LinkState) { ++bsdDownCalls; return bsdLinkStateResult; }
+    bool outputRunning = false, bsdLinkUp = false;
+    IOReturn stopOutputThread() { linkOrder += 'T'; ++outputStopCalls; if (outputStopResult == 0) outputRunning = false; return outputStopResult; }   // __PRIVATE_SPI__ drain stop
+    void startOutputThread() { linkOrder += 'U'; outputRunning = true; }
+    void flushOutputQueue() { linkOrder += 'F'; ++outputFlushes; }
+    bool setLinkState(IO80211LinkState s) { if (s == kIO80211NetworkLinkDown) ++bsdDownCalls; if (bsdLinkStateResult) bsdLinkUp = (s == kIO80211NetworkLinkUp); return bsdLinkStateResult; }
     void handleWCLEvent(int, void *) {}
     void postMessage(int, void *, int, bool) { if (finalPowerCallback) finalPowerCallback(); }
     void stopWCL() {}
@@ -265,6 +270,8 @@ struct mwx_softc {
     bool sc_mac_active = false, sc_mac_replay = false, sc_mac_restoring = false;
     bool sc_mac_transition = false, sc_mac_finish_pending = false, sc_mac_cleanup_repair = false;
     struct mwx_mac_drain *sc_mac_drain_owner = nullptr;
+    void (*sc_mac_stopped)(void *) = nullptr;   // pre-owner baseline (3397c90) fields
+    void *sc_mac_context = nullptr;
     bool sc_mac_finish_commit = false, sc_mac_finish_repair = false;
     bool sc_mac_repair = false, sc_output_blocked = false;
     uint8_t sc_mac_previous[6] = {}, sc_mac_requested[6] = {};
@@ -446,7 +453,11 @@ public:
     IOReturn disable(IONetworkInterface *);
     IOReturn reserveMacChange(const uint8_t *address, uint32_t addrBytes,
         uint32_t *token, uint8_t *previous = nullptr, bool *wasRunning = nullptr,
+#ifdef P2B_BASELINE
+        bool *replay = nullptr, void (*stopped)(void *) = nullptr, void *context = nullptr);
+#else
         bool *replay = nullptr, const struct mwx_mac_stop_ops *ops = nullptr);
+#endif
     IOReturn stopInterfaceOwned(uint32_t token);
     IOReturn startInterfaceOwned(uint32_t token, bool restoring = false);
     IOReturn finishMacChange(uint32_t token, bool commit, bool repair = false);
@@ -571,7 +582,7 @@ static int outputStartsFinished = 0, outputThreadStops = 0;
 
 
 using thread_call_param_t = void *;
-enum thread_call_priority_t { THREAD_CALL_PRIORITY_HIGH = 0, THREAD_CALL_PRIORITY_KERNEL = 1 };
+enum thread_call_priority_t { THREAD_CALL_PRIORITY_HIGH = 0, THREAD_CALL_PRIORITY_KERNEL = 1, THREAD_CALL_PRIORITY_LOW = 3 };
 enum { THREAD_CALL_OPTIONS_ONCE = 1 };
 // Models XNU thread_call (xnu-7195): with ONCE, a (re-)enqueue while the call executes is held
 // (RESCHEDULE) until the callback returns; thread_call_free refuses a queued or reschedule-marked
@@ -593,12 +604,16 @@ static thread_call_t thread_call_allocate_with_options(void (*fn)(void *, void *
 static thread_call_t thread_call_allocate(void (*fn)(void *, void *), void *arg) {
     return thread_call_allocate_with_options(fn, arg, THREAD_CALL_PRIORITY_HIGH, 0);
 }
+static unsigned pumpThreadCalls(unsigned limit = 64);
+static bool fireOnEnter = false;   // one-shot: the fire runs, and may free the owner, before enter returns
 static bool thread_call_enter_delayed(thread_call_t call, uint64_t deadline) {
     if (call->once && call->running) { bool was = call->reschedule; call->reschedule = true; call->deadline = deadline; return was; }
-    bool was = call->pending; call->pending = true; call->deadline = deadline; return was;
+    bool was = call->pending; call->pending = true; call->deadline = deadline;
+    if (fireOnEnter) { fireOnEnter = false; std::thread([] { pumpThreadCalls(1); }).join(); }
+    return was;                    // nothing of `call` is read after the fire may have freed it
 }
 static unsigned overlappingInvocations = 0;   // would be non-zero if a ONCE call ran concurrently
-static unsigned pumpThreadCalls(unsigned limit = 64) {
+static unsigned pumpThreadCalls(unsigned limit) {
     unsigned fired = 0;
     for (bool any = true; any && fired < limit;) {
         any = false;
@@ -653,6 +668,7 @@ public:
         UInt64 = 0, OSData * = nullptr)
     {
         if (beforeLinkChange) beforeLinkChange();
+        linkOrder += 'S';
         ++linkStatusCalls;
         lastLinkStatus = status;
         if (!(status & kIONetworkLinkActive) &&
@@ -691,12 +707,14 @@ public:
     WatchdogTimer *watchdogTimer = nullptr;
     UInt32 currentStatus = kIONetworkLinkValid | kIONetworkLinkActive;
     bool eapolTransportActive = false;
+    bool setLinkStatus(UInt32 status, const IONetworkMedium *activeMedium = nullptr, UInt64 speed = 0, OSData *data = nullptr);
     static IOReturn macDrain(void *);
     static IOReturn macReconcile(void *, struct mwx_reconcile_state *);
     static IOReturn macLatchGated(OSObject *, void *, void *, void *, void *);
     static IOReturn macPublishGated(OSObject *, void *, void *, void *, void *);
-    static IOReturn setLinkStateGated(OSObject *, void *, void *, void *, void *)
-    { ++stdPubAttempts; if (stdPubResult == 0) ++stdPubSuccess; return stdPubResult; }
+    static IOReturn setEAPOLTransportGated(OSObject *, void *, void *, void *, void *);
+    static IOReturn setLinkStateGated(OSObject *, void *arg0, void *, void *, void *)
+    { linkOrder += (arg0 == (void *)(uintptr_t)kIO80211NetworkLinkUp ? 'L' : 'D'); ++stdPubAttempts; if (stdPubResult == 0) ++stdPubSuccess; return stdPubResult; }
     unsigned watchdogBusyCount = 0;
     bool countryCodeAnnounceNeeded() const { return false; }
     static IOReturn halDebugPollGated(OSObject *, void *, void *, void *, void *);
@@ -735,6 +753,7 @@ public:
     NetInterface *fNetIf = nullptr;
     NetInterface *bsdInterface = nullptr;
     WatchdogTimer *watchdogTimer = nullptr;
+    bool setLinkStatus(UInt32 status, const IONetworkMedium *activeMedium = nullptr, UInt64 speed = 0, OSData *data = nullptr);
     static IOReturn macDrain(void *);
     static IOReturn macReconcile(void *, struct mwx_reconcile_state *);
     IOReturn enable(IONetworkInterface *);
