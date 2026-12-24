@@ -45,6 +45,13 @@ def fixture(source):
         ("static IOReturn", "mwx_dma_reinit_gated"),
         ("static int", "mwx_syspm_pending"), ("static int", "mwx_syspm_verify_wake"),
     )
+    done = extract(r"^bool\nmwx_dma_rx_done\(.*?^\}", hal)
+    for line in ("const struct mwx_queue *prev_ring = sc->sc_rx_ring;", "sc->sc_rx_ring = q;",
+                 "mwx_dma_rx_process(sc, &ml);", "sc->sc_rx_ring = prev_ring;"):
+        if done.count(line) != 1:
+            raise ValueError("mwx_dma_rx_done no longer matches the harness stub: " + line)
+    if not (done.index("sc->sc_rx_ring = q;") < done.index("mwx_dma_rx_process(sc, &ml);") < done.index("sc->sc_rx_ring = prev_ring;")):
+        raise ValueError("mwx_dma_rx_done ring bookkeeping out of order")
     mask = extract(r"^\tsc->sc_intr_mask = MT_INT_RX_DONE_ALL.*?(?=^\tMWX_DEV_LOG\(sc, \"attach hardware)", hal)
     return "\n".join((
         definitions,
@@ -52,6 +59,7 @@ def fixture(source):
         PRELUDE,
         *(extract(rf"^struct {name} \{{.*?^\}} __packed;", regs)
           for name in ("mwx_mcu_rxd", "mt7921_mcu_uni_event", "mt7921_mcu_reg_event")),
+        extract(r"^struct mwx_rx_path_result \{.*?^\} __packed;", hal),
         "static void configure(mwx_softc *sc, uint16_t product)\n{\n"
         "\tconst struct { uint32_t pa_id; } args{uint32_t(product) << 16};\n"
         "\tconst auto *pa = &args;\n#define PCI_PRODUCT(id) ((id) >> 16)\n" + mask + "}",
@@ -127,6 +135,8 @@ struct InterruptHandle : OSObject { IOWorkLoop *workloop; };
 using pci_intr_handle_t = InterruptHandle *;
 struct mwx_softc {
     mwx_hw_type sc_hwtype;
+    bool sc_rx_path_strict = false;
+    const mwx_queue *sc_rx_ring = nullptr;
     mwx_queue sc_txq, sc_txmcuq, sc_txfwdlq, sc_rxq, sc_rxmcuq, sc_rxfwdlq;
     uint32_t sc_intr_mask, sc_intr_admit, sc_intr_pending, sc_mcu_cmd_irqs, sc_last_mcu_cmd, sc_ser_events;
     uint32_t sc_dma_rebuilding;
@@ -227,7 +237,10 @@ static bool mwx_dma_rx_done(mwx_softc *sc, mwx_queue *q)
         mixedRecords.clear();
         replyPacket = nullptr;
         q->mq_cons = registers[q->mq_regbase + MT_DMA_DMA_IDX];
+        const mwx_queue *previous = sc->sc_rx_ring;     // mirrors the production mwx_dma_rx_done
+        sc->sc_rx_ring = q;
         mwx_dma_rx_process(sc, &packets);
+        sc->sc_rx_ring = previous;
     }
     if (inaccessibleAfterDrain)
         registers[MT_WFDMA0_HOST_INT_STA] = UINT32_MAX;
@@ -381,6 +394,48 @@ static void assertFirmwareReply(mwx_softc *sc)
     replyRing = nullptr;
 }
 
+static void queueRxPathReply(mwx_softc *sc, mwx_queue *ring)
+{
+    constexpr uint32_t header = PKT_TYPE_RX_EVENT << MT_RXD0_PKT_TYPE_SHIFT;
+    constexpr size_t length = sizeof(mwx_mcu_rxd) + sizeof(mwx_rx_path_result);
+    static_assert(MT7921_MCU_RXD_SIZE + length <= sizeof(mbuf::data), "reply fits");
+    assert(!replyPacket);
+    replyRing = ring;
+    replyPacket = new mbuf{MT7921_MCU_RXD_SIZE + length, {}, nullptr};
+    memcpy(replyPacket->data, &header, sizeof(header));
+    auto *desc = reinterpret_cast<mwx_mcu_rxd *>(replyPacket->data + MT7921_MCU_RXD_SIZE);
+    desc->len = length;
+    desc->eid = MCU_EVENT_EXT;
+    desc->ext_eid = 0;
+    desc->seq = 1;
+    auto *event = reinterpret_cast<mwx_rx_path_result *>(desc + 1);
+    event->ext_cid = MCU_GET_EXT_CMD(MCU_EXT_CMD_SET_RX_PATH);
+    event->status = 0;
+    sc->sc_mcu_wait[1] = {};
+    sc->sc_mcu_wait[1].mcu_cmd = MCU_EXT_CMD_SET_RX_PATH;
+    sc->sc_rx_path_strict = true;
+    replyWakes = 0;
+}
+
+// The guarded MT7902 SET_RX_PATH completes only from a reply drained from RX0.
+static void assertRxPathRing(mwx_softc *sc)
+{
+    auto &slot = sc->sc_mcu_wait[1];
+    for (mwx_queue *ring : {&sc->sc_rxmcuq, &sc->sc_rxq}) {
+        queueRxPathReply(sc, ring);
+        (void)mwx_dma_rx_done(sc, ring);
+        assert(!replyPacket && !slot.mcu_done && !slot.mcu_m && replyWakes == 0 && sc->sc_rx_ring == nullptr);
+    }
+    queueRxPathReply(sc, &sc->sc_rxfwdlq);
+    (void)mwx_dma_rx_done(sc, &sc->sc_rxfwdlq);
+    assert(!replyPacket && slot.mcu_done == 1 && slot.mcu_m && slot.mcu_int == 0 && replyWakes == 1 && sc->sc_rx_ring == nullptr);
+    m_freem(slot.mcu_m);
+    slot = {};
+    sc->sc_rx_path_strict = false;
+    replyRing = nullptr;
+    puts("PASS MT7902 SET_RX_PATH reply completes from RX0 only; WM2 and data-ring copies are dropped");
+}
+
 static void queueMixedFirmwareRecords()
 {
     ordinaryRecords = ordinaryEpilogues = faultEvents = 0;
@@ -455,6 +510,7 @@ static void assertRecoveryRouting(mwx_softc *sc)
     assert((txCleaned == std::vector<mwx_queue *>{&sc->sc_txmcuq, &sc->sc_txfwdlq}));
     assert(registers[MT_WFDMA0_HOST_INT_ENA] == sc->sc_intr_admit);
     puts("PASS MT7902 RX0 delivers a reply and coredump from a mixed firmware batch while dropping ordinary work");
+    assertRxPathRing(sc);
 }
 
 static void assertRecoveryMaskSerialization(mwx_softc *sc)

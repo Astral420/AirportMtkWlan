@@ -64,6 +64,7 @@ pre = r"""
 #define MT_WF_RFCR_DROP_OTHER_UC 1
 #define MT_WF_RFCR(x) 1
 #define MCU_EXT_CMD_SET_RX_PATH 1
+#define MT7921_FILTER_ENABLE (1U << 31)
 #define IEEE80211_EVT_DRIVER_STOPPED 1
 #define AIRPORT_WCL 1
 
@@ -198,6 +199,8 @@ static int mt7921_mcu_uni_add_dev(mwx_softc *, mwx_vif *, mwx_node *, int en) {
 }
 static int mt7921_mcu_set_tx(mwx_softc *, mwx_vif *) { return 0; }
 static int mt7921_mcu_set_sniffer(mwx_softc *, int) { return 0; }
+static int mt7921_mcu_set_rx_filter(mwx_softc *, uint32_t, uint8_t, uint32_t) { return 0; }
+static int mwx_mt7902_start_rx_path(mwx_softc *) { return 0; }
 static int mt7921_mcu_set_beacon_filter(mwx_softc *, int) { return 0; }
 static int mt7921_mcu_hw_scan_cancel(mwx_softc *) { calls.push_back("scan_cancel"); return 0; }
 static int mt7921_mcu_set_associated_bss(mwx_softc *, int en) {

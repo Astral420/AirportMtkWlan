@@ -558,6 +558,13 @@ enum {
 
 struct mwx_mac_drain;
 
+/* Firmware result for the guarded MT7902 startup SET_RX_PATH. */
+struct mwx_rx_path_result {
+	uint8_t		ext_cid;
+	uint8_t		reserved[3];
+	uint32_t	status;
+} __packed;
+
 struct mwx_softc {
 	struct device		sc_dev;
 	struct ieee80211com	sc_ic;
@@ -774,6 +781,10 @@ struct mwx_softc {
 		volatile int	 mcu_done;
 	}			sc_mcu_wait[16];
 	uint8_t			sc_scan_seq_num;
+	/* Set only while the guarded SET_RX_PATH waits: strict reply matching. */
+	bool			sc_rx_path_strict;
+	/* RX ring being drained by mwx_dma_rx_done(); NULL outside it. */
+	const struct mwx_queue	*sc_rx_ring;
 #if defined(MTK_NATIVE_AWDL) && defined(AIRPORT_WCL) && __IO80211_TARGET == __MAC_26_0
 	uint32_t		sc_awdl_diag_frames;
 	IOEthernetController *sc_awdl_controller;
@@ -1101,6 +1112,9 @@ static int	mwx_awdl_peer_shutdown(struct mwx_softc *, bool, bool);
 static void	mwx_awdl_peer_error(struct mwx_softc *, MwxAwdlPeer::Failure);
 #endif
 int		mt7921_mcu_set_sniffer(struct mwx_softc *, int);
+int		mt7921_mcu_set_rx_filter(struct mwx_softc *, uint32_t, uint8_t,
+		    uint32_t);
+int		mwx_mt7902_start_rx_path(struct mwx_softc *);
 int		mt7921_mcu_set_beacon_filter(struct mwx_softc *, int);
 int		mt7921_mcu_set_bss_pm(struct mwx_softc *, int);
 int		mt7921_mcu_set_tx(struct mwx_softc *, struct mwx_vif *);
@@ -1328,6 +1342,14 @@ mwx_init_hw(struct ifnet *ifp)
 	}
 	MWX_DEV_LOG(sc, "init channel domain ok\n");
 
+	if (sc->sc_hwtype == MWX_HW_MT7902 && ic->ic_opmode == IEEE80211_M_STA) {
+		rv = mwx_mt7902_start_rx_path(sc);
+		if (rv) {
+			MWX_DEV_LOG(sc, "init rx path failed error=%d\n", rv);
+			return rv;
+		}
+	}
+
 #if 0
 	/* XXX no channel available yet */
 	rv = mt7921_mcu_set_chan_info(sc, MCU_EXT_CMD_SET_RX_PATH);
@@ -1349,13 +1371,22 @@ mwx_init_hw(struct ifnet *ifp)
 	MWX_DEV_LOG(sc, "init vif node=%p wcid=%u\n", mn,
 	    mn != NULL ? mn->wcid : 0);
 
-	mwx_mac_wtbl_update(sc, mn->wcid);
-	MWX_DEV_LOG(sc, "init wtbl updated wcid=%u\n", mn->wcid);
+	const bool wtbl_after_dev = sc->sc_hwtype == MWX_HW_MT7902 &&
+	    ic->ic_opmode != IEEE80211_M_MONITOR;
+	if (!wtbl_after_dev) {
+		mwx_mac_wtbl_update(sc, mn->wcid);
+		MWX_DEV_LOG(sc, "init wtbl updated wcid=%u\n", mn->wcid);
+	}
 
 	rv = mt7921_mcu_uni_add_dev(sc, &sc->sc_vif, mn, 1);
 	if (rv) {
 		MWX_DEV_LOG(sc, "init add dev failed error=%d\n", rv);
 		return rv;
+	}
+	if (wtbl_after_dev) {
+		/* Linux assigns the reserved WCID after the interface add. */
+		mwx_mac_wtbl_update(sc, mn->wcid);
+		MWX_DEV_LOG(sc, "init wtbl updated wcid=%u\n", mn->wcid);
 	}
 	MWX_DEV_LOG(sc, "init add dev ok\n");
 #if defined(MTK_NATIVE_AWDL) && defined(AIRPORT_WCL) && __IO80211_TARGET == __MAC_26_0
@@ -1445,13 +1476,41 @@ mwx_init_hw(struct ifnet *ifp)
 		sc->sc_rxfilter = 0;
 		mwx_set(sc, MT_DMA_DCR0(0), MT_DMA_DCR0_RXD_G5_EN);
 	} else {
-		rv = mt7921_mcu_set_sniffer(sc, 0);
-		MWX_DEV_LOG(sc, "init sniffer disable returned %d\n", rv);
-		sc->sc_rxfilter |= MT_WF_RFCR_DROP_OTHER_UC;
+		/*
+		 * MT7902: MCU_UNI_CMD_SNIFFER with the MT7921-style payload wedges
+		 * the WM firmware's MCU queue.  Linux mt76 never sends sniffer mode
+		 * outside monitor mode, so skip the disable here.  MT7921/22 keep
+		 * the upstream behaviour (result logged, init continues).
+		 */
+		if (sc->sc_hwtype != MWX_HW_MT7902) {
+			rv = mt7921_mcu_set_sniffer(sc, 0);
+			MWX_DEV_LOG(sc, "init sniffer disable returned %d\n", rv);
+		} else {
+			MWX_DEV_LOG(sc, "init sniffer disable skipped on MT7902\n");
+		}
+		/* MT7902 STA: the firmware owns the filter, see below. */
+		if (sc->sc_hwtype != MWX_HW_MT7902)
+			sc->sc_rxfilter |= MT_WF_RFCR_DROP_OTHER_UC;
 		mwx_clear(sc, MT_DMA_DCR0(0), MT_DMA_DCR0_RXD_G5_EN);
 	}
-	mwx_write(sc, MT_WF_RFCR(0), sc->sc_rxfilter);
-	MWX_DEV_LOG(sc, "init rxfilter set 0x%08x\n", sc->sc_rxfilter);
+	if (sc->sc_hwtype == MWX_HW_MT7902 &&
+	    ic->ic_opmode != IEEE80211_M_MONITOR) {
+		/*
+		 * The MT7902 WM firmware owns the RX filter.  Linux mt76 programs
+		 * it only through MCU_CE_CMD_SET_RX_FILTER and never writes
+		 * MT_WF_RFCR directly; the boot-time register value drops
+		 * other-BSS beacons, so without this command the host sees no
+		 * beacons or probe responses.  Send the steady-state scan
+		 * configuration: filter enabled, no extra drop bits.
+		 */
+		rv = mt7921_mcu_set_rx_filter(sc, MT7921_FILTER_ENABLE, 0, 0);
+		MWX_DEV_LOG(sc, "init rxfilter mcu enable returned %d\n", rv);
+		if (rv != 0)
+			return rv;
+	} else {
+		mwx_write(sc, MT_WF_RFCR(0), sc->sc_rxfilter);
+		MWX_DEV_LOG(sc, "init rxfilter set 0x%08x\n", sc->sc_rxfilter);
+	}
 
 	ifp->if_flags |= IFF_RUNNING;
 	if (!sc->sc_iface_changing && !sc->sc_mac_repair)
@@ -2268,6 +2327,15 @@ mwx_newstate_task(void *ptr)
 #endif
 				MWX_DEV_LOG(sc, "RUN switch to %s MHz center=%u rv=%d\n",
 				    rbw == CMD_CBW_160MHZ ? "160" : rbw == CMD_CBW_80MHZ ? "80" : "40", rcenter, crv);
+				/*
+				 * MT7902: a failed width switch must not be reported as a
+				 * successful RUN; take the common failure path.  MT7921/22
+				 * keep the upstream behaviour (log and continue).
+				 */
+				if (crv != 0 && sc->sc_hwtype == MWX_HW_MT7902) {
+					rv = crv;
+					break;
+				}
 			}
 		}
 		mt7921_mac_set_timing(sc);
@@ -5937,7 +6005,11 @@ mwx_dma_rx_done(struct mwx_softc *sc, struct mwx_queue *q)
 #else
 			mwx_queue_fill(sc, q);	/* TODO what if it fails, run timer? */
 #endif
+			const struct mwx_queue *prev_ring = sc->sc_rx_ring;
+
+			sc->sc_rx_ring = q;
 			mwx_dma_rx_process(sc, &ml);
+			sc->sc_rx_ring = prev_ring;
 		}
 		if (!more)
 			break;
@@ -6280,7 +6352,34 @@ mwx_mcu_rx_event(struct mwx_softc *sc, struct mbuf *m)
 #endif
 		cmd = sc->sc_mcu_wait[rxd_seq].mcu_cmd;
 
-		if (cmd == MCU_CMD_PATCH_SEM_CONTROL ||
+		if (cmd == MCU_EXT_CMD_SET_RX_PATH && sc->sc_rx_path_strict) {
+			const struct mwx_rx_path_result *event;
+
+			/*
+			 * The guarded MT7902 SET_RX_PATH completes only on the first
+			 * solicited EXT result of the right length and command ID that
+			 * arrives on the shared event ring (RX0).
+			 * Anything else is dropped, so the waiter times out rather
+			 * than seeing a synthesized success.
+			 */
+			if (sc->sc_hwtype != MWX_HW_MT7902 ||
+			    sc->sc_rx_ring != &sc->sc_rxfwdlq ||
+			    sc->sc_mcu_wait[rxd_seq].mcu_done ||
+			    rxd_eid != MCU_EVENT_EXT || rxd_ext_eid != 0 ||
+			    len < sizeof(*rxd) + sizeof(*event) ||
+			    mbuf_len(m) < sizeof(*event)) {
+				MWX_DEV_LOG(sc, "RX path reply ignored seq=%u eid=0x%02x ext=0x%02x\n",
+				    rxd_seq, rxd_eid, rxd_ext_eid);
+				break;
+			}
+			event = mtod(m, const struct mwx_rx_path_result *);
+			if (event->ext_cid != MCU_GET_EXT_CMD(cmd)) {
+				MWX_DEV_LOG(sc, "RX path reply wrong cid=0x%02x seq=%u\n",
+				    event->ext_cid, rxd_seq);
+				break;
+			}
+			mcu_int = le32toh(event->status);
+		} else if (cmd == MCU_CMD_PATCH_SEM_CONTROL ||
 		    cmd == MCU_CMD_PATCH_FINISH_REQ) {
 			mcu_int = rxd_ext_eid;
 			MWX_DEV_LOG(sc, "MCU patch response cmd=0x%08x seq=%u status=0x%x\n",
@@ -8104,11 +8203,21 @@ mt7921_mcu_set_chan_info(struct mwx_softc *sc, int cmd, bool awdl)
 		.band_idx = 0,	/* XXX 0 or 1 */
 	};
 
-	if (sc->sc_ic.ic_opmode == IEEE80211_M_STA && sc->sc_ic.ic_bss != NULL &&
+	if (sc->sc_ic.ic_opmode == IEEE80211_M_STA &&
+	    sc->sc_ic.ic_bss != NULL &&
 	    sc->sc_ic.ic_bss->ni_chan != NULL && sc->sc_ic.ic_bss->ni_chan != IEEE80211_CHAN_ANYC)
 		channel = sc->sc_ic.ic_bss->ni_chan;
 	else
 		channel = sc->sc_ic.ic_ibss_chan;
+	/* MT7902: never invent a channel; the caller gets the error. */
+	if (sc->sc_hwtype == MWX_HW_MT7902 &&
+	    (channel == NULL || channel == IEEE80211_CHAN_ANYC ||
+	    channel->ic_freq == 0 ||
+	    (channel->ic_flags & (IEEE80211_CHAN_2GHZ | IEEE80211_CHAN_5GHZ)) == 0)) {
+		MWX_DEV_LOG(sc, "channel command rejected cmd=0x%x state=%d\n",
+		    cmd, sc->sc_ic.ic_state);
+		return EINVAL;
+	}
 	if (channel == NULL || channel == IEEE80211_CHAN_ANYC || channel->ic_freq == 0)
 		channel = &sc->sc_ic.ic_channels[6];
 
@@ -8228,6 +8337,9 @@ mt7921_mcu_rate_txpower_band(struct mwx_softc *sc, int band,
 			if (is_last)
 				tx_power_tlv->last_msg = 1;
 		}
+		/* MT7902: the final short record carries its real channel count. */
+		if (sc->sc_hwtype == MWX_HW_MT7902)
+			tx_power_tlv->n_chan = num_ch;
 
 		sku_tlv = (struct mt76_connac_sku_tlv *)(tx_power_tlv + 1);
 
@@ -8438,6 +8550,14 @@ mt7921_mcu_uni_add_dev(struct mwx_softc *sc, struct mwx_vif *mvif,
 	case IEEE80211_M_STA:
 		basic_req.basic.conn_type =
 		    htole32(STA_TYPE_STA | NETWORK_INFRA);
+		/*
+		 * MT7902 initial enable: Linux assigns the reserved WCID only
+		 * after the interface add, so the first BSS enable carries 0.
+		 */
+		if (sc->sc_hwtype == MWX_HW_MT7902 && enable) {
+			basic_req.basic.bmc_tx_wlan_idx = 0;
+			basic_req.basic.sta_idx = 0;
+		}
 		break;
 #ifndef IEEE80211_STA_ONLY
 	case IEEE80211_M_IBSS:
@@ -8469,7 +8589,11 @@ mt7921_mcu_uni_add_dev(struct mwx_softc *sc, struct mwx_vif *mvif,
 
 printf("%s: %s cmd %x mvif idx %d omac %d band %d wmm %d\n", DEVNAME(sc), __func__, cmd, mvif->idx, mvif->omac_idx, mvif->band_idx, mvif->wmm_idx);
 	rv = mwx_mcu_send_wait(sc, cmd, data, len);
-	if (rv < 0)
+	/*
+	 * Darwin wait failures are positive.  On MT7902 never send the BSS
+	 * command after a failed DEV enable; the other chips keep upstream.
+	 */
+	if (rv < 0 || (sc->sc_hwtype == MWX_HW_MT7902 && enable && rv != 0))
 		return rv;
 
 	if (enable) {
@@ -8543,6 +8667,128 @@ mt7921_mcu_set_sniffer(struct mwx_softc *sc, int enable)
 	};
 
 	return mwx_mcu_send_wait(sc, MCU_UNI_CMD_SNIFFER, &req, sizeof(req));
+}
+
+/*
+ * Program the RX filter through the MCU (payload as Linux mt76
+ * mt7921_mcu_set_rxfilter).  mode 1 applies `fif` as the whole config, mode
+ * 2 only updates the drop bits selected by bit_map (bit_op 0 = set, 1 =
+ * clear).  Like Linux, the command is not waited for; an enqueue failure is
+ * returned.
+ */
+int
+mt7921_mcu_set_rx_filter(struct mwx_softc *sc, uint32_t fif, uint8_t bit_op,
+    uint32_t bit_map)
+{
+	struct {
+		uint8_t	rsv[4];
+		uint8_t	mode;
+		uint8_t	rsv2[3];
+		uint32_t	fif;
+		uint32_t	bit_map;
+		uint8_t	bit_op;
+		uint8_t	pad[51];
+	} __packed req = {
+		.mode = (uint8_t)(fif ? 1 : 2),
+		.fif = htole32(fif),
+		.bit_map = htole32(bit_map),
+		.bit_op = bit_op,
+	};
+
+	static_assert(sizeof(req) == 68, "SET_RX_FILTER ABI");
+	return mwx_mcu_send_msg(sc, MCU_CE_CMD_SET_RX_FILTER, &req, sizeof(req),
+	    NULL);
+}
+
+/*
+ * Optional MT7902 startup SET_RX_PATH (Linux mt7921_mcu_set_chan_info for the
+ * primary PHY at its initial 20 MHz channel), selected by boot-arg
+ * mtk7902rxpath=1.  Absent or any other value leaves it disabled.  The reply
+ * is matched strictly (sc_rx_path_strict, mwx_mcu_rx_event); a send, wait,
+ * validation or firmware status failure is returned to the caller.
+ */
+int
+mwx_mt7902_start_rx_path(struct mwx_softc *sc)
+{
+	const uint32_t cmd = MCU_EXT_CMD_SET_RX_PATH;
+	struct ieee80211com *ic = &sc->sc_ic;
+	const struct ieee80211_channel *channel = ic->ic_ibss_chan;
+	struct {
+		uint8_t		control_ch;
+		uint8_t		center_ch;
+		uint8_t		bw;
+		uint8_t		tx_streams_num;
+		uint8_t		rx_streams;
+		uint8_t		switch_reason;
+		uint8_t		band_idx;
+		uint8_t		center_ch2;
+		uint16_t	cac_case;
+		uint8_t		channel_band;
+		uint8_t		rsv0;
+		uint32_t	outband_freq;
+		uint8_t		txpower_drop;
+		uint8_t		ap_bw;
+		uint8_t		ap_center_ch;
+		uint8_t		rsv1[57];
+	} __packed req = {};
+	uint32_t status = 0;
+	unsigned control, streams;
+	int enabled = 0, seq = 0, rv;
+
+	static_assert(sizeof(req) == 76, "SET_RX_PATH ABI");
+
+	if (sc->sc_hwtype != MWX_HW_MT7902 || ic->ic_opmode != IEEE80211_M_STA)
+		return 0;
+	PE_parse_boot_argn("mtk7902rxpath", &enabled, sizeof(enabled));
+	if (enabled != 1) {
+		MWX_DEV_LOG(sc, "RX path disabled boot_arg=%d\n", enabled);
+		return 0;
+	}
+
+	/* The initial PHY default lives in ic_ibss_chan; the BSS may be empty. */
+	if (channel == NULL || channel == IEEE80211_CHAN_ANYC ||
+	    channel->ic_freq == 0 ||
+	    ((channel->ic_flags & IEEE80211_CHAN_2GHZ) != 0) ==
+	    ((channel->ic_flags & IEEE80211_CHAN_5GHZ) != 0)) {
+		MWX_DEV_LOG(sc, "RX path rejected: initial channel\n");
+		return EINVAL;
+	}
+	control = ieee80211_mhz2ieee(channel->ic_freq, channel->ic_flags);
+	if (control == 0 || control > 255 ||
+	    ieee80211_ieee2mhz(control, channel->ic_flags &
+	    (IEEE80211_CHAN_2GHZ | IEEE80211_CHAN_5GHZ)) != channel->ic_freq) {
+		MWX_DEV_LOG(sc, "RX path rejected: channel number %u\n", control);
+		return EINVAL;
+	}
+	streams = __builtin_popcount(sc->sc_capa.antenna_mask);
+	if (streams == 0 || streams != sc->sc_capa.num_streams) {
+		MWX_DEV_LOG(sc, "RX path rejected: stream mask 0x%02x nss=%u\n",
+		    sc->sc_capa.antenna_mask, sc->sc_capa.num_streams);
+		return EINVAL;
+	}
+
+	req.control_ch = req.center_ch = control;
+	req.bw = CMD_CBW_20MHZ;
+	req.tx_streams_num = streams;
+	req.rx_streams = sc->sc_capa.antenna_mask;
+	req.switch_reason = CH_SWITCH_NORMAL;
+	req.channel_band = (channel->ic_flags & IEEE80211_CHAN_5GHZ) ? 1 : 0;
+
+	sc->sc_rx_path_strict = true;
+	rv = mwx_mcu_send_msg(sc, cmd, &req, sizeof(req), &seq);
+	if (rv == 0)
+		rv = mwx_mcu_wait_resp_int(sc, cmd, seq, &status);
+	sc->sc_rx_path_strict = false;
+	if (rv != 0) {
+		MWX_DEV_LOG(sc, "RX path failed seq=%d rv=%d\n", seq, rv);
+		return rv;
+	}
+	if (status != 0) {
+		MWX_DEV_LOG(sc, "RX path firmware status=0x%08x\n", status);
+		return EIO;
+	}
+	MWX_DEV_LOG(sc, "RX path ok seq=%d control=%u\n", seq, control);
+	return 0;
 }
 
 int

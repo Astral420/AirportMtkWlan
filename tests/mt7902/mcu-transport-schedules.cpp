@@ -73,6 +73,7 @@ static pci_intr_handle_t fixtureInterrupt()
 }
 struct mwx_softc {
     mwx_queue sc_txq, sc_txmcuq, sc_txfwdlq, sc_rxq, sc_rxmcuq, sc_rxfwdlq;
+    const mwx_queue *sc_rx_ring = nullptr;
     void *sc_dmat = nullptr;
     uint32_t sc_mcu_seq = 0;
     struct { mbuf *mcu_m; uint32_t mcu_cmd, mcu_int; volatile int mcu_done; } sc_mcu_wait[16] = {};

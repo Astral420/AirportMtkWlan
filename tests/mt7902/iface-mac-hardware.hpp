@@ -19,6 +19,7 @@
 #define MT_MCU_CMD_STOP_DMA 2
 #define MT_MCU_CMD_STOP_DMA_FW_RELOAD 4
 #define MCU_EXT_CMD_SET_RX_PATH 1
+#define MT7921_FILTER_ENABLE (1U << 31)
 #define M_DEVBUF 0
 #define IEEE80211_MODE_11B 0
 #define IEEE80211_MODE_11G 1
@@ -92,6 +93,8 @@ static int mt7921_mcu_set_tx(mwx_softc *, mwx_vif *) {
 static int mt7921_mcu_set_chan_info(mwx_softc *, int) { return 0; }
 static int mt7921_set_channel(mwx_softc *) { return 0; }
 static int mt7921_mcu_set_sniffer(mwx_softc *, int) { return 0; }
+static int mt7921_mcu_set_rx_filter(mwx_softc *, uint32_t, uint8_t, uint32_t) { return 0; }
+static int mwx_mt7902_start_rx_path(mwx_softc *) { return 0; }
 static int mt7921_mcu_set_beacon_filter(mwx_softc *, int) { return 0; }
 static void mwx_scan_reset_rx_deaf(mwx_softc *) {}
 static void timeout_add_sec(int *, int) {}

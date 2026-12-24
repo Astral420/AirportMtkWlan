@@ -72,9 +72,15 @@ static mbuf *m_pullup(mbuf *m, size_t size)
     m_freem(m);
     return coalesced;
 }
+enum { MWX_HW_MT7921, MWX_HW_MT7922, MWX_HW_MT7902 };
+struct mwx_queue { int d = 0; };
 struct mwx_softc {
     struct { mbuf *mcu_m; uint32_t mcu_cmd, mcu_int; volatile int mcu_done; } sc_mcu_wait[16];
     int sc_resetting, sc_hard_reset, sc_fw_loaded;
+    int sc_hwtype = 0;
+    bool sc_rx_path_strict = false;
+    mwx_queue sc_rxq, sc_rxmcuq, sc_rxfwdlq;
+    const mwx_queue *sc_rx_ring = nullptr;
     unsigned sc_intr_admit = 1, sc_intr_mask = 1;
     bool sc_syspm_waking = false, sc_syspm_wake_fault = false;
 };
@@ -163,6 +169,94 @@ int main()
     m_freem(slot.mcu_m);
     assert(buffers == 0);
     puts("PASS declared envelope, unified CID/EID, unsolicited and legacy replies");
+
+    // Guarded MT7902 SET_RX_PATH: strict completion matrix.
+    {
+        constexpr size_t rpBody = sizeof(mwx_rx_path_result);
+        constexpr size_t rpFull = header + rpBody;
+        constexpr size_t rpPhysical = rpFull + 4;
+        constexpr size_t rpContiguous = MT7921_MCU_RXD_SIZE + rpPhysical;
+        const uint8_t extCid = MCU_GET_EXT_CMD(MCU_EXT_CMD_SET_RX_PATH);
+        auto rxPath = [&](uint8_t eid, uint8_t extEid, uint8_t cidValue, uint32_t status, size_t declared,
+                          size_t physical, uint8_t option = 0, uint8_t seq = 1) {
+            auto *m = allocate();
+            auto *rxd = reinterpret_cast<mwx_mcu_rxd *>(m->bytes + MT7921_MCU_RXD_SIZE);
+            rxd->len = declared;
+            rxd->eid = eid;
+            rxd->ext_eid = extEid;
+            rxd->seq = seq;
+            rxd->option = option;
+            auto *event = reinterpret_cast<mwx_rx_path_result *>(rxd + 1);
+            event->ext_cid = cidValue;
+            event->status = status;
+            m->length = MT7921_MCU_RXD_SIZE + physical;
+            m->head = rpContiguous;
+            return m;
+        };
+        auto fresh = [&]() {
+            slot = {};
+            slot.mcu_cmd = MCU_EXT_CMD_SET_RX_PATH;
+            sc.sc_hwtype = MWX_HW_MT7902;
+            sc.sc_rx_path_strict = true;
+            sc.sc_rx_ring = &sc.sc_rxfwdlq;     // the shared event ring (RX0)
+            wakes = 0;
+        };
+        auto dropped = [&](mbuf *m) {
+            mwx_mcu_rx_event(&sc, m);
+            assert(!slot.mcu_done && !slot.mcu_m && wakes == 0 && buffers == 0);
+        };
+        fresh();
+        dropped(rxPath(MCU_UNI_EVENT_RESULT, 0, extCid, 0, rpFull, rpPhysical));      // wrong event class
+        dropped(rxPath(MCU_EVENT_EXT, 1, extCid, 0, rpFull, rpPhysical));             // wrong ext event
+        dropped(rxPath(MCU_EVENT_EXT, 0, uint8_t(extCid + 1), 0, rpFull, rpPhysical)); // wrong CID
+        dropped(rxPath(MCU_EVENT_EXT, 0, extCid, 0, rpFull - 1, rpPhysical));         // declared too short
+        dropped(rxPath(MCU_EVENT_EXT, 0, extCid, 0, rpPhysical + 1, rpPhysical));     // declared beyond frame
+        dropped(rxPath(MCU_EVENT_EXT, 0, extCid, 0, rpFull, header - 1));             // physical too short
+        dropped(rxPath(MCU_EVENT_EXT, 0, extCid, 0, rpFull, rpPhysical, MCU_UNI_CMD_UNSOLICITED_EVENT));
+        dropped(rxPath(MCU_EVENT_EXT, 0, extCid, 0, rpFull, rpPhysical, 0, 0));       // sequence 0
+        dropped(rxPath(MCU_EVENT_EXT, 0, extCid, 0, rpFull, rpPhysical, 0, 16));      // sequence out of range
+        sc.sc_hwtype = MWX_HW_MT7921;
+        dropped(rxPath(MCU_EVENT_EXT, 0, extCid, 0, rpFull, rpPhysical));             // not MT7902
+        sc.sc_hwtype = MWX_HW_MT7902;
+        // wrong ring: a well-formed reply that did not arrive on RX0 never completes the command
+        sc.sc_rx_ring = &sc.sc_rxmcuq;
+        dropped(rxPath(MCU_EVENT_EXT, 0, extCid, 0, rpFull, rpPhysical));             // WM2 ring
+        sc.sc_rx_ring = &sc.sc_rxq;
+        dropped(rxPath(MCU_EVENT_EXT, 0, extCid, 0, rpFull, rpPhysical));             // data ring
+        sc.sc_rx_ring = nullptr;
+        dropped(rxPath(MCU_EVENT_EXT, 0, extCid, 0, rpFull, rpPhysical));             // outside any ring drain
+        sc.sc_rx_ring = &sc.sc_rxfwdlq;
+        // a well-formed reply completes with the firmware status
+        mwx_mcu_rx_event(&sc, rxPath(MCU_EVENT_EXT, 0, extCid, 0x80000001u, rpFull, rpPhysical));
+        assert(slot.mcu_done && slot.mcu_int == 0x80000001u && slot.mcu_m && slot.mcu_m->length == rpBody && wakes == 1);
+        // a duplicate after completion is dropped without touching the slot
+        auto *kept = slot.mcu_m;
+        mwx_mcu_rx_event(&sc, rxPath(MCU_EVENT_EXT, 0, extCid, 0, rpFull, rpPhysical));
+        assert(slot.mcu_done && slot.mcu_int == 0x80000001u && slot.mcu_m == kept && wakes == 1 && buffers == 1);
+        m_freem(slot.mcu_m);
+        // zero status
+        fresh();
+        mwx_mcu_rx_event(&sc, rxPath(MCU_EVENT_EXT, 0, extCid, 0, rpFull, rpPhysical));
+        assert(slot.mcu_done && slot.mcu_int == 0 && wakes == 1);
+        m_freem(slot.mcu_m);
+        // without the guarded sender the legacy completion is unchanged on any ring (monitor path)
+        fresh();
+        sc.sc_rx_path_strict = false;
+        sc.sc_rx_ring = &sc.sc_rxq;
+        mwx_mcu_rx_event(&sc, rxPath(MCU_UNI_EVENT_RESULT, 0, 0, 0, rpFull, rpPhysical));
+        assert(slot.mcu_done && slot.mcu_int == 0 && slot.mcu_m && wakes == 1);
+        m_freem(slot.mcu_m);
+        // a reused slot for another command is not subject to the strict rule
+        fresh();
+        slot.mcu_cmd = MCU_UNI_CMD_DEV_INFO_UPDATE;
+        mwx_mcu_rx_event(&sc, packet(MCU_UNI_EVENT_RESULT, MCU_UNI_CMD_DEV_INFO_UPDATE & MCU_CMD_FIELD_ID_MASK, 5, full, physical, 2));
+        assert(slot.mcu_done && slot.mcu_int == 5);
+        m_freem(slot.mcu_m);
+        sc.sc_rx_path_strict = false;
+        slot = {};
+        assert(buffers == 0);
+        puts("PASS SET_RX_PATH strict completion: class, CID, length, unsolicited, sequence, chip, ring, duplicate and reuse");
+    }
 }
 """
 
@@ -177,10 +271,12 @@ def main():
     macros = "\n".join(line for line in regs.replace("\\\n", " ").splitlines()
                        if re.match(r"^#define\s+(MCU_|MT7921_MCU_RXD_SIZE)", line))
     structures = ("mwx_mcu_rxd", "mt7921_mcu_uni_event", "mt7921_mcu_reg_event")
+    path_result = extract(r"^struct mwx_rx_path_result \{.*?^\} __packed;", hal)
     code = "\n".join((
         PRELUDE,
         macros,
         *(extract(rf"^struct {name} \{{.*?^\}} __packed;", regs) for name in structures),
+        path_result,
         extract(r"^void\nmwx_mcu_rx_event\(.*?^\}", hal),
         CHECKS,
     ))
