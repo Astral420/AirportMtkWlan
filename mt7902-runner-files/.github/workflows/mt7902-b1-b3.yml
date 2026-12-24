@@ -1,0 +1,161 @@
+name: MT7902 retained builds B1-B3
+
+# Runs the Phase 3 build gate on the self-hosted macOS runner:
+#   B1  AirportMtkWlan, tahoe,   Release, wifi-only 1
+#   B2  AirportMtkWlan, sequoia, Release, wifi-only 1
+#   B3  SimpleMtkWlan,           Release
+#   B4  AirportMtkWlan, tahoe,   Release, wifi-only 0   (optional)
+# and, optionally, the MT7902 host test suites with the runner's own clang++.
+#
+# SECURITY: this runner executes code from the checked-out ref.  Keep this
+# workflow manual (workflow_dispatch only).  Do NOT add pull_request,
+# pull_request_target or issue/comment triggers: a self-hosted runner on your
+# own machine would run whatever a contributor puts in the ref.
+#
+# Nothing here installs, loads, signs or copies a kext, uses sudo, or touches
+# boot arguments, EFI or power state.  Build outputs go to a fresh directory per
+# run OUTSIDE the checkout (default ~/mt7902-runs, override with the repository
+# variable MT7902_RUNS_ROOT) and are never deleted by this workflow.
+
+on:
+  workflow_dispatch:
+    inputs:
+      with_b4:
+        description: "Also run B4 (AirportMtkWlan tahoe, wifi-only 0)"
+        type: boolean
+        default: false
+      run_host_tests:
+        description: "Also run the tests/mt7902 host test suites with the runner's clang++"
+        type: boolean
+        default: true
+      upload_kext:
+        description: "Also upload the built .kext bundles (they embed firmware; off by default)"
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+# One run at a time on the single Hackintosh runner; never cancel a build midway.
+concurrency:
+  group: mt7902-runner
+  cancel-in-progress: false
+
+jobs:
+  builds:
+    name: Builds B1-B3
+    runs-on: [self-hosted, macOS, X64]
+    timeout-minutes: 120
+    steps:
+      - name: Check out the selected ref with MacKernelSDK
+        uses: actions/checkout@v4
+        with:
+          submodules: recursive
+          persist-credentials: false
+
+      - name: Choose the output directory
+        run: |
+          set -euo pipefail
+          root="${MT7902_RUNS_ROOT:-$HOME/mt7902-runs}"
+          run_id="gha-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
+          mkdir -p "$root"
+          echo "RUNS_ROOT=$root" >> "$GITHUB_ENV"
+          echo "RUN_ID=$run_id" >> "$GITHUB_ENV"
+          echo "RUN_DIR=$root/$run_id" >> "$GITHUB_ENV"
+        env:
+          MT7902_RUNS_ROOT: ${{ vars.MT7902_RUNS_ROOT }}
+
+      - name: Run B1-B3
+        run: >
+          bash tools/mt7902-run-b1-b3.sh
+          --source "$GITHUB_WORKSPACE"
+          --out-root "$RUNS_ROOT"
+          --run-id "$RUN_ID"
+          ${{ inputs.with_b4 && '--with-b4' || '' }}
+
+      - name: Add the result to the job summary
+        if: ${{ always() }}
+        run: |
+          if [ -f "$RUN_DIR/summary.txt" ]; then
+            { echo '### MT7902 builds'; echo '```'; cat "$RUN_DIR/summary.txt"; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
+          else
+            echo 'No summary was written (the run stopped during preflight).' >> "$GITHUB_STEP_SUMMARY"
+          fi
+
+      - name: Upload build evidence (manifests and logs)
+        if: ${{ always() }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: mt7902-builds-${{ github.run_id }}-${{ github.run_attempt }}
+          path: |
+            ${{ env.RUN_DIR }}/summary.txt
+            ${{ env.RUN_DIR }}/env.txt
+            ${{ env.RUN_DIR }}/source-status-*.txt
+            ${{ env.RUN_DIR }}/*.console.log
+            ${{ env.RUN_DIR }}/*/manifest.json
+            ${{ env.RUN_DIR }}/*/*.log
+            ${{ env.RUN_DIR }}/*/*.diff
+            ${{ env.RUN_DIR }}/*/*.paths
+            ${{ env.RUN_DIR }}/*/*.sh
+          if-no-files-found: warn
+          retention-days: 30
+
+      - name: Upload the built kext bundles (opt-in)
+        if: ${{ always() && inputs.upload_kext }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: mt7902-kexts-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ env.RUN_DIR }}/**/*.kext
+          if-no-files-found: warn
+          retention-days: 7
+
+  host-tests:
+    name: Host tests (clang++ on the runner)
+    needs: builds
+    if: ${{ !cancelled() && inputs.run_host_tests }}
+    runs-on: [self-hosted, macOS, X64]
+    timeout-minutes: 90
+    steps:
+      - name: Check out the selected ref
+        uses: actions/checkout@v4
+        with:
+          submodules: recursive
+          persist-credentials: false
+
+      - name: Choose the output directory
+        run: |
+          set -euo pipefail
+          root="${MT7902_RUNS_ROOT:-$HOME/mt7902-runs}"
+          run_id="gha-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}-host"
+          mkdir -p "$root"
+          echo "RUNS_ROOT=$root" >> "$GITHUB_ENV"
+          echo "RUN_ID=$run_id" >> "$GITHUB_ENV"
+          echo "RUN_DIR=$root/$run_id" >> "$GITHUB_ENV"
+        env:
+          MT7902_RUNS_ROOT: ${{ vars.MT7902_RUNS_ROOT }}
+
+      - name: Run the MT7902 host tests
+        run: >
+          bash tools/mt7902-run-host-tests.sh
+          --source "$GITHUB_WORKSPACE"
+          --out-root "$RUNS_ROOT"
+          --run-id "$RUN_ID"
+
+      - name: Add the result to the job summary
+        if: ${{ always() }}
+        run: |
+          if [ -f "$RUN_DIR/summary.txt" ]; then
+            { echo '### MT7902 host tests'; echo '```'; cat "$RUN_DIR/summary.txt"; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
+          fi
+
+      - name: Upload host test logs
+        if: ${{ always() }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: mt7902-host-tests-${{ github.run_id }}-${{ github.run_attempt }}
+          path: |
+            ${{ env.RUN_DIR }}/summary.txt
+            ${{ env.RUN_DIR }}/env.txt
+            ${{ env.RUN_DIR }}/*.log
+          if-no-files-found: warn
+          retention-days: 30
