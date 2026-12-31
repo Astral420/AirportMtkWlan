@@ -8887,11 +8887,11 @@ mt7921_mcu_set_rx_filter(struct mwx_softc *sc, uint32_t fif, uint8_t bit_op,
 }
 
 /*
- * Optional MT7902 startup SET_RX_PATH (Linux mt7921_mcu_set_chan_info for the
- * primary PHY at its initial 20 MHz channel), selected by boot-arg
- * mtk7902rxpath=1.  Absent or any other value leaves it disabled.  The reply
- * is matched strictly (sc_rx_path_strict, mwx_mcu_rx_event); a send, wait,
- * validation or firmware status failure is returned to the caller.
+ * MT7902 startup SET_RX_PATH (Linux mt7921_mcu_set_chan_info for the primary
+ * PHY at its initial 20 MHz channel).  Enabled by default on MT7902 STA; set
+ * boot-arg mtk7902rxpath=0 to disable for diagnostics.  The reply is matched
+ * strictly (sc_rx_path_strict, mwx_mcu_rx_event); a send, wait, validation or
+ * firmware status failure is returned to the caller.
  */
 int
 mwx_mt7902_start_rx_path(struct mwx_softc *sc)
@@ -8919,14 +8919,14 @@ mwx_mt7902_start_rx_path(struct mwx_softc *sc)
 	} __packed req = {};
 	uint32_t status = 0;
 	unsigned control, streams;
-	int enabled = 0, seq = 0, rv;
+	int enabled = 1, seq = 0, rv;
 
 	static_assert(sizeof(req) == 76, "SET_RX_PATH ABI");
 
 	if (sc->sc_hwtype != MWX_HW_MT7902 || ic->ic_opmode != IEEE80211_M_STA)
 		return 0;
 	PE_parse_boot_argn("mtk7902rxpath", &enabled, sizeof(enabled));
-	if (enabled != 1) {
+	if (enabled == 0) {
 		MWX_DEV_LOG(sc, "RX path disabled boot_arg=%d\n", enabled);
 		return 0;
 	}

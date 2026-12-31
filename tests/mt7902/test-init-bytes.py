@@ -81,7 +81,8 @@ def main():
         ("rx-path-status-ignored", ("mwx_mt7902_start_rx_path", "if (status != 0) {", "if (0) {")),
         ("rx-path-not-armed", ("mwx_mt7902_start_rx_path", "sc->sc_rx_path_strict = true;", "")),
         ("rx-path-armed-forever", ("mwx_mt7902_start_rx_path", "sc->sc_rx_path_strict = false;", "")),
-        ("rx-path-always-on", ("mwx_mt7902_start_rx_path", "if (enabled != 1) {", "if (0) {")),
+        ("rx-path-always-on", ("mwx_mt7902_start_rx_path", "if (enabled == 0) {", "if (0) {")),
+        ("rx-path-default-off", ("mwx_mt7902_start_rx_path", "int enabled = 1, seq = 0, rv;", "int enabled = 0, seq = 0, rv;")),
         ("send-bss-after-failed-dev", ("mt7921_mcu_uni_add_dev", "if (rv < 0 || (sc->sc_hwtype == MWX_HW_MT7902 && enable && rv != 0))", "if (rv < 0)")),
     )
     for name, mutation in controls:

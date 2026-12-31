@@ -334,46 +334,63 @@ int main()
         CHECK(mt7921_mcu_rate_txpower_band(&sc, MT_TX_PWR_BAND_2GHZ, chans, 45, 1) == 60 && sentMessages.size() == 2,
               "MT7902: a failed record is returned and nothing further is sent");
     }
-    // S6: guarded RX_PATH sender
+    // S6: guarded RX_PATH sender (default-on on MT7902 STA; mtk7902rxpath=0 disables)
     {
         mwx_softc sc;
         ieee80211_channel ch1 = {2412, IEEE80211_CHAN_2GHZ, 0}, ch36 = {5180, IEEE80211_CHAN_5GHZ, 0};
         sc.sc_hwtype = MWX_HW_MT7902;
         sc.sc_ic.ic_ibss_chan = &ch1;
-        // selection matrix: only boot-arg 1 enables it
-        for (int v : {-1, 0, 2, 255}) {
-            reset();
-            if (v >= 0) { bootArgPresent = true; bootArgValue = v; }
-            CHECK(mwx_mt7902_start_rx_path(&sc) == 0 && sentMessages.empty() && waitCalls == 0,
-                  v < 0 ? "RX_PATH boot-arg absent: disabled, nothing sent" : v == 0 ? "RX_PATH boot-arg 0: disabled" : v == 2 ? "RX_PATH boot-arg 2: disabled" : "RX_PATH boot-arg 255: disabled");
-        }
-        // chip and mode matrix
-        reset(); bootArgPresent = true; bootArgValue = 1;
-        sc.sc_hwtype = MWX_HW_MT7921;
-        CHECK(mwx_mt7902_start_rx_path(&sc) == 0 && sentMessages.empty(), "RX_PATH on MT7921 is a no-op");
-        sc.sc_hwtype = MWX_HW_MT7902; sc.sc_ic.ic_opmode = IEEE80211_M_MONITOR;
-        CHECK(mwx_mt7902_start_rx_path(&sc) == 0 && sentMessages.empty(), "RX_PATH in monitor mode is a no-op");
-        sc.sc_ic.ic_opmode = IEEE80211_M_STA;
-        // 2 GHz payload
-        reset(); bootArgPresent = true; bootArgValue = 1;
-        int rv = mwx_mt7902_start_rx_path(&sc);
         std::vector<uint8_t> want(76, 0);
         want[0] = 1; want[1] = 1; want[2] = 0; want[3] = 2; want[4] = 3; want[5] = 0; want[6] = 0; want[10] = 0;
+        // selection matrix: boot-arg absent or non-zero enables it; 0 disables it
+        reset();
+        CHECK(mwx_mt7902_start_rx_path(&sc) == 0 && sentMessages.size() == 1 && sentMessages[0].cmd == 0x00004eed &&
+              sentMessages[0].bytes == want && sentMessages[0].waited && waitCalls == 1 && waitSeqSeen == 3 &&
+              strictDuringSend && strictDuringWait && !sc.sc_rx_path_strict,
+              "RX_PATH boot-arg absent: enabled by default on MT7902 STA with strict reply matching");
+        for (int v : {1, 2, 255}) {
+            reset();
+            bootArgPresent = true; bootArgValue = v;
+            CHECK(mwx_mt7902_start_rx_path(&sc) == 0 && sentMessages.size() == 1 && sentMessages[0].bytes == want &&
+                  waitCalls == 1 && strictDuringSend && strictDuringWait && !sc.sc_rx_path_strict,
+                  v == 1 ? "RX_PATH boot-arg 1: enabled" : v == 2 ? "RX_PATH boot-arg 2: enabled" : "RX_PATH boot-arg 255: enabled");
+        }
+        reset();
+        bootArgPresent = true; bootArgValue = 0;
+        CHECK(mwx_mt7902_start_rx_path(&sc) == 0 && sentMessages.empty() && waitCalls == 0,
+              "RX_PATH boot-arg 0: disabled, nothing sent");
+        // chip and mode matrix (no-op regardless of boot-arg absence or =1)
+        for (int hw : {MWX_HW_MT7921, MWX_HW_MT7922}) {
+            sc.sc_hwtype = hw;
+            reset();
+            CHECK(mwx_mt7902_start_rx_path(&sc) == 0 && sentMessages.empty() && waitCalls == 0,
+                  hw == MWX_HW_MT7921 ? "RX_PATH on MT7921 (absent boot-arg) is a no-op" : "RX_PATH on MT7922 (absent boot-arg) is a no-op");
+            reset(); bootArgPresent = true; bootArgValue = 1;
+            CHECK(mwx_mt7902_start_rx_path(&sc) == 0 && sentMessages.empty() && waitCalls == 0,
+                  hw == MWX_HW_MT7921 ? "RX_PATH on MT7921 (=1) is a no-op" : "RX_PATH on MT7922 (=1) is a no-op");
+        }
+        sc.sc_hwtype = MWX_HW_MT7902; sc.sc_ic.ic_opmode = IEEE80211_M_MONITOR;
+        reset();
+        CHECK(mwx_mt7902_start_rx_path(&sc) == 0 && sentMessages.empty() && waitCalls == 0, "RX_PATH in monitor mode is a no-op");
+        sc.sc_ic.ic_opmode = IEEE80211_M_STA;
+        // 2 GHz payload (explicit =1)
+        reset(); bootArgPresent = true; bootArgValue = 1;
+        int rv = mwx_mt7902_start_rx_path(&sc);
         CHECK(rv == 0 && sentMessages.size() == 1 && sentMessages[0].cmd == 0x00004eed && sentMessages[0].bytes == want &&
               sentMessages[0].waited && waitCalls == 1 && waitSeqSeen == 3,
               "RX_PATH 2 GHz: command 0x4eed, 76 bytes, channel 1, 20 MHz, 2 streams mask 3, waited on its sequence");
         CHECK(strictDuringSend && strictDuringWait && !sc.sc_rx_path_strict, "RX_PATH strict reply matching is armed for the send and the wait, then cleared");
-        // 5 GHz payload
-        sc.sc_ic.ic_ibss_chan = &ch36; reset(); bootArgPresent = true; bootArgValue = 1;
+        // 5 GHz payload (default-on with boot-arg absent)
+        sc.sc_ic.ic_ibss_chan = &ch36; reset();
         want[0] = 36; want[1] = 36; want[10] = 1;
         CHECK(mwx_mt7902_start_rx_path(&sc) == 0 && sentMessages.size() == 1 && sentMessages[0].bytes == want,
               "RX_PATH 5 GHz: channel 36 with band 1");
         // failures propagate and never leave strict matching armed
-        reset(); bootArgPresent = true; bootArgValue = 1; sendFailAt = 1; sendResult = 12;
+        reset(); sendFailAt = 1; sendResult = 12;
         CHECK(mwx_mt7902_start_rx_path(&sc) == 12 && waitCalls == 0 && !sc.sc_rx_path_strict, "RX_PATH send failure is returned without waiting");
-        reset(); bootArgPresent = true; bootArgValue = 1; waitResult = 60;
+        reset(); waitResult = 60;
         CHECK(mwx_mt7902_start_rx_path(&sc) == 60 && !sc.sc_rx_path_strict, "RX_PATH wait timeout is returned");
-        reset(); bootArgPresent = true; bootArgValue = 1; waitStatus = 0x80000001;
+        reset(); waitStatus = 0x80000001;
         CHECK(mwx_mt7902_start_rx_path(&sc) == EIO && !sc.sc_rx_path_strict, "RX_PATH non-zero firmware status is returned as EIO");
         // validation: nothing is sent for a bad initial channel or stream mask
         ieee80211_channel both = {2412, IEEE80211_CHAN_2GHZ | IEEE80211_CHAN_5GHZ, 0}, none = {2412, 0, 0};
@@ -381,14 +398,14 @@ int main()
         ieee80211_channel *bad[] = {nullptr, IEEE80211_CHAN_ANYC, &both, &none, &nofreq, &skew};
         bool allRejected = true;
         for (auto *c : bad) {
-            sc.sc_ic.ic_ibss_chan = c; reset(); bootArgPresent = true; bootArgValue = 1;
+            sc.sc_ic.ic_ibss_chan = c; reset();
             allRejected &= mwx_mt7902_start_rx_path(&sc) == EINVAL && sentMessages.empty() && waitCalls == 0 && !sc.sc_rx_path_strict;
         }
         CHECK(allRejected, "RX_PATH rejects NULL, ANYC, dual-band, band-less, zero-frequency and off-grid channels with EINVAL");
         sc.sc_ic.ic_ibss_chan = &ch1;
         for (int mask : {0, 1, 7}) {
             sc.sc_capa.antenna_mask = (uint8_t)mask; sc.sc_capa.num_streams = 2;
-            reset(); bootArgPresent = true; bootArgValue = 1;
+            reset();
             allRejected &= mwx_mt7902_start_rx_path(&sc) == EINVAL && sentMessages.empty();
         }
         CHECK(allRejected, "RX_PATH rejects a stream mask that disagrees with the stream count");
