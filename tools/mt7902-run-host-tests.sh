@@ -77,14 +77,15 @@ tests=(
 	"test-mcu-transport-schedules|--expect-current-gaps"
 	"test-syspm|"
 	"test-wfsys-reset|"
+	"test-init-hardware|"
 	"test-iface-mac|"
 	"test-link-publication|"
 	"test-init-sequence|"
 	"test-init-bytes|"
 	"test-newstate|"
 	"test-scan-lifecycle|"
-)
 	"test-wcl-lqm-awdl|"
+)
 
 results=()
 ran=0

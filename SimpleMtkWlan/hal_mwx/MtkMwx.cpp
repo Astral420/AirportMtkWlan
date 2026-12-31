@@ -4678,9 +4678,26 @@ mwx_fullreset(struct mwx_softc *sc, bool *init_started)
 	rv = mwx_init_hardware(sc);
 	if (rv != 0 && !sc->sc_detaching) {
 		MWX_DEV_LOG(sc, "full reset hardware init retry rv=%d\n", rv);
-		sc->sc_fw_loaded = 0;
-		sc->sc_hard_reset = 1;
-		rv = mwx_init_hardware(sc);
+		int retry_ready = 0;
+		if (sc->sc_hwtype == MWX_HW_MT7902) {
+			uint32_t misc = mwx_read(sc, MT_CONN_ON_MISC);
+			if (misc != UINT32_MAX &&
+			    (misc & MT_TOP_MISC2_FW_N9_RDY) != 0 && sc->sc_tag) {
+				MWX_DEV_LOG(sc,
+				    "full reset MT7902 stale misc=0x%08x; escalating to PCIe FLR\n",
+				    misc);
+				(void)mwx_dma_disable(sc, 1);
+				(void)mwx_pci_flr(sc, sc->sc_tag);
+			}
+			retry_ready = mwx_ensure_drv_own(sc, "fullreset-retry");
+		}
+		if (retry_ready == 0) {
+			sc->sc_fw_loaded = 0;
+			sc->sc_hard_reset = 1;
+			rv = mwx_init_hardware(sc);
+		} else {
+			rv = retry_ready;
+		}
 	}
 	if (rv == 0) {
 		sc->sc_fw_loaded = 1;
@@ -7152,6 +7169,31 @@ mwx_init_hardware(struct mwx_softc *sc)
 		return rv;
 	}
 	MWX_DEV_LOG(sc, "hardware init dma reset ok\n");
+
+	/*
+	 * On MT7902, WFSYS_SW_INIT_DONE can assert before N9 ROM finishes
+	 * clearing MT_CONN_ON_MISC (FW_N9_RDY=0x3 / FW_PWR_ON=0x1).  Wait for
+	 * the bits to settle so mwx_load_firmware() does not misread stale
+	 * FW_N9_RDY or time out on PATCH_SEM_CONTROL; fail fast with EAGAIN
+	 * if stuck so callers can escalate.
+	 */
+	if (sc->sc_hwtype == MWX_HW_MT7902) {
+		uint32_t misc = mwx_read(sc, MT_CONN_ON_MISC);
+		if (misc == UINT32_MAX) {
+			MWX_DEV_LOG(sc,
+			    "hardware init MT7902 misc inaccessible after WFSYS reset\n");
+			return EIO;
+		}
+		if ((misc & MT_TOP_MISC2_FW_N9_RDY) != 0 &&
+		    mwx_poll(sc, MT_CONN_ON_MISC, 0, MT_TOP_MISC2_FW_N9_RDY,
+		    200) != 0) {
+			MWX_DEV_LOG(sc,
+			    "hardware init MT7902 stale misc=0x%08x after WFSYS reset\n",
+			    mwx_read(sc, MT_CONN_ON_MISC));
+			(void)mwx_dma_disable(sc, 1);
+			return EAGAIN;
+		}
+	}
 
 	/*
 	 * force firmware operation mode into normal state,
@@ -12970,16 +13012,19 @@ mwx_syspm_task(void *arg)
 	ih->workloop->runAction(mwx_syspm_complete_gated, ih, sc, &completion);
 }
 
+/*
+ * MT7902 firmware times out on MCU_UNI_CMD_HIF_CTRL (0x20007) suspend on real
+ * hardware, so default MT7902 to the legacy stop + wake-reload path while
+ * preserving HIF suspend/resume as the default on MT7921/MT7922.  Boot-arg
+ * amtk_syspm=0|1 still overrides either default for diagnostics.
+ */
 static bool
-mwx_syspm_enabled(void)
+mwx_syspm_enabled(const struct mwx_softc *sc)
 {
-	static int enabled = -1;
-	if (enabled < 0) {
-		int value = 1;
-		PE_parse_boot_argn("amtk_syspm", &value, sizeof(value));
-		enabled = value != 0;
-	}
-	return enabled != 0;
+	int value = (sc != NULL && sc->sc_hwtype == MWX_HW_MT7902) ? 0 : 1;
+
+	PE_parse_boot_argn("amtk_syspm", &value, sizeof(value));
+	return value != 0;
 }
 
 IOReturn
@@ -12992,13 +13037,30 @@ MtkMwx::systemPower(bool doSuspend)
 	if (!ih || !ih->workloop)
 		return kIOReturnNotAttached;
 	IOWorkLoop *loop = ih->workloop;
-	if (loop->inGate())
+	const bool heldGate = loop->inGate();
+	IOCommandGate *gate = getMainCommandGate();
+	if (heldGate && !loop->onThread() && gate == NULL)
 		return kIOReturnNotReady;
-	bool legacy = !mwx_syspm_enabled();
+	bool legacy = !mwx_syspm_enabled(sc);
 	IOReturn status = loop->runAction(mwx_syspm_submit_gated, ih, sc,
 	    &doSuspend, &legacy);
 	if (status != kIOReturnBusy)
 		return status;
+	if (heldGate) {
+		uint64_t deadline;
+		clock_interval_to_deadline(6000, kMillisecondScale, &deadline);
+		for (;;) {
+			status = mwx_syspm_collect_gated(NULL, sc, NULL, NULL, NULL);
+			if (status != kIOReturnBusy)
+				return status;
+			if (gate->commandSleep(sc, deadline, THREAD_UNINT) != THREAD_AWAKENED) {
+				status = mwx_syspm_collect_gated(NULL, sc, NULL, NULL, NULL);
+				if (status != kIOReturnBusy)
+					return status;
+				return mwx_syspm_collect_gated(NULL, sc, &doSuspend, NULL, NULL);
+			}
+		}
+	}
 	for (unsigned i = 0; i < 600; i++) {
 		status = loop->runAction(mwx_syspm_collect_gated, ih, sc);
 		if (status != kIOReturnBusy)
@@ -13028,7 +13090,7 @@ MtkMwx::systemPowerStats(uint32_t out[9])
 void
 MtkMwx::publishHealthDiagnostics()
 {
-	if (!com || !mwxController())
+	if (!com || com->sc_detaching || !mwxController())
 		return;
 	mwxController()->setProperty("MTKWiFiDMAStalls", com->sc_dma_stalls, 32);
 	mwxController()->setProperty("MTKWiFiFullResets", com->sc_full_resets, 32);
@@ -13081,6 +13143,14 @@ mwx_suspend_legacy(struct mwx_softc *sc)
     if (ctx.was_running)
         mwx_stop_finish(sc, &ctx);
     mwx_intr_publish(sc, 0);
+    if (sc->sc_hwtype == MWX_HW_MT7902) {
+        uint32_t glo = mwx_read(sc, MT_WFDMA0_GLO_CFG);
+        if (glo != UINT32_MAX) {
+            mwx_write(sc, MT_WFDMA0_GLO_CFG, glo &
+                ~(MT_WFDMA0_GLO_CFG_TX_DMA_EN | MT_WFDMA0_GLO_CFG_RX_DMA_EN));
+            mwx_barrier(sc);
+        }
+    }
     sc->sc_suspended = 1;
     return 0;
 }

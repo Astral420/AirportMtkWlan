@@ -110,7 +110,8 @@ constexpr uint32_t MT_MCU_EVENT_MASK = MT_MCU_CMD_WAKE_RX_PCIE |
 constexpr uint32_t MT_INT_RX_DONE_WM = 0x1, MT_INT_RX_DONE_WM2 = 0x2;
 constexpr uint32_t MT_INT_TX_DONE_FWDL = 0x4, HOST_TX_DONE_INT_ENA15 = 0x8;
 constexpr uint32_t MT_INT_MCU_CMD = 0x10, MT_INT_TX_DONE_MCU_WM = 0x20;
-constexpr int MWX_HW_MT7902 = 7902, IFF_RUNNING = 1, IFF_UP = 2;
+constexpr int MWX_HW_MT7921 = 7921, MWX_HW_MT7922 = 7922, MWX_HW_MT7902 = 7902;
+constexpr int IFF_RUNNING = 1, IFF_UP = 2;
 
 struct OSObject {};
 struct IONetworkInterface {};
@@ -123,11 +124,14 @@ static uint32_t mwx_intr_firmware_mask(mwx_softc *);
 static void mwx_intr_publish(mwx_softc *, uint32_t);
 static IOReturn mwx_stop_prepare_gated(OSObject *, void *, void *, void *, void *);
 static IOReturn mwx_stop_begin(mwx_softc *, struct mwx_stop_ctx *, uint32_t);
+int mwx_dma_disable(struct mwx_softc *, int);
 
 static int sendError, ownError, quiesceError, unquiesceError, dmaReinitError, fwOwnError;
 static int enableError, inits;
+static int flrCalls, flrError, drvOwnRetryCalls, drvOwnRetryError, initHwCalls, gloWrites;
 static bool timeout, ready, reloadReady, dmaBusy, reloadRegisterInaccessible;
-static bool dummyFailsInGated;
+static bool dummyFailsInGated, gloInaccessible;
+static bool flrClearsMisc, initHwFailFirst, initHwFailLeavesMisc;
 static uint32_t status, dummyCr;
 static int sends, sleeps, freed, resets, deepSleep, fwOwn, disabledAspm, stopped;
 static int taskRemoved, timeoutRemoved, fullreset, writes, reads, gated;
@@ -143,8 +147,14 @@ static void (*interfaceInitProbe)();
 static void (*interfaceStopProbe)();
 static void (*powerSleepProbe)();
 static void (*dmaPollProbe)();
+static void (*taskAddProbe)(mwx_softc *);
 static thread_local bool onEventThread;
 static bool rejectTask, deferWorker, powerQueued, legacyMode, threadedPower;
+static bool syspmPolicyExplicit, syspmArgPresent;
+static int syspmArgValue;
+static bool nullMainGate;
+static unsigned hostSleepDeadlineMs;
+static int commandSleeps;
 static int stopPrepareError;
 static int powerSleeps;
 static int mgmtSends, mgmtOnlySends, txStarts, mgmtOnlyStarts, dataStarts;
@@ -197,13 +207,15 @@ static std::condition_variable_any pmEvents;
 static std::map<void *, unsigned> pmWakes;
 static constexpr int THREAD_UNINT = 0, THREAD_AWAKENED = 0, kMillisecondScale = 1;
 static void clock_interval_to_deadline(unsigned ms, int, uint64_t *out) {
-    *out = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now().time_since_epoch()).count() + ms;
+    unsigned effective = hostSleepDeadlineMs ? hostSleepDeadlineMs : ms;
+    *out = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now().time_since_epoch()).count() + effective;
 }
 struct IOCommandGate {
     IOReturn runAction(IOCommandGateAction fn, void *a = nullptr, void *b = nullptr) { return workloop.runAction(fn, nullptr, a, b); }
     void commandWakeup(void *event) { ++pmWakes[event]; pmEvents.notify_all(); }
     int commandSleep(void *event, uint64_t deadline, int) {
         assert(gatedDepth && !workloop.onThread());
+        ++commandSleeps;
         auto seq = pmWakes[event]; int saved = gatedDepth; gatedDepth = 0;
         for (int i = 1; i < saved; ++i) workloop.gate.unlock();
         std::unique_lock<std::recursive_mutex> lock(workloop.gate, std::adopt_lock);
@@ -220,7 +232,7 @@ static void IOFree(void *p, size_t) { free(p); }
 class MtkMwx {
 public:
     mwx_softc *com;
-    IOCommandGate *getMainCommandGate() { return &pmGate; }
+    IOCommandGate *getMainCommandGate() { return nullMainGate ? nullptr : &pmGate; }
     IOWorkLoop *getMainWorkLoop() { return &workloop; }
     IOReturn legacyPower(bool);
     IOReturn runInterfaceWork(uint32_t, bool, bool = false);
@@ -313,7 +325,23 @@ static void mwx_stop(ifnet *ifp)
     }
     ++stopped;
 }
-static int mwx_ensure_drv_own(mwx_softc *, const char *) { return ownError; }
+static int mwx_ensure_drv_own(mwx_softc *, const char *ctx)
+{
+    if (ctx && strcmp(ctx, "fullreset-retry") == 0) {
+        ++drvOwnRetryCalls;
+        return drvOwnRetryError ? drvOwnRetryError : ownError;
+    }
+    return ownError;
+}
+static int mwx_pci_flr(mwx_softc *, int)
+{
+    assert(gatedDepth == 0);
+    assert((glo & (MT_WFDMA0_GLO_CFG_TX_DMA_EN | MT_WFDMA0_GLO_CFG_RX_DMA_EN)) == 0);
+    ++flrCalls;
+    if (flrClearsMisc)
+        ready = false;
+    return flrError;
+}
 static void mwx_mcu_set_deep_sleep(mwx_softc *, int enabled)
 {
     assert(enabled == 1);
@@ -339,6 +367,8 @@ static uint32_t mwx_read(mwx_softc *, uint32_t reg)
             return UINT32_MAX;
         return dummyCr;
     case MT_WFDMA0_GLO_CFG:
+        if (gloInaccessible)
+            return UINT32_MAX;
         return dmaBusy ? (glo | MT_WFDMA0_GLO_CFG_TX_DMA_BUSY |
             MT_WFDMA0_GLO_CFG_RX_DMA_BUSY) : glo;
     case MT_CONN_ON_LPCTL:
@@ -382,6 +412,7 @@ static void mwx_write(mwx_softc *, uint32_t reg, uint32_t value)
     ++writes;
     switch (reg) {
     case MT_WFDMA0_GLO_CFG:
+        ++gloWrites;
         glo = value & ~(MT_WFDMA0_GLO_CFG_TX_DMA_BUSY | MT_WFDMA0_GLO_CFG_RX_DMA_BUSY);
         break;
     case MT_WFDMA0_HOST_INT_ENA: hostIntEna = value; break;
@@ -442,6 +473,8 @@ static int task_add(int queue, int *task)
         return 0;
     assert(!powerQueued);
     powerQueued = true;
+    if (taskAddProbe)
+        taskAddProbe(queuedPower);
     return 1;
 }
 static void runPowerWorker(mwx_softc *sc)
@@ -454,7 +487,19 @@ static void runPowerWorker(mwx_softc *sc)
         afterWorker(sc);
 }
 static void timeout_del(int *) { ++timeoutRemoved; }
-static bool mwx_syspm_enabled() { return !legacyMode; }
+static bool PE_parse_boot_argn(const char *name, void *value, size_t len)
+{
+    assert(strcmp(name, "amtk_syspm") == 0 && len == sizeof(int));
+    if (!syspmPolicyExplicit) {
+        *static_cast<int *>(value) = legacyMode ? 0 : 1;
+        return true;
+    }
+    if (syspmArgPresent) {
+        *static_cast<int *>(value) = syspmArgValue;
+        return true;
+    }
+    return false;
+}
 static void mwxSleepNsec(mwx_softc *sc, int, const char *, int)
 {
     ++powerSleeps;
@@ -475,6 +520,12 @@ static void mwx_dump_dma_state(mwx_softc *sc, const char *)
 static int mwx_init_hardware(mwx_softc *sc)
 {
     assert(sc->sc_hard_reset && !sc->sc_fw_loaded);
+    ++initHwCalls;
+    if (initHwFailFirst && initHwCalls == 1) {
+        ready = initHwFailLeavesMisc;
+        mwx_dma_enable(sc);
+        return EAGAIN;
+    }
     ready = reloadReady;
     mwx_dma_enable(sc);
     return reloadReady ? 0 : EIO;
@@ -489,13 +540,41 @@ static int mwx_init_hw(ifnet *ifp)
     ifp->if_flags |= IFF_RUNNING;
     return 0;
 }
+enum { MWX_FF_PHASE_INIT_HW = 3 };
+static void mwx_ff_record_phase(mwx_softc *, uint32_t, int32_t, uint32_t, uint32_t) {}
 
 static IOReturn mwx_stop_begin(mwx_softc *, mwx_stop_ctx *, uint32_t);
 static int mwx_init(ifnet *);
 IOReturn MtkMwx::runInterfaceWork(uint32_t token, bool start, bool) {
-    assert(!workloop.inGate());
-    if (start) return mwx_init(&com->sc_ic.ic_if) == 0 ? kIOReturnSuccess : kIOReturnError;
-    mwx_stop_ctx ctx = {}; auto status = mwx_stop_begin(com, &ctx, token);
-    if (status == kIOReturnSuccess && ctx.was_running) mwx_stop_finish(com, &ctx);
-    return status;
+    if (!workloop.inGate()) {
+        if (start) return mwx_init(&com->sc_ic.ic_if) == 0 ? kIOReturnSuccess : kIOReturnError;
+        mwx_stop_ctx ctx = {}; auto status = mwx_stop_begin(com, &ctx, token);
+        if (status == kIOReturnSuccess && ctx.was_running) mwx_stop_finish(com, &ctx);
+        return status;
+    }
+    bool done = false;
+    IOReturn result = kIOReturnError;
+    std::thread worker([&] {
+        assert(!workloop.inGate());
+        IOReturn r = kIOReturnError;
+        if (start) {
+            r = mwx_init(&com->sc_ic.ic_if) == 0 ? kIOReturnSuccess : kIOReturnError;
+        } else {
+            mwx_stop_ctx ctx = {};
+            r = mwx_stop_begin(com, &ctx, token);
+            if (r == kIOReturnSuccess && ctx.was_running) mwx_stop_finish(com, &ctx);
+        }
+        workloop.runAction([](OSObject *, void *a, void *b, void *c, void *) -> IOReturn {
+            *static_cast<IOReturn *>(a) = *static_cast<IOReturn *>(b);
+            *static_cast<bool *>(c) = true;
+            pmGate.commandWakeup(c);
+            return kIOReturnSuccess;
+        }, nullptr, &result, &r, &done);
+    });
+    uint64_t deadline;
+    clock_interval_to_deadline(6000, kMillisecondScale, &deadline);
+    while (!done)
+        pmGate.commandSleep(&done, deadline, THREAD_UNINT);
+    worker.join();
+    return result;
 }

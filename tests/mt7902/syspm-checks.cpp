@@ -5,6 +5,7 @@ static void resetFixture()
     quiesce = unquiesce = reinitRuns = dmaResets = polls = refills = 0;
     sendError = ownError = quiesceError = unquiesceError = dmaReinitError = fwOwnError = 0;
     enableError = inits = 0;
+    flrCalls = flrError = drvOwnRetryCalls = drvOwnRetryError = initHwCalls = gloWrites = 0;
     mgmtSends = mgmtOnlySends = txStarts = mgmtOnlyStarts = dataStarts = 0;
     amsduPurges = prepareRuns = outsideGateDelays = gatedDepth = 0;
     txHasRoom = true;
@@ -12,7 +13,8 @@ static void resetFixture()
     status = 0;
     timeout = false;
     ready = reloadReady = true;
-    dmaBusy = reloadRegisterInaccessible = dummyFailsInGated = false;
+    dmaBusy = reloadRegisterInaccessible = dummyFailsInGated = gloInaccessible = false;
+    flrClearsMisc = initHwFailFirst = initHwFailLeavesMisc = false;
     dummyCr = 0;
     glo = hostIntEna = pcieIntEna = mcuIntEna = 0;
     postedHost = postedMcu = dmaIndex = 0;
@@ -20,8 +22,14 @@ static void resetFixture()
     wakeOverlapProbe = nullptr;
     beforeWorker = afterWorker = beforePublication = nullptr;
     powerSleepProbe = dmaPollProbe = nullptr;
+    taskAddProbe = nullptr;
     beforeRebuild = interfaceInitProbe = interfaceStopProbe = nullptr;
     onEventThread = rejectTask = deferWorker = powerQueued = legacyMode = false;
+    syspmPolicyExplicit = syspmArgPresent = false;
+    syspmArgValue = 0;
+    nullMainGate = false;
+    hostSleepDeadlineMs = 0;
+    commandSleeps = 0;
     powerSleeps = 0; stopPrepareError = 0; threadedPower = false;
     req.fill(0xff);
 }
@@ -792,6 +800,325 @@ static bool associatedShutdownIsGated(bool associated, bool txFull)
         txStarts == 1 && mgmtOnlyStarts == 1 && dataStarts == 0;
 }
 
+static bool inGateSetPowerAwake(int chip)
+{
+    resetFixture();
+    mwx_softc sc;
+    sc.sc_hwtype = chip;
+    queuedPower = &sc;
+    AirportMtkWlanHal hal(sc);
+    PolicyMaker policy;
+    NetInterface net;
+    AirportItlwm controller{&hal, &policy, &net, &net};
+    controller.power_state = 0;
+    apple80211_power_data onReq{1, {1, 0, 0, 0}};
+    bool stillGated = false;
+    const IOReturn res = workloop.runAction([](OSObject *, void *a, void *b, void *c, void *) -> IOReturn {
+        auto *ctrl = static_cast<AirportItlwm *>(a);
+        auto *req = static_cast<apple80211_power_data *>(b);
+        assert(workloop.inGate() && !workloop.onThread());
+        IOReturn r = ctrl->setPOWER(nullptr, req);
+        *static_cast<bool *>(c) = workloop.inGate();
+        return r;
+    }, &interruptHandle, &controller, &onReq, &stillGated);
+    return res == kIOReturnSuccess && stillGated && !workloop.inGate() &&
+        inits == 1 && powerSleeps == 0 && controller.power_state == 1 &&
+        controller.powerRequests == 1 && controller.stats == 1 &&
+        net.messages == 1 &&
+        (sc.sc_ic.ic_if.if_flags & (IFF_UP | IFF_RUNNING)) == (IFF_UP | IFF_RUNNING);
+}
+
+static bool inGateSetPowerSuspended(int chip)
+{
+    resetFixture();
+    mwx_softc sc;
+    sc.sc_hwtype = chip;
+    sc.sc_suspended = sc.sc_sys_suspended = true;
+    queuedPower = &sc;
+    AirportMtkWlanHal hal(sc);
+    PolicyMaker policy;
+    NetInterface net;
+    AirportItlwm controller{&hal, &policy, &net, &net};
+    controller.power_state = 0;
+    static std::thread *asyncWorker;
+    std::thread worker;
+    asyncWorker = &worker;
+    taskAddProbe = [](mwx_softc *target) {
+        *asyncWorker = std::thread([target] {
+            /* Wait until commandSleep releases the gate, then inject one spurious wakeup. */
+            workloop.runAction([](OSObject *, void *arg, void *, void *, void *) -> IOReturn {
+                auto *s = static_cast<mwx_softc *>(arg);
+                assert(s->sc_syspm_request == MWX_SYSPM_REQUEST_WAITING);
+                pmGate.commandWakeup(s);
+                return kIOReturnSuccess;
+            }, &interruptHandle, target);
+            runPowerWorker(target);
+        });
+    };
+    apple80211_power_data onReq{1, {1, 0, 0, 0}};
+    bool stillGated = false;
+    int sleepsBeforeEnable = 0;
+    interfaceInitProbe = nullptr;
+    const IOReturn res = workloop.runAction([](OSObject *, void *a, void *b, void *c, void *) -> IOReturn {
+        auto *ctrl = static_cast<AirportItlwm *>(a);
+        auto *req = static_cast<apple80211_power_data *>(b);
+        assert(workloop.inGate() && !workloop.onThread());
+        IOReturn r = ctrl->setPOWER(nullptr, req);
+        *static_cast<bool *>(c) = workloop.inGate();
+        return r;
+    }, &interruptHandle, &controller, &onReq, &stillGated);
+    if (worker.joinable())
+        worker.join();
+    taskAddProbe = nullptr;
+    sleepsBeforeEnable = commandSleeps;
+    return res == kIOReturnSuccess && stillGated && !workloop.inGate() &&
+        powerSleeps == 0 && sleepsBeforeEnable >= 2 && sends == 1 &&
+        !sc.sc_suspended && !sc.sc_sys_suspended && !sc.sc_syspm_recovery &&
+        sc.sc_syspm_request == MWX_SYSPM_REQUEST_IDLE &&
+        dmaRunning() && ringIrqsArmed(sc) && mcuIrqsArmed() &&
+        inits == 1 && controller.power_state == 1 &&
+        controller.powerRequests == 1 && controller.stats == 1 &&
+        net.messages == 1 &&
+        (sc.sc_ic.ic_if.if_flags & (IFF_UP | IFF_RUNNING)) == (IFF_UP | IFF_RUNNING);
+}
+
+static bool inGateSetPowerTimeoutAndNullGate()
+{
+    resetFixture();
+    mwx_softc sc;
+    sc.sc_suspended = sc.sc_sys_suspended = true;
+    queuedPower = &sc;
+    deferWorker = true;
+    hostSleepDeadlineMs = 25;
+    AirportMtkWlanHal hal(sc);
+    PolicyMaker policy;
+    NetInterface net;
+    AirportItlwm controller{&hal, &policy, &net, &net};
+    controller.power_state = 0;
+    apple80211_power_data onReq{1, {1, 0, 0, 0}};
+    bool stillGated = false;
+    const IOReturn timedOut = workloop.runAction([](OSObject *, void *a, void *b, void *c, void *) -> IOReturn {
+        auto *ctrl = static_cast<AirportItlwm *>(a);
+        auto *req = static_cast<apple80211_power_data *>(b);
+        IOReturn r = ctrl->setPOWER(nullptr, req);
+        *static_cast<bool *>(c) = workloop.inGate();
+        return r;
+    }, &interruptHandle, &controller, &onReq, &stillGated);
+    if (timedOut != kIOReturnTimeout || !stillGated || workloop.inGate() ||
+        powerSleeps != 0 || commandSleeps != 1 || inits != 0 ||
+        controller.power_state != 0 || net.messages != 0 ||
+        sc.sc_syspm_request != MWX_SYSPM_REQUEST_ABANDONED)
+        return false;
+    runPowerWorker(&sc);
+    if (sc.sc_syspm_request != MWX_SYSPM_REQUEST_IDLE || sc.sc_suspended)
+        return false;
+
+    /* Missing main command gate rejects in-gate non-event-thread callers before submission. */
+    resetFixture();
+    sc.sc_suspended = sc.sc_sys_suspended = true;
+    queuedPower = &sc;
+    nullMainGate = true;
+    MtkMwx halNull{&sc};
+    stillGated = false;
+    const IOReturn noGate = workloop.runAction([](OSObject *, void *a, void *b, void *, void *) -> IOReturn {
+        auto *h = static_cast<MtkMwx *>(a);
+        IOReturn r = h->systemPower(false);
+        *static_cast<bool *>(b) = workloop.inGate();
+        return r;
+    }, &interruptHandle, &halNull, &stillGated);
+    return noGate == kIOReturnNotReady && stillGated && !powerQueued &&
+        sc.sc_syspm_request == MWX_SYSPM_REQUEST_IDLE;
+}
+
+static bool mt7902DefaultLegacySyspm()
+{
+    // 1. MT7902 default (boot-arg absent): legacy stop + wake reload, zero HIF sends
+    resetFixture();
+    syspmPolicyExplicit = true;
+    mwx_softc sc;
+    sc.sc_hwtype = MWX_HW_MT7902;
+    sc.sc_ic.ic_if.if_flags = IFF_UP | IFF_RUNNING;
+    queuedPower = &sc;
+    if (mwx_syspm_enabled(&sc))
+        return false;
+    AirportMtkWlanHal hal(sc);
+    PolicyMaker policy;
+    NetInterface net;
+    AirportItlwm controller{&hal, &policy, &net, &net};
+    controller.power_state = 1;
+    controller.pmPowerState = kPowerStateOn;
+    if (!requestPublicPower(controller, policy, kPowerStateOff) ||
+        controller.sleepStatus != kIOReturnSuccess || sends != 0 ||
+        !sc.sc_suspended || sc.sc_sys_suspended || sc.sc_syspm_failures != 0 ||
+        sc.sc_syspm_suspends != 1)
+        return false;
+    if (!requestPublicPower(controller, policy, kPowerStateOn) ||
+        controller.wakeStatus != kIOReturnSuccess || sends != 0 ||
+        fullreset != 1 || sc.sc_syspm_fw_reloads != 1 ||
+        sc.sc_syspm_resumes != 1 || sc.sc_syspm_failures != 0 ||
+        sc.sc_suspended || sc.sc_sys_suspended || !ringIrqsArmed(sc) ||
+        !dmaRunning() || inits != 1 || net.messages != 1 ||
+        (sc.sc_ic.ic_if.if_flags & (IFF_UP | IFF_RUNNING)) != (IFF_UP | IFF_RUNNING))
+        return false;
+
+    // 2. MT7902 explicit amtk_syspm=1 diagnostic override still enables HIF suspend/resume
+    resetFixture();
+    syspmPolicyExplicit = true;
+    syspmArgPresent = true;
+    syspmArgValue = 1;
+    sc = mwx_softc{};
+    sc.sc_hwtype = MWX_HW_MT7902;
+    sc.sc_ic.ic_if.if_flags = IFF_UP | IFF_RUNNING;
+    queuedPower = &sc;
+    if (!mwx_syspm_enabled(&sc))
+        return false;
+    MtkMwx hifHal{&sc};
+    if (hifHal.systemPower(true) != kIOReturnSuccess || sends != 1 ||
+        !sc.sc_sys_suspended || fullreset != 0)
+        return false;
+    if (hifHal.systemPower(false) != kIOReturnSuccess || sends != 2 ||
+        sc.sc_sys_suspended || fullreset != 0)
+        return false;
+
+    // 3. MT7902 explicit amtk_syspm=0 stays legacy
+    resetFixture();
+    syspmPolicyExplicit = true;
+    syspmArgPresent = true;
+    syspmArgValue = 0;
+    sc.sc_hwtype = MWX_HW_MT7902;
+    if (mwx_syspm_enabled(&sc))
+        return false;
+
+    // 4. MT7921 and MT7922 default (boot-arg absent): HIF suspend/resume unchanged
+    for (int chip : {MWX_HW_MT7921, MWX_HW_MT7922}) {
+        resetFixture();
+        syspmPolicyExplicit = true;
+        mwx_softc c;
+        c.sc_hwtype = chip;
+        c.sc_ic.ic_if.if_flags = IFF_UP | IFF_RUNNING;
+        queuedPower = &c;
+        if (!mwx_syspm_enabled(&c))
+            return false;
+        MtkMwx h{&c};
+        if (h.systemPower(true) != kIOReturnSuccess || sends != 1 ||
+            !c.sc_sys_suspended || fullreset != 0)
+            return false;
+        if (h.systemPower(false) != kIOReturnSuccess || sends != 2 ||
+            c.sc_sys_suspended || fullreset != 0)
+            return false;
+
+        // 5. MT7921 and MT7922 explicit amtk_syspm=0 opt-out still uses legacy
+        resetFixture();
+        syspmPolicyExplicit = true;
+        syspmArgPresent = true;
+        syspmArgValue = 0;
+        c = mwx_softc{};
+        c.sc_hwtype = chip;
+        c.sc_ic.ic_if.if_flags = IFF_UP | IFF_RUNNING;
+        queuedPower = &c;
+        if (mwx_syspm_enabled(&c))
+            return false;
+        MtkMwx hLegacy{&c};
+        if (hLegacy.systemPower(true) != kIOReturnSuccess || sends != 0 ||
+            !c.sc_suspended || c.sc_sys_suspended)
+            return false;
+        if (hLegacy.systemPower(false) != kIOReturnSuccess || sends != 0 ||
+            fullreset != 1 || c.sc_syspm_fw_reloads != 1)
+            return false;
+    }
+    return true;
+}
+
+static bool mt7902ProposalESuspendParkAndFlrEscalation()
+{
+    /* Hunk E1: MT7902 legacy suspend parks WFDMA TX/RX; 7921/7922 leave GLO_CFG untouched. */
+    resetFixture();
+    mwx_softc sc7902;
+    sc7902.sc_hwtype = MWX_HW_MT7902;
+    glo = MT_WFDMA0_GLO_CFG_TX_DMA_EN | MT_WFDMA0_GLO_CFG_RX_DMA_EN;
+    if (mwx_suspend_legacy(&sc7902) != 0 || !sc7902.sc_suspended || dmaRunning())
+        return false;
+
+    resetFixture();
+    mwx_softc sc7902BadBar;
+    sc7902BadBar.sc_hwtype = MWX_HW_MT7902;
+    glo = MT_WFDMA0_GLO_CFG_TX_DMA_EN | MT_WFDMA0_GLO_CFG_RX_DMA_EN;
+    gloInaccessible = true;
+    const int gloWritesBefore = gloWrites;
+    if (mwx_suspend_legacy(&sc7902BadBar) != 0 || !sc7902BadBar.sc_suspended ||
+        !dmaRunning() || gloWrites != gloWritesBefore)
+        return false;
+
+    for (int chip : {MWX_HW_MT7921, MWX_HW_MT7922}) {
+        resetFixture();
+        mwx_softc scOther;
+        scOther.sc_hwtype = chip;
+        glo = MT_WFDMA0_GLO_CFG_TX_DMA_EN | MT_WFDMA0_GLO_CFG_RX_DMA_EN;
+        if (mwx_suspend_legacy(&scOther) != 0 || !scOther.sc_suspended || !dmaRunning())
+            return false;
+    }
+
+    /* Hunk E3a: MT7902 fullreset retry escalates to DMA disable + PCIe FLR on stale misc. */
+    resetFixture();
+    mwx_softc scFlr;
+    scFlr.sc_hwtype = MWX_HW_MT7902;
+    initHwFailFirst = true;
+    initHwFailLeavesMisc = true;
+    flrClearsMisc = true;
+    reloadReady = true;
+    if (mwx_fullreset(&scFlr, nullptr) != 0 || flrCalls != 1 ||
+        drvOwnRetryCalls != 1 || initHwCalls != 2 || !scFlr.sc_fw_loaded)
+        return false;
+
+    /* Hunk E3b: MT7902 fullreset retry does NOT call FLR when misc == 0. */
+    resetFixture();
+    mwx_softc scCleanMisc;
+    scCleanMisc.sc_hwtype = MWX_HW_MT7902;
+    initHwFailFirst = true;
+    initHwFailLeavesMisc = false;
+    reloadReady = true;
+    if (mwx_fullreset(&scCleanMisc, nullptr) != 0 || flrCalls != 0 ||
+        drvOwnRetryCalls != 1 || initHwCalls != 2 || !scCleanMisc.sc_fw_loaded)
+        return false;
+
+    /* Hunk E3c: MT7902 fullreset retry does NOT call FLR when misc == UINT32_MAX. */
+    resetFixture();
+    mwx_softc scInaccessible;
+    scInaccessible.sc_hwtype = MWX_HW_MT7902;
+    initHwFailFirst = true;
+    reloadRegisterInaccessible = true;
+    reloadReady = false;
+    if (mwx_fullreset(&scInaccessible, nullptr) == 0 || flrCalls != 0 ||
+        drvOwnRetryCalls != 1 || initHwCalls != 2)
+        return false;
+
+    /* Hunk E3d: MT7902 fullreset retry stops before attempt 2 if driver-own fails. */
+    resetFixture();
+    mwx_softc scOwnFail;
+    scOwnFail.sc_hwtype = MWX_HW_MT7902;
+    initHwFailFirst = true;
+    initHwFailLeavesMisc = true;
+    flrClearsMisc = true;
+    drvOwnRetryError = EIO;
+    if (mwx_fullreset(&scOwnFail, nullptr) != EIO || flrCalls != 1 ||
+        drvOwnRetryCalls != 1 || initHwCalls != 1 || scOwnFail.sc_fw_loaded)
+        return false;
+
+    /* Hunk E3e: MT7921/MT7922 fullreset retry never triggers FLR or MT7902 drv-own retry. */
+    for (int chip : {MWX_HW_MT7921, MWX_HW_MT7922}) {
+        resetFixture();
+        mwx_softc scParity;
+        scParity.sc_hwtype = chip;
+        initHwFailFirst = true;
+        initHwFailLeavesMisc = true;
+        reloadReady = true;
+        if (mwx_fullreset(&scParity, nullptr) != 0 || flrCalls != 0 ||
+            drvOwnRetryCalls != 0 || initHwCalls != 2 || !scParity.sc_fw_loaded)
+            return false;
+    }
+    return true;
+}
+
 int main()
 {
     for (int chip : {7902, 7922}) {
@@ -893,6 +1220,16 @@ int main()
         {"PM Off without an association sends no deauth",
             associatedShutdownIsGated(false, false)},
         {"all four newly asserted EN or BUSY bits block retained refill", activeDmaAbortsRetainedRefill()},
+        {"in-gate setPOWER(1) while awake enables MT7902", inGateSetPowerAwake(7902)},
+        {"in-gate setPOWER(1) while awake enables MT7922", inGateSetPowerAwake(7922)},
+        {"in-gate setPOWER(1) while suspended wakes via commandSleep on MT7902", inGateSetPowerSuspended(7902)},
+        {"in-gate setPOWER(1) while suspended wakes via commandSleep on MT7922", inGateSetPowerSuspended(7922)},
+        {"in-gate setPOWER(1) timeout abandons cleanly and missing gate rejects",
+            inGateSetPowerTimeoutAndNullGate()},
+        {"MT7902 defaults to legacy stop+reload syspm while MT7921/7922 keep HIF default",
+            mt7902DefaultLegacySyspm()},
+        {"MT7902 Proposal E parks DMA on legacy suspend and escalates FLR on stale fullreset misc",
+            mt7902ProposalESuspendParkAndFlrEscalation()},
     };
     for (const auto &check : wake) {
         printf("%s wake %s\n", check.passed ? "PASS" : "FAIL", check.name);

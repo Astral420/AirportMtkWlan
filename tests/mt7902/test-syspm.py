@@ -41,7 +41,7 @@ def main():
         "mwx_sys_suspend", "mwx_sys_resume_reload", "mwx_sys_resume_work", "mwx_syspm_begin_wake_gated",
         "mwx_suspend_legacy",
         "mwx_syspm_submit_gated", "mwx_syspm_complete_gated", "mwx_syspm_collect_gated",
-        "mwx_syspm_task",
+        "mwx_syspm_task", "mwx_syspm_enabled",
         "mwx_resume_legacy",
         "mwx_iface_claim_gated", "mwx_iface_owned",
         "mwx_iface_change_gated", "mwx_iface_finish_gated",
