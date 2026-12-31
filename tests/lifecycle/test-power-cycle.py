@@ -201,6 +201,9 @@ static int mt7921_mcu_set_tx(mwx_softc *, mwx_vif *) { return 0; }
 static int mt7921_mcu_set_sniffer(mwx_softc *, int) { return 0; }
 static int mt7921_mcu_set_rx_filter(mwx_softc *, uint32_t, uint8_t, uint32_t) { return 0; }
 static int mwx_mt7902_start_rx_path(mwx_softc *) { return 0; }
+enum { MWX_FF_PHASE_RESET = 7 };
+static void mwx_ff_begin_generation(mwx_softc *, uint32_t) {}
+static void mwx_ff_record_phase(mwx_softc *, uint32_t, int32_t, uint32_t, uint32_t) {}
 static int mt7921_mcu_set_beacon_filter(mwx_softc *, int) { return 0; }
 static int mt7921_mcu_hw_scan_cancel(mwx_softc *) { calls.push_back("scan_cancel"); return 0; }
 static int mt7921_mcu_set_associated_bss(mwx_softc *, int en) {

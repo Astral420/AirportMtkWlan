@@ -740,6 +740,12 @@ void AirportItlwmSkywalkInterface::finishWCLJoin(uint16_t status, uint16_t reaso
     instance->postMessage(this, AirportWCL::ConnectComplete, &event, sizeof(event), true);
     if (status) {
         portAuthorized = false;
+        assocNotified = firstBeaconNotified = false;
+        wclAssociatedBeacons = 0;
+        wclLqmBeacons = 0;
+        wclLqmReportedBeacons = 0;
+        wclBssValid = false;
+        bzero(wclBeaconInfo, sizeof(wclBeaconInfo));
         updateWCLLinkQuality(true);
         ieee80211com *ic = fHalService->get80211Controller();
         ic->ic_wcl_join_requested = false;
@@ -782,6 +788,8 @@ IOReturn AirportItlwmSkywalkInterface::leaveWCLNetwork()
     wclLqmBeacons = 0;
     wclLqmReportedBeacons = 0;
     wclBssValid = false;
+    assocNotified = firstBeaconNotified = false;
+    bzero(wclBeaconInfo, sizeof(wclBeaconInfo));
     disassocIsVoluntary = true;
     ic->ic_deauth_reason = IEEE80211_REASON_AUTH_LEAVE;
     if (ic->ic_state > IEEE80211_S_SCAN)
@@ -874,6 +882,12 @@ void AirportItlwmSkywalkInterface::handleWCLEvent(int code, void *data)
                 finishWCLScan(ic->ic_wcl_mac_reconfig ? kIOReturnAborted : kIOReturnOffline);
                 finishWCLJoin(1, 0, kIOReturnOffline);
                 portAuthorized = false;
+                assocNotified = firstBeaconNotified = false;
+                wclAssociatedBeacons = 0;
+                wclLqmBeacons = 0;
+                wclLqmReportedBeacons = 0;
+                wclBssValid = false;
+                bzero(wclBeaconInfo, sizeof(wclBeaconInfo));
                 updateWCLLinkQuality(true);
                 ic->ic_wcl_join_requested = false;
                 clearWCLPMKSA();
@@ -998,6 +1012,12 @@ void AirportItlwmSkywalkInterface::handleWCLEvent(int code, void *data)
             break;
         case IEEE80211_EVT_STA_DEAUTH: {
             portAuthorized = false;
+            assocNotified = firstBeaconNotified = false;
+            wclAssociatedBeacons = 0;
+            wclLqmBeacons = 0;
+            wclLqmReportedBeacons = 0;
+            wclBssValid = false;
+            bzero(wclBeaconInfo, sizeof(wclBeaconInfo));
             updateWCLLinkQuality(true);
             AirportWCL::DeauthEvent event = {};
             event.reason = ic->ic_deauth_reason;

@@ -83,6 +83,7 @@ tests=(
 	"test-init-bytes|"
 	"test-newstate|"
 )
+	"test-wcl-lqm-awdl|"
 
 results=()
 ran=0

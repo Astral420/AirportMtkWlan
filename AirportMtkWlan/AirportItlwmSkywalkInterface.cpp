@@ -1181,6 +1181,12 @@ IOReturn AirportItlwmSkywalkInterface::getAWDL_RSDB_CAPS(apple80211_rsdb_capabil
     cap->flags = 0;
     return kIOReturnSuccess;
 #elif defined(AIRPORT_WCL) && __IO80211_TARGET == __MAC_26_0
+    if (instance && instance->isMT7902()) {
+        cap->cores = 1;
+        cap->rsdb = 0;
+        cap->flags = 0;
+        return kIOReturnSuccess;
+    }
     const bool probe = mtk_awdl_diagnostics_enabled();
     cap->cores = probe ? 1 : 2;
     if (probe) {
@@ -1213,6 +1219,10 @@ IOReturn AirportItlwmSkywalkInterface::setVIRTUAL_IF_CREATE(apple80211_virt_if_c
     XYLog("%s: virtual interface role %u unsupported on this target\n", __FUNCTION__, data->role);
     return kIOReturnUnsupported;
 #elif defined(AIRPORT_WCL) && __IO80211_TARGET == __MAC_26_0
+    if (instance && instance->isMT7902()) {
+        XYLog("%s: virtual interface role %u unsupported on MT7902\n", __FUNCTION__, data->role);
+        return kIOReturnUnsupported;
+    }
     if (mtk_awdl_diagnostics_enabled()) {
         setProperty("MtkAwdlProbeCreateRequested", true);
         setProperty("MtkAwdlRequestedRole", data->role, 32);
@@ -1227,8 +1237,9 @@ IOReturn AirportItlwmSkywalkInterface::setVIRTUAL_IF_CREATE(apple80211_virt_if_c
 #else
     int no_awdl = 0;
     PE_parse_boot_argn("-mtknoawdl", &no_awdl, sizeof(no_awdl));
-    if (no_awdl) {
-        XYLog("%s: virtual interface creation disabled (-mtknoawdl)\n", __FUNCTION__);
+    if (no_awdl || (instance && instance->isMT7902())) {
+        XYLog("%s: virtual interface creation disabled (%s)\n", __FUNCTION__,
+              (instance && instance->isMT7902()) ? "unsupported-chip" : "-mtknoawdl");
         return kIOReturnUnsupported;
     }
 

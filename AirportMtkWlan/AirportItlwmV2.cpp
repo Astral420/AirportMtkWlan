@@ -925,6 +925,11 @@ bool AirportItlwm::start(IOService *provider)
         } else if (!mtkAwdlTahoeAbiMatches()) {
             setProperty("MtkAwdlAutoArmed", false);
             setProperty("MtkAwdlDisableReason", "abi-mismatch");
+        } else if (isMT7902()) {
+            setProperty("MtkAwdlAutoArmed", false);
+            setProperty("MtkAwdlDisableReason", "unsupported-chip");
+            setProperty("MtkAwdlChipMode", "mt7902");
+            IOLog("MTK AWDL: disabled for MT7902 on Tahoe\n");
         } else if (awdlRegistrationLock) {
             IOLockLock(awdlRegistrationLock);
             if (!awdlStopping) {
@@ -1702,7 +1707,7 @@ getCARD_CAPABILITIES(OSObject *object,
     PE_parse_boot_argn("-mtkrsdb", &allow_rsdb, sizeof(allow_rsdb));
 
 #if defined(MTK_NATIVE_AWDL) && defined(AIRPORT_WCL) && __IO80211_TARGET == __MAC_26_0
-    const bool awdlProbe = mtk_awdl_diagnostics_enabled();
+    const bool awdlProbe = !isMT7902() && mtk_awdl_diagnostics_enabled();
     bool dualBand = false;
     if (awdlProbe) {
         cd->capabilities[4] |= (1 << 0);
@@ -1728,7 +1733,7 @@ getCARD_CAPABILITIES(OSObject *object,
         IOLog("MTK AWDL: CARD_CAPABILITIES replied, AWDL=%u dualBand=%u\n", awdlProbe, dualBand);
     }
 #elif !defined(MTK_WIFI_ONLY) && !defined(AIRPORT_WCL)
-    if (!no_awdl) {
+    if (!no_awdl && !isMT7902()) {
         cd->capabilities[4] |= (1 << 0);
         cd->capabilities[9] |= (1 << 0);
     }
@@ -2307,8 +2312,9 @@ IO80211VirtualInterface* AirportItlwm::createVirtualInterface(ether_addr *ea, UI
 #endif
     int no_awdl = 0;
     PE_parse_boot_argn("-mtknoawdl", &no_awdl, sizeof(no_awdl));
-    if (no_awdl) {
-        XYLog("%s: virtual interface creation disabled (-mtknoawdl)\n", __FUNCTION__);
+    if (no_awdl || isMT7902()) {
+        XYLog("%s: virtual interface creation disabled (%s)\n", __FUNCTION__,
+              isMT7902() ? "unsupported-chip" : "-mtknoawdl");
         return NULL;
     }
 
@@ -2350,7 +2356,7 @@ IO80211VirtualInterface* AirportItlwm::createVirtualInterface(ether_addr *ea, UI
 #else
 IO80211VirtualInterface* AirportItlwm::createVirtualInterface(ether_addr *address, UInt role)
 {
-    if (mtk_awdl_diagnostics_enabled() && role == APPLE80211_VIF_AWDL && address) {
+    if (!isMT7902() && mtk_awdl_diagnostics_enabled() && role == APPLE80211_VIF_AWDL && address) {
         setProperty("MtkAwdlProbeFactoryRequested", true);
         setProperty("MtkAwdlStage", "allocating-interface");
         auto *interface = new MtkAWDLInterface;
@@ -2524,6 +2530,11 @@ SInt32 AirportItlwm::disableVirtualInterface(IO80211VirtualInterface *vif)
 bool AirportItlwm::isMT7922()
 {
     return fHalService && fHalService->isMT7922();
+}
+
+bool AirportItlwm::isMT7902()
+{
+    return fHalService && fHalService->isMT7902();
 }
 
 

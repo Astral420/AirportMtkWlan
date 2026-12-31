@@ -184,6 +184,7 @@ public:
     int16_t getBSSNoise() override;
     bool is5GBandSupport() override;
     bool isMT7922() override;
+    bool isMT7902() override;
     int getTxNSS() override;
     const char *getFirmwareName() override;
     UInt32 supportedFeatures() override;

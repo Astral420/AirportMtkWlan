@@ -227,6 +227,7 @@ public:
     virtual SInt32 enableVirtualInterface(IO80211VirtualInterface *vif) override;
     virtual SInt32 disableVirtualInterface(IO80211VirtualInterface *vif) override;
     bool isMT7922();
+    bool isMT7902();
     IO80211VirtualInterface *getAwdlInterface() const { return fAwdlIf; }
 #if defined(MTK_NATIVE_AWDL) && defined(AIRPORT_WCL) && __IO80211_TARGET == __MAC_26_0
     void observeAwdlAction(mbuf_t, uint32_t channel, int32_t rssi);

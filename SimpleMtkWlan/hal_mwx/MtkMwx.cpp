@@ -558,6 +558,38 @@ enum {
 
 struct mwx_mac_drain;
 
+/*
+ * Minimal default-safe first-fault state (fixed-size host-only record).
+ * Hard budget: 64 added log records per adapter attachment, retained across
+ * firmware reload/reset. Numeric phase/return/CID/seq values only; zero extra
+ * MMIO or MCU traffic.
+ */
+enum mwx_ff_phase : uint32_t {
+	MWX_FF_PHASE_NONE = 0,
+	MWX_FF_PHASE_ATTACH = 1,
+	MWX_FF_PHASE_PREINIT = 2,
+	MWX_FF_PHASE_INIT_HW = 3,
+	MWX_FF_PHASE_SCAN = 4,
+	MWX_FF_PHASE_AUTH = 5,
+	MWX_FF_PHASE_RUN = 6,
+	MWX_FF_PHASE_RESET = 7,
+	MWX_FF_PHASE_SYSPM = 8,
+};
+
+#define MWX_FF_LOG_BUDGET 64U
+
+struct mwx_first_fault {
+	uint32_t generation;      /* incremented on attach and recovery/reset */
+	uint32_t last_phase;      /* last entered/completed phase */
+	uint32_t first_err_phase; /* latched first-error phase for this generation */
+	int32_t  first_err_code;  /* latched first non-zero return code */
+	uint32_t first_err_cid;   /* optional MCU CID (0 if N/A) */
+	uint32_t first_err_seq;   /* optional MCU/scan sequence (0 if N/A) */
+	uint32_t log_used;        /* attachment-lifetime log count, capped at 64 */
+	uint32_t log_suppressed;  /* transitions after budget exhaustion */
+	uint8_t  first_err_latched;
+};
+
 /* Firmware result for the guarded MT7902 startup SET_RX_PATH. */
 struct mwx_rx_path_result {
 	uint8_t		ext_cid;
@@ -732,6 +764,7 @@ struct mwx_softc {
 	uint32_t		sc_mcu_cmd_irqs;
 	uint32_t		sc_last_mcu_cmd;
 	uint32_t		sc_mcu_timeouts;
+	struct mwx_first_fault	sc_ff;
 	uint32_t		sc_tx_full_cnt;	/* output paused: no TXWI / ring slot */
 #if MTK_PERF
 	uint64_t		sc_tx_pause_started;
@@ -1248,30 +1281,77 @@ mwx_poll(struct mwx_softc *sc, uint32_t reg, uint32_t val, uint32_t mask,
 	return ETIMEDOUT;
 }
 
+static void
+mwx_ff_begin_generation(struct mwx_softc *sc, uint32_t phase)
+{
+	if (sc == NULL || sc->sc_detaching)
+		return;
+	sc->sc_ff.generation++;
+	sc->sc_ff.last_phase = phase;
+	sc->sc_ff.first_err_latched = 0;
+	sc->sc_ff.first_err_phase = MWX_FF_PHASE_NONE;
+	sc->sc_ff.first_err_code = 0;
+	sc->sc_ff.first_err_cid = 0;
+	sc->sc_ff.first_err_seq = 0;
+	if (sc->sc_ff.log_used < MWX_FF_LOG_BUDGET) {
+		sc->sc_ff.log_used++;
+		MWX_DEV_LOG(sc, "ff gen=%u phase=%u begin\n",
+		    sc->sc_ff.generation, phase);
+	} else {
+		sc->sc_ff.log_suppressed++;
+	}
+}
+
+static void
+mwx_ff_record_phase(struct mwx_softc *sc, uint32_t phase, int32_t rv,
+    uint32_t cid, uint32_t seq)
+{
+	if (sc == NULL || sc->sc_detaching)
+		return;
+	sc->sc_ff.last_phase = phase;
+	if (rv != 0 && !sc->sc_ff.first_err_latched) {
+		sc->sc_ff.first_err_latched = 1;
+		sc->sc_ff.first_err_phase = phase;
+		sc->sc_ff.first_err_code = rv;
+		sc->sc_ff.first_err_cid = cid;
+		sc->sc_ff.first_err_seq = seq;
+	}
+	if (sc->sc_ff.log_used < MWX_FF_LOG_BUDGET) {
+		sc->sc_ff.log_used++;
+		MWX_DEV_LOG(sc, "ff gen=%u phase=%u rv=%d cid=0x%x seq=%u\n",
+		    sc->sc_ff.generation, phase, rv, cid, seq);
+	} else {
+		sc->sc_ff.log_suppressed++;
+	}
+}
+
 /*
  * ifp specific functions
  */
 int
 mwx_init(struct ifnet *ifp)
 {
+	struct mwx_softc *sc = (struct mwx_softc *)ifp->if_softc;
+	int rv;
 #ifdef AIRPORT_WCL
 	/*
 	 * The native Wi-Fi interface (AirportMtkWlan) reports the adapter to
 	 * macOS as resetting, then available or gone, from these events.
 	 */
-	struct mwx_softc *sc = (struct mwx_softc *)ifp->if_softc;
 	struct ieee80211com *ic = &sc->sc_ic;
-	int rv;
 
 	if (ic->ic_event_handler)
 		ic->ic_event_handler(ic, IEEE80211_EVT_DRIVER_RESET_BEGIN, NULL);
 	rv = mwx_init_hw(ifp);
+	mwx_ff_record_phase(sc, MWX_FF_PHASE_INIT_HW, rv, 0, 0);
 	if (ic->ic_event_handler && !sc->sc_syspm_waking && !sc->sc_iface_changing)
 		ic->ic_event_handler(ic, rv ? IEEE80211_EVT_DRIVER_STOPPED :
 		    IEEE80211_EVT_DRIVER_READY, NULL);
 	return rv;
 #else
-	return mwx_init_hw(ifp);
+	rv = mwx_init_hw(ifp);
+	mwx_ff_record_phase(sc, MWX_FF_PHASE_INIT_HW, rv, 0, 0);
+	return rv;
 #endif
 }
 
@@ -3890,9 +3970,11 @@ void
 mwx_attach_hook(struct device *self)
 {
 	struct mwx_softc *sc = (struct mwx_softc *)self;
+	int rv;
 
 	MWX_DEV_LOG(sc, "attach hook start\n");
-	mwx_preinit(sc);
+	rv = mwx_preinit(sc);
+	mwx_ff_record_phase(sc, MWX_FF_PHASE_PREINIT, rv, 0, 0);
 	MWX_DEV_LOG(sc, "attach hook done fw_loaded=%d\n", sc->sc_fw_loaded);
 }
 
@@ -3941,10 +4023,12 @@ mwx_attach(struct device *parent, struct device *self, void *aux)
 	}
 	MWX_DEV_LOG(sc, "attach hardware type=%s\n",
 	    mwx_hw_name(sc->sc_hwtype));
+	mwx_ff_begin_generation(sc, MWX_FF_PHASE_ATTACH);
 
 	memtype = pci_mapreg_type(pa->pa_pc, pa->pa_tag, PCI_MAPREG_START);
 	if (pci_mapreg_map(pa, PCI_MAPREG_START, memtype, 0,
 	    &sc->sc_st, &sc->sc_memh, NULL, &sc->sc_mems, 0)) {
+		mwx_ff_record_phase(sc, MWX_FF_PHASE_ATTACH, ENXIO, 0, 0);
 		printf("%s: can't map mem space\n", DEVNAME(sc));
 		return false;
 	}
@@ -4291,10 +4375,12 @@ mwx_attach(struct device *parent, struct device *self, void *aux)
 	 */
 	config_mountroot(self, mwx_attach_hook);
 
+	mwx_ff_record_phase(sc, MWX_FF_PHASE_ATTACH, 0, 0, 0);
 	MWX_DEV_LOG(sc, "attach complete\n");
 	return true;
 
 fail:
+	mwx_ff_record_phase(sc, MWX_FF_PHASE_ATTACH, EIO, 0, 0);
 	/* The HAL caller owns partial-attach cleanup through detach(). */
 	return false;
 }
@@ -4633,6 +4719,7 @@ mwx_reset_task(void *arg)
 		sc->sc_resetting = 0;
 		return;
 	}
+	mwx_ff_begin_generation(sc, MWX_FF_PHASE_RESET);
 
 	if (ifp->if_flags & IFF_RUNNING)
 		mwx_stop(ifp);
@@ -4648,6 +4735,7 @@ mwx_reset_task(void *arg)
 
 	if (!fatal && (ifp->if_flags & (IFF_UP | IFF_RUNNING)) == IFF_UP) {
 		int rv = mwx_init(ifp);
+		mwx_ff_record_phase(sc, MWX_FF_PHASE_RESET, rv, 0, 0);
 		MWX_DEV_LOG(sc, "reset done init=%d fw_loaded=%d\n", rv,
 		    sc->sc_fw_loaded);
 	}
@@ -11542,6 +11630,12 @@ MtkMwx::isMT7922()
 	return com != NULL && com->sc_hwtype == MWX_HW_MT7922;
 }
 
+bool
+MtkMwx::isMT7902()
+{
+	return com != NULL && com->sc_hwtype == MWX_HW_MT7902;
+}
+
 int
 MtkMwx::getTxNSS()
 {
@@ -12864,6 +12958,15 @@ MtkMwx::publishHealthDiagnostics()
 	mwxController()->setProperty("MTKWiFiLastMCUCmd", com->sc_last_mcu_cmd, 32);
 	mwxController()->setProperty("MTKWiFiAutoResetEnabled",
 	    (com->sc_knobs & MWX_KNOB_AUTORESET) != 0);
+	mwxController()->setProperty("MTKWiFiFFGeneration", com->sc_ff.generation, 32);
+	mwxController()->setProperty("MTKWiFiFFLastPhase", com->sc_ff.last_phase, 32);
+	mwxController()->setProperty("MTKWiFiFFFirstErrPhase", com->sc_ff.first_err_phase, 32);
+	mwxController()->setProperty("MTKWiFiFFFirstErrCode",
+	    static_cast<uint32_t>(com->sc_ff.first_err_code), 32);
+	mwxController()->setProperty("MTKWiFiFFFirstErrCID", com->sc_ff.first_err_cid, 32);
+	mwxController()->setProperty("MTKWiFiFFFirstErrSeq", com->sc_ff.first_err_seq, 32);
+	mwxController()->setProperty("MTKWiFiFFLogUsed", com->sc_ff.log_used, 32);
+	mwxController()->setProperty("MTKWiFiFFLogSuppressed", com->sc_ff.log_suppressed, 32);
 }
 
 static int

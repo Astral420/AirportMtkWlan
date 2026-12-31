@@ -95,6 +95,8 @@ static int mt7921_set_channel(mwx_softc *) { return 0; }
 static int mt7921_mcu_set_sniffer(mwx_softc *, int) { return 0; }
 static int mt7921_mcu_set_rx_filter(mwx_softc *, uint32_t, uint8_t, uint32_t) { return 0; }
 static int mwx_mt7902_start_rx_path(mwx_softc *) { return 0; }
+enum { MWX_FF_PHASE_INIT_HW = 3 };
+static void mwx_ff_record_phase(mwx_softc *, uint32_t, int32_t, uint32_t, uint32_t) {}
 static int mt7921_mcu_set_beacon_filter(mwx_softc *, int) { return 0; }
 static void mwx_scan_reset_rx_deaf(mwx_softc *) {}
 static void timeout_add_sec(int *, int) {}
