@@ -9,7 +9,12 @@ import subprocess
 
 def sha256(path):
     with path.open("rb") as file:
-        return hashlib.file_digest(file, "sha256").hexdigest()
+        if hasattr(hashlib, "file_digest"):
+            return hashlib.file_digest(file, "sha256").hexdigest()
+        digest = hashlib.sha256()
+        for chunk in iter(lambda: file.read(65536), b""):
+            digest.update(chunk)
+        return digest.hexdigest()
 
 
 def hashes(root, paths):
