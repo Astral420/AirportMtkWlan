@@ -87,6 +87,8 @@ struct ieee80211_node { void *ni_chan = nullptr; int refs = 0; };
 struct mwx_node { uint16_t wcid = 1; };
 struct mwx_queue { unsigned mq_prod = 0, mq_regbase = 0; };
 struct mwx_vif { mwx_node vif_mn; };
+struct ifmedia_entry { int ifm_media = 0; };
+struct ifmedia { ifmedia_entry *ifm_cur = nullptr; };
 struct ieee80211com {
     struct arpcom ic_ac;
     uint8_t ic_myaddr[6];
@@ -95,10 +97,13 @@ struct ieee80211com {
     ieee80211_node *ic_bss = nullptr;
     void *ic_ibss_chan = nullptr;
     uint32_t ic_flags = 0;
-    bool ic_wcl_scan_requested = false, ic_wcl_scan_active = false, ic_wcl_scan_idle = false;
+    bool ic_wcl_scan_requested = false, ic_wcl_scan_active = false, ic_wcl_scan_idle = false, ic_wcl_join_requested = false;
     int ic_wcl_scan_ssid_length = 0;
     void (*ic_event_handler)(ieee80211com *, int, void *) = nullptr;
     int ic_modecaps = 0, ic_sup_rates[8] = {};
+    uint16_t ic_curmode = 0;
+    uint8_t ic_scan_count = 0;
+    ifmedia ic_media;
     struct { int ic_freq, ic_flags; } ic_channels[256] = {};
     uint32_t ic_xflags = 0;
     ifqueue ic_mgtq;

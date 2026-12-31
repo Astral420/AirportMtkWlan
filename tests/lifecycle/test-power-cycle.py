@@ -67,6 +67,18 @@ pre = r"""
 #define MT7921_FILTER_ENABLE (1U << 31)
 #define IEEE80211_EVT_DRIVER_STOPPED 1
 #define AIRPORT_WCL 1
+#define IFM_AUTO 0
+#define IFM_MODE(x) (x)
+
+enum ieee80211_phymode {
+    IEEE80211_MODE_AUTO = 0,
+    IEEE80211_MODE_11A = 1,
+    IEEE80211_MODE_11B = 2,
+    IEEE80211_MODE_11G = 3,
+    IEEE80211_MODE_11N = 4,
+    IEEE80211_MODE_11AC = 5,
+    IEEE80211_MODE_11AX = 6,
+};
 
 enum ieee80211_state {
     IEEE80211_S_INIT = 0,
@@ -80,6 +92,8 @@ struct ieee80211_node { void *ni_chan; };
 struct ifq_t { int d; };
 struct ifnet { void *if_softc; int if_flags; int if_timer; unsigned if_oerrors; ifq_t if_snd; };
 struct arpcom { ifnet ac_if; uint8_t ac_enaddr[6]; };
+struct ifmedia_entry { int ifm_media; };
+struct ifmedia { ifmedia_entry *ifm_cur; };
 struct ieee80211com {
     arpcom ic_ac;
     int ic_mgtq;
@@ -90,7 +104,10 @@ struct ieee80211com {
     void *ic_ibss_chan;
     uint8_t ic_myaddr[6];
     uint32_t ic_flags;
-    bool ic_wcl_scan_requested, ic_wcl_scan_active, ic_wcl_scan_idle;
+    uint16_t ic_curmode;
+    uint8_t ic_scan_count;
+    ifmedia ic_media;
+    bool ic_wcl_scan_requested, ic_wcl_scan_active, ic_wcl_scan_idle, ic_wcl_join_requested;
     int ic_wcl_scan_ssid_length;
     void (*ic_event_handler)(ieee80211com *, int, void *);
 };
@@ -170,6 +187,7 @@ static inline void mwx_clear(mwx_softc *, int, int) {}
 static inline void mwx_write(mwx_softc *, int, uint32_t) {}
 static inline int IEEE80211_SEND_MGMT(ieee80211com *, ieee80211_node *, int, int) { calls.push_back("deauth"); return 0; }
 static inline int ieee80211_new_state(ieee80211com *, ieee80211_state, int) { return 0; }
+static inline int ieee80211_setmode(ieee80211com *, enum ieee80211_phymode) { return 0; }
 static inline void ieee80211_begin_scan(ifnet *) { calls.push_back("begin_scan"); }
 
 static int mwx_init(ifnet *ifp);

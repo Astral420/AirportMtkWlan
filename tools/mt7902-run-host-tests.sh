@@ -82,6 +82,7 @@ tests=(
 	"test-init-sequence|"
 	"test-init-bytes|"
 	"test-newstate|"
+	"test-scan-lifecycle|"
 )
 	"test-wcl-lqm-awdl|"
 

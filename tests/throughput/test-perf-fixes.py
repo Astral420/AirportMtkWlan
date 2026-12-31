@@ -316,6 +316,8 @@ struct mwx_softc {
     bool sc_suspended = false;
     bool sc_syspm_waking = false, sc_syspm_wake_fault = false;
     bool sc_detaching = false;
+    int8_t sc_fw_loaded = 1;
+    const mwx_queue *sc_rx_ring = nullptr;
     void *sc_dmat = nullptr;
     CTimeout *sc_intr_to = nullptr;
     mwx_queue sc_rxfwdlq, sc_rxmcuq, sc_rxq;
@@ -617,6 +619,7 @@ static void test_ba_rearm_throttle() {
 static void test_edca_and_bgscan() {
     mwx_softc sc{};
     sc.sc_ic.ic_softc = &sc;
+    sc.sc_ic.ic_if.if_flags = IFF_RUNNING;
     netstat_t ns{};
     sc.sc_ic.ic_if.netStat = &ns;
     sc.sc_ic.ic_state = IEEE80211_S_RUN;
@@ -661,6 +664,7 @@ static void test_edca_and_bgscan() {
     // (5 s grace or in-flight data), while preserving directed and recovery scans.
     mwx_softc awdl = {};
     awdl.sc_ic.ic_softc = &awdl;
+    awdl.sc_ic.ic_if.if_flags = IFF_RUNNING;
     awdl.sc_ic.ic_state = awdl.sc_ns_state = IEEE80211_S_RUN;
     awdl.sc_ic.ic_if.if_link_state = LINK_STATE_UP;
     awdl.sc_ic.ic_wcl_scan_requested = awdl.sc_ic.ic_wcl_scan_restricted = true;

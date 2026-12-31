@@ -21,12 +21,17 @@
 #define MCU_EXT_CMD_SET_RX_PATH 1
 #define MT7921_FILTER_ENABLE (1U << 31)
 #define M_DEVBUF 0
-#define IEEE80211_MODE_11B 0
-#define IEEE80211_MODE_11G 1
-#define IEEE80211_MODE_11A 2
-#define IEEE80211_MODE_11N 3
-#define IEEE80211_MODE_11AC 4
-#define IEEE80211_MODE_11AX 5
+enum ieee80211_phymode {
+    IEEE80211_MODE_AUTO = 0,
+    IEEE80211_MODE_11A = 1,
+    IEEE80211_MODE_11B = 2,
+    IEEE80211_MODE_11G = 3,
+    IEEE80211_MODE_11N = 4,
+    IEEE80211_MODE_11AC = 5,
+    IEEE80211_MODE_11AX = 6,
+};
+#define IFM_AUTO 0
+#define IFM_MODE(x) (x)
 #define IEEE80211_F_HTON 1
 #define IEEE80211_F_VHTON 2
 #define IEEE80211_F_HEON 4
@@ -59,6 +64,7 @@ static int ieee80211_ieee2mhz(int c, int) { return c; }
 static void mwx_update_stream_caps(mwx_softc *) {}
 static void ieee80211_channel_init(ifnet *) {}
 static void ieee80211_media_init(ifnet *) {}
+static int ieee80211_setmode(ieee80211com *, enum ieee80211_phymode) { return 0; }
 static void mwx_intr_publish(mwx_softc *, uint32_t) {}
 static void mwx_set(mwx_softc *, int, int) {}
 static void mwx_clear(mwx_softc *, int, int) {}

@@ -1610,6 +1610,22 @@ mwx_init_hw(struct ifnet *ifp)
 		return 0;
 	}
 
+#ifdef AIRPORT_WCL
+	if (sc->sc_hwtype == MWX_HW_MT7902 &&
+	    !ic->ic_wcl_scan_requested && !ic->ic_wcl_join_requested) {
+		if (ic->ic_media.ifm_cur != NULL &&
+		    IFM_MODE(ic->ic_media.ifm_cur->ifm_media) == IFM_AUTO)
+			ic->ic_curmode = IEEE80211_MODE_AUTO;
+		ieee80211_setmode(ic, (enum ieee80211_phymode)ic->ic_curmode);
+		ic->ic_scan_count = 0;
+		ic->ic_wcl_scan_idle = true;
+		MWX_DEV_LOG(sc,
+		    "init deferred initial scan on MT7902 until WCL request (state=%d flags=0x%x)\n",
+		    ic->ic_state, ifp->if_flags);
+		return 0;
+	}
+#endif
+
 	MWX_DEV_LOG(sc, "init begin scan\n");
 	ieee80211_begin_scan(ifp);
 	MWX_DEV_LOG(sc, "init begin scan returned state=%d flags=0x%x sc_flags=0x%x\n",
@@ -2174,6 +2190,20 @@ mwx_scan(struct mwx_softc *sc)
 	struct ifnet *ifp = &ic->ic_if;
 	int rv;
 
+	/*
+	 * Stopped-scan guard (all chips): never submit hardware scan or cancel
+	 * MCU commands when the interface is not running or firmware is down.
+	 */
+	if ((ifp->if_flags & IFF_RUNNING) == 0 || sc->sc_detaching ||
+	    sc->sc_suspended || !sc->sc_fw_loaded) {
+		sc->sc_flags &= ~(MWX_FLAG_SCANNING | MWX_FLAG_BGSCAN);
+		MWX_DEV_LOG(sc,
+		    "scan skipped: interface inactive flags=0x%x fw=%d susp=%d detach=%d\n",
+		    ifp->if_flags, sc->sc_fw_loaded, sc->sc_suspended,
+		    sc->sc_detaching ? 1 : 0);
+		return 0;
+	}
+
 	if (sc->sc_flags & MWX_FLAG_BGSCAN) {
 		rv = mt7921_mcu_hw_scan_cancel(sc);
 		if (rv) {
@@ -2344,6 +2374,18 @@ mwx_newstate_task(void *ptr)
 	case IEEE80211_S_INIT:
 		break;
 	case IEEE80211_S_SCAN:
+#ifdef AIRPORT_WCL
+		if (sc->sc_hwtype == MWX_HW_MT7902 &&
+		    ostate == IEEE80211_S_INIT &&
+		    !ic->ic_wcl_scan_requested &&
+		    !ic->ic_wcl_join_requested) {
+			ic->ic_wcl_scan_idle = true;
+			MWX_DEV_LOG(sc,
+			    "newstate deferred unsolicited INIT->SCAN on MT7902\n");
+			splx(s);
+			return;
+		}
+#endif
 		rv = mwx_scan(sc);
 		if (rv)
 			break;
@@ -2432,7 +2474,20 @@ mwx_newstate_task(void *ptr)
 	if (rv)
 		mwx_reset(sc);
 	else {
+		/*
+		 * MT7902: suppress host-injected PROBE_REQ from net80211's
+		 * SCAN->SCAN callback while firmware hardware scan is active.
+		 * Firmware-driven active probes and MT7921/22 remain untouched.
+		 */
+		const bool mask_ascan = (sc->sc_hwtype == MWX_HW_MT7902) &&
+		    nstate == IEEE80211_S_SCAN &&
+		    (sc->sc_flags & MWX_FLAG_SCANNING) != 0 &&
+		    (ic->ic_flags & IEEE80211_F_ASCAN) != 0;
+		if (mask_ascan)
+			ic->ic_flags &= ~IEEE80211_F_ASCAN;
 		sc->sc_newstate(ic, nstate, arg);
+		if (mask_ascan)
+			ic->ic_flags |= IEEE80211_F_ASCAN;
 #ifdef AIRPORT_WCL
 		if (ic->ic_event_handler)
 			(*ic->ic_event_handler)(ic, IEEE80211_EVT_STATE_CHANGED, NULL);
@@ -2493,6 +2548,13 @@ mwx_bgscan(struct ieee80211com *ic)
 {
 	struct mwx_softc *sc = (struct mwx_softc *)ic->ic_softc;
 	int err;
+
+	/* Stopped-scan guard (all chips): refuse background scan when inactive. */
+	if ((ic->ic_if.if_flags & IFF_RUNNING) == 0 || sc->sc_detaching ||
+	    sc->sc_suspended || !sc->sc_fw_loaded) {
+		sc->sc_flags &= ~(MWX_FLAG_SCANNING | MWX_FLAG_BGSCAN);
+		return ENETDOWN;
+	}
 
 	if (sc->sc_flags & MWX_FLAG_SCANNING)
 		return 0;
@@ -3825,9 +3887,25 @@ mwx_preinit(struct mwx_softc *sc)
 		sc->sc_hard_reset = 0;
 	}
 
-	if ((rv = mwx_init_hardware(sc)) != 0) {
-		MWX_DEV_LOG(sc, "preinit hardware init failed error=%d\n", rv);
-		return rv;
+	for (int attempt = 0; ; attempt++) {
+		rv = mwx_init_hardware(sc);
+		if (rv == 0)
+			break;
+		if (sc->sc_hwtype != MWX_HW_MT7902 || rv != EAGAIN ||
+		    attempt >= 1 || sc->sc_detaching) {
+			MWX_DEV_LOG(sc, "preinit hardware init failed error=%d\n", rv);
+			return rv;
+		}
+		MWX_DEV_LOG(sc,
+		    "preinit hardware init returned EAGAIN on MT7902; re-establishing ownership and retrying (%d/1)\n",
+		    attempt + 1);
+		mwx_intr_publish(sc, 0);
+		if (mwx_ensure_drv_own(sc, "preinit-retry") != 0)
+			return EIO;
+		mwx_set(sc, MT_MCU2HOST_SW_INT_ENA,
+		    MT_MCU_CMD_WAKE_RX_PCIE | MT_MCU_CMD_STOP_DMA |
+		    MT_MCU_CMD_STOP_DMA_FW_RELOAD);
+		mwx_write(sc, MT_PCIE_MAC_INT_ENABLE, 0xff);
 	}
 	MWX_DEV_LOG(sc, "preinit hardware init ok\n");
 
@@ -3939,6 +4017,11 @@ mwx_preinit(struct mwx_softc *sc)
 		    ether_sprintf(ic->ic_myaddr));
 
 	ieee80211_media_init(ifp);
+	if (sc->sc_hwtype == MWX_HW_MT7902) {
+		if ((ic->ic_modecaps & (1 << ic->ic_curmode)) == 0)
+			ic->ic_curmode = IEEE80211_MODE_AUTO;
+		ieee80211_setmode(ic, (enum ieee80211_phymode)ic->ic_curmode);
+	}
 	/* Enable HT, VHT and HE when supported */
 	if (ic->ic_modecaps & (1 << IEEE80211_MODE_11N))
 		ic->ic_flags |= IEEE80211_F_HTON;
@@ -3955,6 +4038,8 @@ mwx_preinit(struct mwx_softc *sc)
 	    !!(ic->ic_flags & IEEE80211_F_HEON), ic->ic_vhtcaps);
 
 	sc->sc_sta_added = 0;	/* fresh firmware has no peer records */
+	if (sc->sc_hwtype == MWX_HW_MT7902)
+		sc->sc_flags &= ~(MWX_FLAG_SCANNING | MWX_FLAG_BGSCAN);
 	sc->sc_fw_loaded = 1;
 	/*
 	 * Firmware is resident and the rings were rebuilt before the download.
@@ -7257,7 +7342,16 @@ mwx_load_firmware(struct mwx_softc *sc)
 
 	rv = mwx_mcu_patch_sem_ctrl(sc, 1);
 	if (rv != 0) {
-		MWX_DEV_LOG(sc, "patch semaphore acquire failed error=%d\n", rv);
+		if (sc->sc_hwtype == MWX_HW_MT7902) {
+			MWX_DEV_LOG(sc,
+			    "patch semaphore acquire failed error=%d sta=0x%08x ena=0x%08x lpctl=0x%08x misc=0x%08x\n",
+			    rv, mwx_read(sc, MT_WFDMA0_HOST_INT_STA),
+			    mwx_read(sc, MT_WFDMA0_HOST_INT_ENA),
+			    mwx_read(sc, MT_CONN_ON_LPCTL),
+			    mwx_read(sc, MT_CONN_ON_MISC));
+		} else {
+			MWX_DEV_LOG(sc, "patch semaphore acquire failed error=%d\n", rv);
+		}
 		goto fail;
 	}
 	MWX_DEV_LOG(sc, "patch semaphore acquired\n");
@@ -7970,9 +8064,15 @@ mt7921_mcu_hw_scan(struct mwx_softc *sc, int bgscan)
 	}
 
 	req->channel_type = nchan ? 4 : 0;
-	req->timeout_value = htole16(nchan * 120);
-	req->channel_min_dwell_time = htole16(120);
-	req->channel_dwell_time = htole16(120);
+	if (sc->sc_hwtype == MWX_HW_MT7902) {
+		req->timeout_value = 0;
+		req->channel_min_dwell_time = 0;
+		req->channel_dwell_time = 0;
+	} else {
+		req->timeout_value = htole16(nchan * 120);
+		req->channel_min_dwell_time = htole16(120);
+		req->channel_dwell_time = htole16(120);
+	}
 
 
 #ifdef NOTYET
@@ -8065,46 +8165,44 @@ mt7921_mcu_scan_event(struct mwx_softc *sc, struct mbuf *m)
 		MWX_DEV_LOG(sc, "scan done ignored: not scanning\n");
 		return;
 	}
-	if (mbuf_len(m) >= sizeof(*event)) {
-		event = mtod(m, struct mt76_connac_hw_scan_done *);
-		if ((event->seq_num & 0x7f) != sc->sc_scan_seq_num) {
-			MWX_DEV_LOG(sc,
-			    "scan done ignored: stale seq=%u expected=%u\n",
-			    event->seq_num, sc->sc_scan_seq_num);
-			return;
-		}
+	if (m == NULL || mbuf_len(m) < sizeof(*event)) {
+		MWX_DEV_LOG(sc,
+		    "scan done ignored: malformed short event len=%zu min=%zu\n",
+		    m != NULL ? mbuf_len(m) : 0, sizeof(*event));
+		return;
+	}
+	event = mtod(m, struct mt76_connac_hw_scan_done *);
+	if ((event->seq_num & 0x7f) != sc->sc_scan_seq_num) {
+		MWX_DEV_LOG(sc,
+		    "scan done ignored: stale seq=%u expected=%u\n",
+		    event->seq_num, sc->sc_scan_seq_num);
+		return;
 	}
 
 	sc->sc_scan_done_count++;
 	nodes_before = mwx_count_nodes(ic);
 	sc->sc_scan_last_ieee80211_nodes = nodes_before;
 
-	if (mbuf_len(m) >= sizeof(*event)) {
-		event = mtod(m, struct mt76_connac_hw_scan_done *);
-		for (i = 0; i < MT76_HW_SCAN_DONE_MAX_CHANNEL_NUM; i++) {
-			probe_sum += event->beacon_probe_num[i];
-			mdrdy_sum += event->mdrdy_count[i];
-		}
-		MWX_DEV_LOG(sc,
-		    "scan done #%u seq=%u complete_ch=%u state=%u version=%u beacon_scan=%u probe_sum=%u mdrdy_sum=%u beacon_2g=%u beacon_5g=%u nodes_before=%d rx_norm=%u rx_fail=%u\n",
-		    sc->sc_scan_done_count, event->seq_num,
-		    event->complete_channel_num, event->current_state,
-		    event->version, le32toh(event->beacon_scan_num),
-		    probe_sum, mdrdy_sum, le32toh(event->beacon_2g_num),
-		    le32toh(event->beacon_5g_num), nodes_before,
-		    sc->sc_rx_pkt_normal, sc->sc_rx_fill_fail);
-		if (mwx_scan_check_rx_deaf(sc, event->complete_channel_num,
-		    le32toh(event->beacon_scan_num), probe_sum, mdrdy_sum))
-			return;
-	} else {
-		MWX_DEV_LOG(sc,
-		    "scan done #%u short event len=%zu nodes_before=%d rx_norm=%u rx_fail=%u\n",
-		    sc->sc_scan_done_count, mbuf_len(m), nodes_before,
-		    sc->sc_rx_pkt_normal, sc->sc_rx_fill_fail);
+	for (i = 0; i < MT76_HW_SCAN_DONE_MAX_CHANNEL_NUM; i++) {
+		probe_sum += event->beacon_probe_num[i];
+		mdrdy_sum += event->mdrdy_count[i];
 	}
+	MWX_DEV_LOG(sc,
+	    "scan done #%u seq=%u complete_ch=%u state=%u version=%u beacon_scan=%u probe_sum=%u mdrdy_sum=%u beacon_2g=%u beacon_5g=%u nodes_before=%d rx_norm=%u rx_fail=%u\n",
+	    sc->sc_scan_done_count, event->seq_num,
+	    event->complete_channel_num, event->current_state,
+	    event->version, le32toh(event->beacon_scan_num),
+	    probe_sum, mdrdy_sum, le32toh(event->beacon_2g_num),
+	    le32toh(event->beacon_5g_num), nodes_before,
+	    sc->sc_rx_pkt_normal, sc->sc_rx_fill_fail);
+	if (mwx_scan_check_rx_deaf(sc, event->complete_channel_num,
+	    le32toh(event->beacon_scan_num), probe_sum, mdrdy_sum))
+		return;
 
-	if (mt7921_mcu_hw_scan_cancel(sc) != 0)
-		MWX_DEV_LOG(sc, "hw scan cancel failed; clearing local scan state\n");
+	if (sc->sc_hwtype != MWX_HW_MT7902) {
+		if (mt7921_mcu_hw_scan_cancel(sc) != 0)
+			MWX_DEV_LOG(sc, "hw scan cancel failed; clearing local scan state\n");
+	}
 	sc->sc_flags &= ~(MWX_FLAG_SCANNING | MWX_FLAG_BGSCAN);
 	task_add(systq, &sc->sc_scan_task);
 }
