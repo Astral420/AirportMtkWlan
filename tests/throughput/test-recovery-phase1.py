@@ -38,6 +38,7 @@ harness = r'''
 #define MWX_FULLRESET_DMA_DISABLED 1
 #define MWX_FULLRESET_SER 2
 #define MWX_FULLRESET_DEAF_RX 3
+enum { MWX_HW_MT7921 = 0, MWX_HW_MT7922 = 1, MWX_HW_MT7902 = 2 };
 #define MT_DMA_DMA_IDX 0x0c
 #define MT_DMA_CTL_DMA_DONE 0x80000000U
 #define MT_DMA_CTL_LAST_SEC0 0x40000000U
@@ -103,6 +104,7 @@ struct _ifnet { void *if_softc = nullptr; uint32_t if_flags = IFF_RUNNING; };
 struct ieee80211com { _ifnet ic_if; };
 static void *defaultInterruptHandle();
 struct mwx_softc {
+    int sc_hwtype = MWX_HW_MT7921;
     ieee80211com sc_ic;
     void *sc_dmat = nullptr;
     void *sc_nswq = (void*)1;
@@ -137,6 +139,7 @@ struct mwx_softc {
     uint32_t sc_rx_deaf_mdrdy = 0;
     uint32_t sc_rx_deaf_baseline = 0;
     uint32_t sc_scan_start_rx = 0;
+    bool sc_scan_was_wildcard = false;
     uint32_t sc_rx_pkt_normal = 0;
     uint32_t sc_rx_pkt_normal_mcu = 0;
     uint32_t sc_last_mcu_cmd = 0;

@@ -111,6 +111,7 @@ void AirportItlwmSkywalkInterface::stopWCL()
         ic->ic_wcl_hotspot_flag = 0;
         ic->ic_wcl_scan_requested = false;
         ic->ic_wcl_scan_target_count = 0;
+        ic->ic_wcl_leaving = false;
         explicit_bzero(ic->ic_psk, sizeof(ic->ic_psk));
         explicit_bzero(ic->ic_sae_password, sizeof(ic->ic_sae_password));
         ic->ic_sae_password_len = 0;
@@ -785,6 +786,8 @@ IOReturn AirportItlwmSkywalkInterface::startWCLJoin(AirportWCL::JoinRequest &joi
     memcpy(ic->ic_des_bssid, join.bssid, 6);
     memcpy(joinBSSID, join.bssid, 6);
     ic->ic_flags |= IEEE80211_F_DESBSSID;
+    if (ic->ic_state <= IEEE80211_S_SCAN)
+        ic->ic_wcl_leaving = false;
     ic->ic_wcl_join_requested = true;
     ic->ic_wcl_scan_requested = false;
     {
@@ -908,6 +911,8 @@ IOReturn AirportItlwmSkywalkInterface::leaveWCLNetwork(const char *reason)
           portAuthorized ? 1 : 0, assocNotified ? 1 : 0,
           firstBeaconNotified ? 1 : 0,
           ic ? unsigned(ic->ic_deauth_reason) : 0);
+    if (ic->ic_state > IEEE80211_S_SCAN)
+        ic->ic_wcl_leaving = true;
     /* Explicitly deauthenticate PMF/Hotspot APs before dropping to SCAN. */
     if (ic->ic_opmode == IEEE80211_M_STA && ic->ic_bss &&
         (ic->ic_state == IEEE80211_S_ASSOC || ic->ic_state == IEEE80211_S_RUN)) {

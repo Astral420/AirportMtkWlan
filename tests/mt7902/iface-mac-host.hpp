@@ -97,7 +97,7 @@ struct ieee80211com {
     ieee80211_node *ic_bss = nullptr;
     void *ic_ibss_chan = nullptr;
     uint32_t ic_flags = 0;
-    bool ic_wcl_scan_requested = false, ic_wcl_scan_active = false, ic_wcl_scan_idle = false, ic_wcl_join_requested = false;
+    bool ic_wcl_scan_requested = false, ic_wcl_scan_active = false, ic_wcl_scan_idle = false, ic_wcl_join_requested = false, ic_wcl_leaving = false;
     int ic_wcl_scan_ssid_length = 0;
     void (*ic_event_handler)(ieee80211com *, int, void *) = nullptr;
     int ic_modecaps = 0, ic_sup_rates[8] = {};

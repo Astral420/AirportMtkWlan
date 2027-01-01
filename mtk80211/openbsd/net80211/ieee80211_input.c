@@ -3035,6 +3035,14 @@ ieee80211_recv_deauth(struct ieee80211com *ic, mbuf_t m,
     
     reason = LE_READ_2(frm);
 
+#ifdef AIRPORT_WCL
+    if (ic->ic_opmode == IEEE80211_M_STA && ic->ic_wcl_leaving) {
+        XYLog("Deauth ignored while WCL leaving, reason %d\n", reason);
+        ic->ic_stats.is_rx_deauth++;
+        return;
+    }
+#endif
+
     XYLog("Deauth received, reason %d\n", reason);
     ic->ic_deauth_reason = reason;
     if (ic->ic_event_handler) {
@@ -3051,11 +3059,18 @@ ieee80211_recv_deauth(struct ieee80211com *ic, mbuf_t m,
             int stay_auth = ((ic->ic_userflags & IEEE80211_F_STAYAUTH) &&
                              ic->ic_state >= IEEE80211_S_AUTH);
             if (!(roamscan || stay_auth)) {
+#ifdef AIRPORT_WCL
+                if (ic->ic_state > IEEE80211_S_SCAN) {
+                    ic->ic_wcl_join_requested = false;
+                    ieee80211_new_state(ic, IEEE80211_S_SCAN, -1);
+                }
+#else
                 if (ic->ic_state == IEEE80211_S_RUN)
                     ieee80211_new_state(ic, IEEE80211_S_AUTH,
                                         IEEE80211_FC0_SUBTYPE_DEAUTH);
                 else
                     ieee80211_new_state(ic, IEEE80211_S_INIT, -1);
+#endif
             }
         }
             break;
@@ -3104,7 +3119,15 @@ ieee80211_recv_disassoc(struct ieee80211com *ic, mbuf_t m,
     frm = (const u_int8_t *)&wh[1];
     
     reason = LE_READ_2(frm);
-    
+
+#ifdef AIRPORT_WCL
+    if (ic->ic_opmode == IEEE80211_M_STA && ic->ic_wcl_leaving) {
+        XYLog("Disassoc ignored while WCL leaving, reason %d\n", reason);
+        ic->ic_stats.is_rx_disassoc++;
+        return;
+    }
+#endif
+
     XYLog("Disassoc received, reason %d\n", reason);
     
     ic->ic_stats.is_rx_disassoc++;
@@ -3120,9 +3143,19 @@ ieee80211_recv_disassoc(struct ieee80211com *ic, mbuf_t m,
              * of ours, and jumping to ASSOC there loses the pending
              * auth response.
              */
-            if (!roamscan && ic->ic_state >= IEEE80211_S_ASSOC)
+            if (!roamscan && ic->ic_state >= IEEE80211_S_ASSOC) {
+#ifdef AIRPORT_WCL
+                ic->ic_deauth_reason = reason;
+                if (ic->ic_event_handler) {
+                    (*ic->ic_event_handler)(ic, IEEE80211_EVT_STA_DEAUTH, NULL);
+                }
+                ic->ic_wcl_join_requested = false;
+                ieee80211_new_state(ic, IEEE80211_S_SCAN, -1);
+#else
                 ieee80211_new_state(ic, IEEE80211_S_ASSOC,
                                     IEEE80211_FC0_SUBTYPE_DISASSOC);
+#endif
+            }
         }
             break;
 #ifndef IEEE80211_STA_ONLY

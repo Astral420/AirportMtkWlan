@@ -814,6 +814,7 @@ struct mwx_softc {
 	uint32_t		sc_rx_deaf_mdrdy;
 	uint32_t		sc_rx_deaf_baseline;
 	uint32_t		sc_scan_start_rx;
+	bool			sc_scan_was_wildcard;
 	uint32_t		sc_mcu_cmd_irqs;
 	uint32_t		sc_last_mcu_cmd;
 	uint32_t		sc_mcu_timeouts;
@@ -1759,6 +1760,7 @@ mwx_init_hw(struct ifnet *ifp)
 	}
 
 #ifdef AIRPORT_WCL
+	ic->ic_wcl_leaving = false;
 	if (ic->ic_wcl_mac_reconfig) {
 		MWX_DEV_LOG(sc, "init mac reconfig: skipping unsolicited scan\n");
 		return 0;
@@ -2078,6 +2080,7 @@ mwx_stop_finish(struct mwx_softc *sc, struct mwx_stop_ctx *ctx)
 	ic->ic_wcl_scan_active = false;
 	ic->ic_wcl_scan_ssid_length = 0;
 	ic->ic_wcl_scan_idle = false;
+	ic->ic_wcl_leaving = false;
 	sc->sc_last_bgscan_ns = 0;
 	if (ic->ic_event_handler && !sc->sc_mac_active)
 		ic->ic_event_handler(ic, IEEE80211_EVT_DRIVER_STOPPED, NULL);
@@ -2713,6 +2716,7 @@ mwx_newstate_task(void *ptr)
 		    ostate == IEEE80211_S_INIT &&
 		    !ic->ic_wcl_scan_requested &&
 		    !ic->ic_wcl_join_requested) {
+			ic->ic_wcl_leaving = false;
 			ic->ic_wcl_scan_idle = true;
 			MWX_DEV_LOG(sc,
 			    "newstate deferred unsolicited INIT->SCAN on MT7902\n");
@@ -2725,6 +2729,26 @@ mwx_newstate_task(void *ptr)
 			break;
 		break;
 	case IEEE80211_S_AUTH:
+		if (ic->ic_bss == NULL ||
+		    IEEE80211_IS_MULTICAST(ic->ic_bss->ni_bssid) ||
+		    IEEE80211_ADDR_EQ(ic->ic_bss->ni_bssid, etheranyaddr)) {
+			MWX_DEV_LOG(sc,
+			    "AUTH aborted: invalid peer BSSID %s\n",
+			    ic->ic_bss ? ether_sprintf(ic->ic_bss->ni_bssid) :
+			    "null");
+			sc->sc_ns_state = IEEE80211_S_INIT;
+#ifdef AIRPORT_WCL
+			ic->ic_wcl_leaving = false;
+#endif
+			sc->sc_newstate(ic, IEEE80211_S_INIT, -1);
+#ifdef AIRPORT_WCL
+			if (ic->ic_event_handler)
+				(*ic->ic_event_handler)(ic,
+				    IEEE80211_EVT_STATE_CHANGED, NULL);
+#endif
+			splx(s);
+			return;
+		}
 		rv = mt7921_set_channel(sc);
 		if (rv)
 			break;
@@ -2819,6 +2843,10 @@ mwx_newstate_task(void *ptr)
 		    (ic->ic_flags & IEEE80211_F_ASCAN) != 0;
 		if (mask_ascan)
 			ic->ic_flags &= ~IEEE80211_F_ASCAN;
+#ifdef AIRPORT_WCL
+		if (nstate <= IEEE80211_S_SCAN)
+			ic->ic_wcl_leaving = false;
+#endif
 		sc->sc_newstate(ic, nstate, arg);
 		if (mask_ascan)
 			ic->ic_flags |= IEEE80211_F_ASCAN;
@@ -5177,6 +5205,10 @@ mwx_scan_check_rx_deaf(struct mwx_softc *sc, uint32_t complete_ch,
 	}
 	if (mdrdy_sum == 0)
 		return false;
+	if (sc->sc_hwtype == MWX_HW_MT7902) {
+		if (!sc->sc_scan_was_wildcard || complete_ch < 8)
+			return false;
+	}
 	if (sc->sc_rx_deaf_scans == 0 || rx_now != sc->sc_rx_deaf_baseline) {
 		sc->sc_rx_deaf_scans = 0;
 		sc->sc_rx_deaf_channels = 0;
@@ -5186,7 +5218,10 @@ mwx_scan_check_rx_deaf(struct mwx_softc *sc, uint32_t complete_ch,
 	sc->sc_rx_deaf_scans++;
 	sc->sc_rx_deaf_channels += complete_ch;
 	sc->sc_rx_deaf_mdrdy += mdrdy_sum;
-	if (sc->sc_rx_deaf_scans >= 2 && sc->sc_rx_deaf_channels >= 16 &&
+	const uint32_t min_scans = (sc->sc_hwtype == MWX_HW_MT7902) ? 3U : 2U;
+	const uint32_t min_channels = (sc->sc_hwtype == MWX_HW_MT7902) ? 24U : 16U;
+	if (sc->sc_rx_deaf_scans >= min_scans &&
+	    sc->sc_rx_deaf_channels >= min_channels &&
 	    sc->sc_rx_deaf_mdrdy >= 64) {
 		MWX_DEV_LOG(sc,
 		    "deaf RX detected: scans=%u channels=%u mdrdy=%u rx=%u; requesting full reset\n",
@@ -9075,6 +9110,7 @@ mt7921_mcu_hw_scan(struct mwx_softc *sc, int bgscan)
 #endif
 
 	req->ssid_type = n_ssids ? 0x4 : 0x1;
+	sc->sc_scan_was_wildcard = (n_ssids == 0);
 	req->ssid_type_ext = (n_ssids
 #ifdef AIRPORT_WCL
 	    && !(ic->ic_wcl_scan_requested && ic->ic_wcl_scan_wildcard)

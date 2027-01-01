@@ -34,6 +34,8 @@
 #define IEEE80211_NODE_VHT 0x2
 #define IEEE80211_CHAN_2GHZ 0x80
 #define IEEE80211_CHAN_5GHZ 0x100
+#define IEEE80211_IS_MULTICAST(_a) (*(_a) & 0x01)
+#define IEEE80211_ADDR_EQ(a, b) (memcmp((a), (b), 6) == 0)
 #define MWX_FLAG_SCANNING 0x01
 #define MWX_FLAG_BGSCAN 0x02
 enum { MWX_HW_MT7921, MWX_HW_MT7922, MWX_HW_MT7902 };
@@ -43,6 +45,7 @@ struct ieee80211_channel { uint16_t ic_freq; uint32_t ic_flags; uint16_t ic_cent
 #define IEEE80211_CHAN_ANYC ((ieee80211_channel *)-1)
 struct ieee80211_node {
     ieee80211_channel *ni_chan = nullptr;
+    uint8_t ni_bssid[6] = {0x02, 0xaa, 0xbb, 0xcc, 0xdd, 0xee};
     unsigned ni_flags = 0, ni_chw = 0, ni_vht_chanwidth = 0, ni_vht_chan1 = 0, ni_htcaps = 0, ni_vhtcaps = 0;
 };
 struct timeout { int d; };
@@ -81,6 +84,12 @@ struct mwx_softc {
 
 // ---- recording stubs -------------------------------------------------------
 static std::vector<std::string> trace;
+static const uint8_t etheranyaddr[6] = {};
+static const char *ether_sprintf(const uint8_t *a) {
+    static char b[32];
+    snprintf(b, sizeof(b), "%02x:%02x:%02x:%02x:%02x:%02x", a[0], a[1], a[2], a[3], a[4], a[5]);
+    return b;
+}
 static std::string failName;
 static int failCode = EIO;
 static int splnet() { return 0; }

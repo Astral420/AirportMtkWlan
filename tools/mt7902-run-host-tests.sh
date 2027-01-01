@@ -84,6 +84,7 @@ tests=(
 	"test-init-bytes|"
 	"test-newstate|"
 	"test-scan-lifecycle|"
+	"test-wcl-deauth-rxdeaf|"
 	"test-wcl-lqm-awdl|"
 )
 

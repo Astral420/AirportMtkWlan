@@ -113,7 +113,7 @@ struct ieee80211com {
     uint16_t ic_curmode;
     uint8_t ic_scan_count;
     ifmedia ic_media;
-    bool ic_wcl_scan_requested, ic_wcl_scan_active, ic_wcl_scan_idle, ic_wcl_join_requested, ic_wcl_mac_reconfig;
+    bool ic_wcl_scan_requested, ic_wcl_scan_active, ic_wcl_scan_idle, ic_wcl_join_requested, ic_wcl_mac_reconfig, ic_wcl_leaving;
     int ic_wcl_scan_ssid_length;
     void (*ic_event_handler)(ieee80211com *, int, void *);
 };

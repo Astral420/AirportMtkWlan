@@ -178,6 +178,7 @@ struct ieee80211com {
     bool ic_wcl_join_requested = false;
     uint16_t ic_wcl_join_chan = 0;
     bool ic_wcl_scan_idle = false;
+    bool ic_wcl_leaving = false;
     bool ic_wcl_mac_reconfig = false;
     uint8_t ic_des_esslen = 0;
     uint8_t ic_des_essid[32] = {};
@@ -228,6 +229,7 @@ struct mwx_softc {
     uint32_t sc_scan_gen = 0;
     uint32_t sc_scan_done_gen = 0;
     uint32_t sc_scan_start_rx = 0;
+    bool sc_scan_was_wildcard = false;
     uint32_t sc_scan_done_count = 0;
     int sc_scan_last_ieee80211_nodes = 0;
     uint32_t sc_rx_pkt_normal = 0;
