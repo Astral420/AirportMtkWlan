@@ -50,6 +50,11 @@ static constexpr MtkUsbId kNonBamMt7921Ids[] = {
     { 0x13D3, 0x3606 },
 };
 
+// Known MT7902 USB VID:PIDs outside Apple's native BAM table.
+static constexpr MtkUsbId kNonBamMt7902Ids[] = {
+    { 0x13D3, 0x3596 },
+};
+
 inline bool containsUsbId(const MtkUsbId *list, size_t count, uint32_t vid, uint32_t pid) {
     for (size_t i = 0; i < count; ++i) {
         if (list[i].vid == vid && list[i].pid == pid)
@@ -66,6 +71,10 @@ inline bool isNonBamMt7921(uint32_t vid, uint32_t pid) {
     return containsUsbId(kNonBamMt7921Ids, sizeof(kNonBamMt7921Ids) / sizeof(kNonBamMt7921Ids[0]), vid, pid);
 }
 
+inline bool isNonBamMt7902(uint32_t vid, uint32_t pid) {
+    return containsUsbId(kNonBamMt7902Ids, sizeof(kNonBamMt7902Ids) / sizeof(kNonBamMt7902Ids[0]), vid, pid);
+}
+
 inline bool isNativeBamUsbId(uint32_t vid, uint32_t pid) {
     static constexpr MtkUsbId kNativeBamIds[] = {
         { 0x13D3, 0x3568 },
@@ -77,11 +86,13 @@ inline bool isNativeBamUsbId(uint32_t vid, uint32_t pid) {
 }
 
 inline bool isKnownMtkBtUsbId(uint32_t vid, uint32_t pid) {
-    return isNativeBamUsbId(vid, pid) || isNonBamMt7922(vid, pid) || isNonBamMt7921(vid, pid);
+    return isNativeBamUsbId(vid, pid) || isNonBamMt7922(vid, pid) || isNonBamMt7921(vid, pid) ||
+           isNonBamMt7902(vid, pid);
 }
 
-inline bool shouldRemapBamUsbId(uint32_t vid, uint32_t pid, bool allowMt7921) {
-    return isNonBamMt7922(vid, pid) || (allowMt7921 && isNonBamMt7921(vid, pid));
+inline bool shouldRemapBamUsbId(uint32_t vid, uint32_t pid, bool allowMt7921, bool allowMt7902 = true) {
+    return isNonBamMt7922(vid, pid) || (allowMt7921 && isNonBamMt7921(vid, pid)) ||
+           (allowMt7902 && isNonBamMt7902(vid, pid));
 }
 
 }  // namespace MtkBtIds

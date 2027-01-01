@@ -163,6 +163,7 @@ static KernelPatcher::KextInfo AirportMtkBtPatcher_IOUsbHostInfo {
 
 static IONotifier *gUsbIfNotifier = nullptr;
 static bool gSkipMt7921Srs = false;
+static bool gSkipMt7902Srs = false;
 // Diagnostic opt-in (-mtkbtextscan): skip the legacy-scan/legacy-connection
 // forcing patches so bluetoothd runs its native LE extended scan, and hex-dump
 // the LE scan/connection HCI commands so the extended-scan parameters
@@ -218,7 +219,7 @@ static bool onUsbInterfacePublished(void *target, void *refCon, IOService *newSe
         btPatchLogSetService(dev);
     btPatchLog("interface published vid=0x%04x pid=0x%04x dev=%s\n",
                vid, pid, dev->getName());
-    if (MtkBtIds::shouldRemapBamUsbId(vid, pid, !gSkipMt7921Srs)) {
+    if (MtkBtIds::shouldRemapBamUsbId(vid, pid, !gSkipMt7921Srs, !gSkipMt7902Srs)) {
         setUsbVidPidProperties(dev);
         setUsbVidPidProperties(newService);
         SYSLOG(DRV_NAME, "[BAM] Remapped IORegistry 0x%04x:0x%04x -> 0x%04x:0x%04x on %s",
@@ -231,7 +232,8 @@ static bool onUsbInterfacePublished(void *target, void *refCon, IOService *newSe
         if (ifVidObj && ifPidObj &&
             MtkBtIds::shouldRemapBamUsbId(ifVidObj->unsigned32BitValue(),
                                           ifPidObj->unsigned32BitValue(),
-                                          !gSkipMt7921Srs)) {
+                                          !gSkipMt7921Srs,
+                                          !gSkipMt7902Srs)) {
             setUsbVidPidProperties(newService);
         }
     }
@@ -736,6 +738,7 @@ bool CAirportMtkBtPatcher::init()
     DBGLOG(DRV_NAME, "%s", __PRETTY_FUNCTION__);
     callbackMtkBtPatcher = this;
     gSkipMt7921Srs = checkKernelArgument("-mtkbtno7921srs");
+    gSkipMt7902Srs = checkKernelArgument("-mtkbtno7902srs");
     gExtScanDiag = checkKernelArgument("-mtkbtextscan");
     gForceAacLc = !checkKernelArgument("-mtkbtnoaaclc");
     gFixA2dpClock = !checkKernelArgument("-mtkbtnoclkfix");

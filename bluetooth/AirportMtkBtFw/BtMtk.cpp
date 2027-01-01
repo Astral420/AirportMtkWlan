@@ -106,6 +106,7 @@ bool BtMtk::setupUsb()
     switch (devId) {
         case 0x7922:
         case 0x7961:
+        case 0x7902:
             if (!buildFirmwareName(fwname, sizeof(fwname), devId, fwVersion, fwFlavor)) {
                 m_status = "fail-fw-name";
                 return false;
@@ -646,7 +647,10 @@ bool BtMtk::resetDone()
 bool BtMtk::subsystemReset(u32 devId)
 {
     u32 value = 0;
-    XYLog("subsystemReset devId=0x%04x path=%s\n", devId, devId == 0x7922 ? "7922" : "usb-else");
+    const char *resetPath = (devId == 0x7922) ? "7922"
+                          : (devId == 0x7902) ? "7902-connac2-usb"
+                                              : "usb-else";
+    XYLog("subsystemReset devId=0x%04x path=%s\n", devId, resetPath);
 
     if (devId == 0x7922) {
         if (!uhwRegRead(MTK_BT_SUBSYS_RST, &value)) {
