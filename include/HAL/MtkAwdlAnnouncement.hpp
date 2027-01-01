@@ -1,5 +1,6 @@
 // Fixed-channel announcement construction, based on ForbiddenItlwm (GPL-2.0).
 #pragma once
+#include "Awdl/AWDLVisitPlan.hpp"
 #include "MtkAwdlBa.hpp"
 #include "MtkAwdlActionFrame.hpp"
 #include "MtkAwdlData.hpp"
@@ -98,7 +99,7 @@ inline bool inspectMasterIndication(const uint8_t *bytes, size_t length, Service
     return true;
 }
 
-enum class TxKind : uint8_t { Sync, Service, VerifiedService, Data, GroupData, DataBaEligible };
+enum class TxKind : uint8_t { Sync, Service, VerifiedService, Data, GroupData, DataBaEligible, UnicastMI };
 
 struct AnnouncementSchedule {
     uint64_t psf = 0;
@@ -122,6 +123,58 @@ struct DataTxBatch {
 
 // MT7921 PCIe TXS has two header dwords and eight dwords per report.
 constexpr uint8_t awdlTxStatusPid = 0x7e;
+// LLW uses a separate PID. Never train AWDL rate control or start a TID 0
+// transaction from a TID 7 completion. PCIe TXS layout is MT7922-specific.
+constexpr uint8_t llwTxStatusPid = 0x7d;
+struct LLWBaStats {
+    uint32_t sent=0, accepted=0, rejected=0, timeout=0, activated=0, delRx=0, delTx=0;
+    uint32_t failed=0, lastError=0, actionOK=0, actionFail=0, aggregated=0;
+    uint16_t ssn=0, window=0, status=0;
+    uint8_t token=0, state=0, run=0;
+    bool fallback=false, cleanup=false;
+};
+
+struct LLWNegotiation {
+    uint64_t requestedUS = 0, matchedUS = 0, actionUS = 0;
+    uint32_t requests = 0, reports = 0, errors = 0, matched = 0, late = 0;
+    uint32_t req7 = 0, resp7 = 0, del7 = 0;
+    uint16_t expected = 0, last = 0;
+    bool pending = false;
+
+    bool request(const uint8_t *f, size_t n, uint64_t now) {
+        if ((n!=140 && n!=148) || f[0]!=0x88 || f[24]!=7 || f[25] ||
+            (requests && now-requestedUS < 500000)) return false;
+        const auto *ip = f+n-106;
+        if (ip[8]!=0xfd || ip[24]!=0xfd || !LLWFlows::candidate(ip,106)) return false;
+        expected = ItlAWDL::read16(f+22)>>4;
+        requestedUS = now;
+        pending = true;
+        ++requests;
+        return true;
+    }
+
+    void report(uint32_t w0, uint32_t w1, uint32_t w2, uint32_t w3, uint16_t wcid, uint64_t now) {
+        if ((w3>>24)!=llwTxStatusPid || ((w2>>16)&0x3ff)!=wcid || ((w0>>23)&3)>1) return;
+        ++reports;
+        last = w1>>20;
+        if (w0 & (7u<<16)) ++errors;
+        if (!pending || now-requestedUS >= 500000 || last!=expected) { ++late; return; }
+        pending = false;
+        matchedUS = now;
+        ++matched;
+    }
+
+    // Count locally addressed TID 7 BA frames before admission, including rejected requests.
+    void observe(const uint8_t *f, size_t n, uint64_t now) {
+        if (n<26 || f[24]!=baCategory) return;
+        if (f[25]==baRequest && n>=baRequestLength && ((f[27]>>2)&15)==7) ++req7;
+        else if (f[25]==baResponse && n>=baRequestLength && ((f[29]>>2)&15)==7) ++resp7;
+        else if (f[25]==baDelba && n>=baDelbaLength && (f[27]>>4)==7) ++del7;
+        else return;
+        actionUS = now;
+    }
+};
+
 struct PeerTxStatus {
     uint32_t raw = 0;
     uint16_t lastRawWcid = 0;
@@ -155,7 +208,94 @@ struct PeerTxStatus {
 constexpr unsigned awdlPeerObservationLimit = 8;
 using UnicastAcks = DataPeerActivity<awdlPeerObservationLimit>;
 
+struct RxBaDiag {
+    uint32_t rxQos = 0;
+    uint32_t rxNonQos = 0;
+    uint32_t rxAmsdu = 0;
+    uint32_t rxBar = 0;
+    uint32_t inOrder = 0;
+    uint32_t outOfOrder = 0;
+    uint32_t dropOld = 0;
+    uint32_t dropDup = 0;
+    uint32_t timeouts = 0;
+    uint16_t lastSn = 0;
+    uint16_t head = 0;
+    uint16_t queued = 0;
+
+    bool operator==(const RxBaDiag &o) const {
+        return rxQos == o.rxQos && rxNonQos == o.rxNonQos && rxAmsdu == o.rxAmsdu &&
+            rxBar == o.rxBar && inOrder == o.inOrder && outOfOrder == o.outOfOrder &&
+            dropOld == o.dropOld && dropDup == o.dropDup && timeouts == o.timeouts &&
+            lastSn == o.lastSn && head == o.head && queued == o.queued;
+    }
+};
+
+struct BaTrace {
+    static constexpr size_t capacity = 384;
+    uint32_t gen = 0;
+    char text[capacity] = {};
+
+    static char *putStr(char *p, char *end, const char *s) {
+        while (*s && p < end) *p++ = *s++;
+        return p;
+    }
+    static char *putU32(char *p, char *end, uint32_t v) {
+        char tmp[12];
+        unsigned n = 0;
+        do { tmp[n++] = char('0' + (v % 10)); v /= 10; } while (v && n < sizeof(tmp));
+        while (n && p < end) *p++ = tmp[--n];
+        return p;
+    }
+    void append(const char *entry) {
+        if (!entry || !entry[0]) return;
+        const size_t entryLen = strlen(entry);
+        if (entryLen >= capacity) return;
+        size_t curLen = strlen(text);
+        while (curLen && curLen + 2 + entryLen >= capacity) {
+            size_t sep = curLen;
+            for (size_t i = 0; i + 1 < curLen; ++i) {
+                if (text[i] == ';' && text[i + 1] == ' ') { sep = i; break; }
+            }
+            if (sep >= curLen) {
+                text[0] = '\0';
+                curLen = 0;
+                break;
+            }
+            const size_t shift = sep + 2;
+            memmove(text, text + shift, curLen - shift + 1);
+            curLen -= shift;
+        }
+        if (curLen) {
+            memcpy(text + curLen, "; ", 2);
+            curLen += 2;
+        }
+        memcpy(text + curLen, entry, entryLen + 1);
+        ++gen;
+    }
+    void log(uint64_t nowUS, const char *tag, uint32_t a = 0, uint32_t b = 0, uint32_t c = 0, uint32_t d = 0) {
+        char buf[48];
+        char *p = buf, *end = buf + sizeof(buf) - 1;
+        p = putU32(p, end, uint32_t((nowUS / 1000) % 100000));
+        p = putStr(p, end, ":");
+        p = putStr(p, end, tag);
+        if (a || b || c || d) { p = putStr(p, end, " "); p = putU32(p, end, a); }
+        if (b || c || d) { p = putStr(p, end, "/"); p = putU32(p, end, b); }
+        if (c || d) { p = putStr(p, end, "/"); p = putU32(p, end, c); }
+        if (d) { p = putStr(p, end, "/"); p = putU32(p, end, d); }
+        *p = '\0';
+        append(buf);
+    }
+    bool operator==(const BaTrace &o) const { return gen == o.gen; }
+};
+
 struct AnnouncementCompletions {
+    uint32_t umiIssued=0, umiDone=0, umiStatus=0;
+    VisitTraffic awayAck{};
+    uint64_t visitTxUntil = 0;
+    uint64_t visitTxNotBefore = 0;
+    bool offchan = false, offchan2g = false, offchanRxOpen = false, offchanRxBa = false, offchanNormalSwitch = false, visitsAvailable = false;
+    bool ch149Allowed = true, ch44Allowed = true, ch6Allowed = true;
+    uint16_t dwellMs = 0, homeMs = 0;
     uint32_t sent = 0;
     uint32_t failed = 0;
     uint32_t serviceSent = 0;
@@ -173,6 +313,13 @@ struct AnnouncementCompletions {
     uint32_t peerTxSampleRequests = 0;
     uint32_t peerAggTxSent = 0;
     uint32_t peerAggTxFailed = 0;
+    uint32_t peerAggTxAway = 0;
+    uint32_t peerAggTxHome = 0;
+    uint32_t llwSent = 0, llwFailed = 0;
+    LLWNegotiation llwNegotiation;
+    LLWBaStats llwBa;
+    uint32_t peerNonAggTxSent = 0;
+    uint32_t peerNonAggTxFailed = 0;
     uint8_t peerAggLastStatus = 0;
     uint32_t bgScanDeferred = 0;
     uint8_t peerWtblProfile = 0;
@@ -190,14 +337,18 @@ struct AnnouncementCompletions {
     uint8_t txRateIdx = 0;
     uint8_t peerBw = 20;
     uint8_t radioBw = 20;
+    uint8_t awayBw = 20;
     bool peerFixedBa = false;
     PeerTxStatus peerTxStatus;
     uint16_t peerWcid = 0;
     bool peerWcidActive = false;
+    uint8_t peerChannel = 0;
     uint64_t peerLastDataAckUS = 0;
     uint8_t peerMac[6] = {};
     PeerBaState peerBaState = PeerBaState::Idle;
     uint16_t peerBaWinSize = 0;
+    bool peerTxAmsdu = false;
+    bool peerBaAmsdu = false;
     uint32_t peerBaReqSent = 0;
     uint32_t peerBaReqAcked = 0;
     uint32_t peerBaReqFailed = 0;
@@ -209,22 +360,35 @@ struct AnnouncementCompletions {
     uint32_t peerBaRxOtherTid = 0;
     bool peerRxBaEnabled = true;
     uint32_t peerBaRxRespSent = 0;
+    uint32_t peerBaRxRespAcked = 0;
+    uint32_t peerBaRxRespFailed = 0;
     uint32_t peerBaRxRejected = 0;
     uint32_t peerBaRxRejectFilter = 0;
     uint32_t peerBaRxRejectResponder = 0;
+    uint32_t peerBaRxAwayDeclines = 0;
+    uint32_t peerReorderDrops = 0;
+    uint32_t peerReorderTimeouts = 0;
     uint32_t peerBaRxLastStatus = 0;
     uint32_t peerBaRespOk = 0;
     uint32_t peerBaDelba = 0;
     uint32_t peerBaErrors = 0;
     uint32_t peerBaLastError = 0;
     uint32_t peerWcidErrors = 0;
+    uint32_t peerWcidEvicts = 0;
     uint32_t peerWcidLastError = 0;
     uint8_t peerWcidFailStep = 0;
-    bool peerTxAmsdu = false;
-    bool peerBaAmsdu = false;
+    RxBaDiag rxBaDiag;
+    BaTrace baTrace;
 };
 
 struct PeerTuneRequest {
+    bool setOffchan = false, offchan = false, setOffchan2g = false, offchan2g = false;
+    uint16_t dwellMs = 0, homeMs = 0;
+    bool setOffchanRxOpen = false, offchanRxOpen = false;
+    bool setOffchanNormalSwitch = false, offchanNormalSwitch = true;
+    bool setOffchanRxBa = false, offchanRxBa = false;
+    bool setTxBa = false, txBa = true;
+    bool tunesVisits() const { return setOffchan || setOffchan2g || setOffchanRxOpen || setOffchanNormalSwitch || dwellMs || homeMs; }
     bool setHe = false, he = false;
     bool setTxAmsdu = false, txAmsdu = false;
     bool setFixedBa = false;
@@ -348,6 +512,13 @@ struct AnnouncementTiming {
     const ItlAWDL::PeerSyncInfo *sync = nullptr;
     uint64_t localEpochUS = 0;
     uint8_t channelWidthMhz = 20;
+    uint8_t homeChannel = 0;
+    uint8_t homeWidthMhz = 20;
+    uint8_t awayChannel = 0;
+    uint8_t awayWidthMhz = 20;
+    AwayTlv18Mode awayTlv18 = AwayTlv18Mode::MinimalSocialWithHome;
+    const Tlv18Plan *tlv18 = nullptr;
+    uint64_t maxPeerAgeUS = ItlAWDL::kPeerScheduleStaleUS;
 };
 
 struct AdvertisedElection {
@@ -420,8 +591,9 @@ inline bool buildAnnouncement(const uint8_t *source, uint8_t channel, uint16_t s
     if (peer && peer->treeSize < syncTreeCapacity)
         for (unsigned i = 0; i < peer->treeSize; ++i)
             loop |= !memcmp(source, peer->tree[i], 6);
+    const uint64_t maxAgeUS = timing.maxPeerAgeUS ? timing.maxPeerAgeUS : ItlAWDL::kPeerScheduleStaleUS;
     if (peer && peer->heardUS && nowUS >= peer->heardUS &&
-        nowUS - peer->heardUS < ItlAWDL::kPeerScheduleStaleUS && peer->metric &&
+        nowUS - peer->heardUS < maxAgeUS && peer->metric &&
         peer->hops < electionMaxHops && !loop && electionAddress(peer->master) &&
         electionAddress(peer->peer) && memcmp(source, peer->master, 6) && memcmp(source, peer->peer, 6)) {
         election.following = true;
@@ -433,9 +605,30 @@ inline bool buildAnnouncement(const uint8_t *source, uint8_t channel, uint16_t s
     ItlAWDL::write16(tlvs + 1, 41);
     constexpr uint8_t header[] = {15, 3, 0, 3, 0xff, 0xff};
     memcpy(tlvs + 3, header, sizeof(header));
-    for (unsigned i = 0; i < 16; ++i) {
-        tlvs[9 + i * 2] = channel;
-        tlvs[10 + i * 2] = channelClass;
+    if (timing.tlv18 && timing.tlv18->valid) {
+        for (unsigned i = 0; i < 16; ++i) {
+            const uint8_t ch = timing.tlv18->channels[i];
+            const uint8_t bw = timing.tlv18->widthsMhz[i];
+            const uint8_t cls = ch ? ItlAWDL::globalOperatingClass(ch, bw) : 0;
+            tlvs[9 + i * 2] = cls ? ch : 0;
+            tlvs[10 + i * 2] = cls;
+        }
+    } else {
+        const uint8_t primaryAway = timing.awayChannel ? timing.awayChannel : channel;
+        const uint8_t primaryAwayClass = timing.awayChannel ?
+            ItlAWDL::globalOperatingClass(timing.awayChannel, timing.awayWidthMhz) : channelClass;
+        const uint8_t homeClass = timing.homeChannel && timing.homeChannel != primaryAway &&
+            timing.awayTlv18 != AwayTlv18Mode::FullAway ?
+            ItlAWDL::globalOperatingClass(timing.homeChannel, timing.homeWidthMhz) : 0;
+        const bool syncHasAway = homeClass && timing.awayTlv18 == AwayTlv18Mode::MatchPeerWithHome &&
+            timing.sync && primaryAwayClass && sequenceContainsChannel(timing.sync->channels, primaryAway);
+        for (unsigned i = 0; i < 16; ++i) {
+            const bool minimalSocial = primaryAway <= 14 ? (i == 0 || i == 8) : (i == 2 || i == 10);
+            const bool keepAway = !homeClass ||
+                (syncHasAway ? timing.sync->channels[i] == primaryAway : minimalSocial);
+            tlvs[9 + i * 2] = keepAway ? primaryAway : timing.homeChannel;
+            tlvs[10 + i * 2] = keepAway ? primaryAwayClass : homeClass;
+        }
     }
     memset(tlvs + 41, 0, 3);  // TLV 18's trailing padding.
     size_t used = 44;
@@ -508,7 +701,7 @@ inline bool buildAnnouncement(const uint8_t *source, uint8_t channel, uint16_t s
     if (election.following && timing.sync && timing.sync->masterChannel)
         schedule.masterChannel = timing.sync->masterChannel;
     if (election.following && timing.clock && timing.sync && timing.clock->awUS() &&
-        timing.clock->fresh(nowUS) && !memcmp(timing.sync->master, election.master, 6)) {
+        timing.clock->fresh(nowUS, maxAgeUS) && !memcmp(timing.sync->master, election.master, 6)) {
         const auto awUS = timing.clock->awUS();
         uint64_t into;
         const auto eaw = timing.clock->eawAt(nowUS, &into);

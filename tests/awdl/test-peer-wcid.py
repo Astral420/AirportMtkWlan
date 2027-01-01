@@ -24,6 +24,8 @@ body = r"""
 #define GENMASK(high, low) ((UINT32_MAX >> (31 - (high))) & (UINT32_MAX << (low)))
 #include "if_mwxreg.h"
 #include "MtkMwxAwdlPeer.hpp"
+#include "MtkMwxOffchannel.hpp"
+using MwxOffchannel::Phase;
 #include <HAL/MtkAwdlAnnouncement.hpp>
 
 using namespace MwxAwdlPeer;
@@ -76,8 +78,9 @@ static void testBaActionAndState()
     ItlAWDL::write16(response + 27, 0);
     ItlAWDL::write16(response + 29, (80 << 6) | baImmediate | (1 << 2));
     assert(parseBaResponse(response, sizeof(response), result) && !ba.accept(result, 2000));
-    ItlAWDL::write16(response + 29, (80 << 6) | baImmediate);
-    assert(parseBaResponse(response, sizeof(response), result) && ba.accept(result, 2000));
+    ItlAWDL::write16(response + 29, (80 << 6) | baImmediate | baAmsdu);
+    assert(parseBaResponse(response, sizeof(response), result) && result.amsdu() && ba.accept(result, 2000, true));
+    assert(ba.amsdu);
     assert(!ba.accept(result, 2000) && ba.window == 64 && ba.nextSequence == ba.ssn);
     assert(!ba.activate(0) && (dataBaFlags(0, true, ba, true, MT_PHY_TYPE_VHT) & MT_TXD3_BA_DISABLE));
     assert(ba.holdData() && !ba.expired(2000 + TxBa::commitUS - 1) && ba.expired(2000 + TxBa::commitUS));
@@ -113,17 +116,34 @@ constexpr size_t ETHER_ADDR_LEN = 6;
 struct Packet { const uint8_t *bytes; size_t length; };
 using mbuf_t = const Packet *;
 struct ieee80211_node {};
-constexpr int IEEE80211_S_RUN = 4;
+constexpr int IEEE80211_S_RUN = 4, IEEE80211_STATUS_REFUSED = 37, MBUF_DONTWAIT = 1;
+enum class MwxAwdlTx { BaRequest, BaAction, LlwAction };
+enum { MWX_HW_MT7922=22, MWX_FLAG_SCANNING=1, MWX_FLAG_BGSCAN=2 };
 struct mwx_softc {
-    bool sc_awdl_dev_active, sc_awdl_ba_enabled, sc_awdl_rx_ba_enabled, sc_awdl_tx_amsdu, sc_resetting;
+    int sc_hwtype=MWX_HW_MT7922, sc_flags=0;
+    uint8_t sc_awdl_assoc_channel=157;
+    bool sc_stopping=false, sc_detaching=false, sc_suspended=false, sc_awdl_peer_busy=false, sc_offchan_bgscan=false;
+    bool sc_awdl_dev_active, sc_awdl_ba_enabled, sc_awdl_rx_ba_enabled, sc_awdl_offchan_rx_ba, sc_awdl_tx_amsdu, sc_resetting;
     struct { int ic_state; ieee80211_node *ic_bss; } sc_ic;
     struct { struct { ieee80211_node ni; } vif_mn; } sc_vif;
     uint8_t sc_awdl_mac[6], sc_awdl_tx_channel;
+    ChannelWidth sc_awdl_width;
     Slot sc_awdl_peer;
-    MtkAwdl::RxReorder<mbuf_t> sc_awdl_reorder[rxBaTids];
+    MwxOffchannel::State sc_offchan;
+    MtkAwdl::RxReorder<MtkAwdl::ReorderEntry<mbuf_t>> sc_awdl_reorder[rxBaTids];
     MtkAwdl::AnnouncementCompletions sc_awdl_completions;
+    struct {
+        MtkAwdl::BaRequest request;
+        uint8_t mac[6];
+        uint8_t channel;
+        bool valid;
+    } sc_awdl_pending_rx_ba;
     int sc_nswq, sc_awdl_ba_task;
 };
+static bool peerRequestAllowed = false;
+static bool mwx_awdl_try_request_peer(struct mwx_softc *, const uint8_t *, uint8_t) {
+    return peerRequestAllowed;
+}
 size_t mbuf_pkthdr_len(mbuf_t packet) { return packet->length; }
 int mbuf_copydata(mbuf_t packet, size_t offset, size_t length, void *out) {
     assert(offset + length <= packet->length);
@@ -132,37 +152,145 @@ int mbuf_copydata(mbuf_t packet, size_t offset, size_t length, void *out) {
 }
 void IOLog(const char *, ...) {}
 static void mwx_awdl_ba_error(struct mwx_softc *, uint32_t, bool, bool = false);
-void task_add(int, int *) {}
+static unsigned scheduledTasks, awayWakeups;
+void task_add(int, int *) { ++scheduledTasks; }
+void wakeup(void *) { ++awayWakeups; }
 static uint64_t rxBaNowUS = 2000;
 uint64_t mwx_now_us() { return rxBaNowUS; }
 
 static std::vector<int> rxBaCommands;
 static uint32_t rxBaMcuError;
+static uint64_t advanceNowAfterProgramRxBa;
 
 struct MwxAwdlPeerFirmware {
-    bool canInstall(uint8_t channel) const { return channel == 157; }
+    uint32_t txError7=0;
+    uint32_t programBa(TxBa &tx, bool enable, uint8_t) {
+        assert(enable && tx.firmwareMayExist && tx.accepted());
+        return txError7;
+    }
+    uint32_t clearBa(TxBa &tx) {
+        if (!txError7) tx.firmwareMayExist=false;
+        return txError7;
+    }
+    bool canInstall(uint8_t channel) const { return channel == 157 || channel == 149; }
     uint32_t clearRxBa(RxBa &ba, const uint8_t *) const {
         rxBaCommands.push_back(2);
         ba.active = ba.firmwareMayExist = false;
         return 0;
     }
-    uint32_t programRxBa(RxBa &ba, const uint8_t *, bool enable) const {
+    uint32_t programRxBa(RxBa &ba, const uint8_t *, bool enable, uint8_t = 0) const {
         assert(enable && ba.firmwareMayExist && !ba.active);
         rxBaCommands.push_back(1);
+        rxBaNowUS += advanceNowAfterProgramRxBa;
         return rxBaMcuError;
     }
 };
-static int mwx_awdl_ba_send(struct mwx_softc *, struct ieee80211_node *, const uint8_t *frame, size_t size) {
+static int mwx_awdl_ba_send(struct mwx_softc *, struct ieee80211_node *, const uint8_t *, size_t, uint8_t = 0);
+static uint8_t txBytes[MtkAwdl::baRequestLength];
+static Packet txPacket{txBytes, 0};
+static int txError;
+int mbuf_getpacket(int, mbuf_t *p) { *p = &txPacket; return 0; }
+size_t mbuf_maxlen(mbuf_t) { return sizeof(txBytes); }
+void mbuf_freem(mbuf_t) {}
+void *mbuf_data(mbuf_t) { return txBytes; }
+void mbuf_setlen(mbuf_t, size_t n) { txPacket.length = n; }
+void mbuf_pkthdr_setlen(mbuf_t p, size_t n) { assert(p->length == n); }
+int mwx_tx(mwx_softc *, mbuf_t p, ieee80211_node *node, bool doorbell, MwxAwdlTx tag) {
+    if (tag==MwxAwdlTx::LlwAction) {
+        assert(node && doorbell && p->length>=30);
+        return txError;
+    }
+    assert(node && doorbell && tag == MwxAwdlTx::BaAction);
     MtkAwdl::BaResponse response;
-    assert(MtkAwdl::parseBaResponse(frame, size, response));
+    assert(MtkAwdl::parseBaResponse(p->bytes, p->length, response));
     rxBaCommands.push_back(response.status ? 4 : 3);
-    return 0;
+    return txError;
 }
 static unsigned rxBaFlushes;
-static void mwx_awdl_rx_deliver(struct mwx_softc *, mbuf_t, uint8_t) { ++rxBaFlushes; }
+static void mwx_awdl_rx_deliver(struct mwx_softc *, mbuf_t, uint8_t, uint64_t = 0) { ++rxBaFlushes; }
 static void mwx_awdl_peer_error(struct mwx_softc *, Failure) { assert(false); }
 
 // BA_ERROR_AND_RX
+
+static bool mwx_awdl_peer_radio_ready(mwx_softc*) {return true;}
+static bool mwx_awdl_retry_pending(mwx_softc*) {return false;}
+static bool mwx_tx_has_room(mwx_softc*, unsigned) {return true;}
+#include "MtkMwxLLWBa.inc"
+
+static void testLlwBa() {
+    using namespace MtkAwdl;
+    mwx_softc sc{};
+    sc.sc_awdl_dev_active=sc.sc_awdl_ba_enabled=sc.sc_awdl_peer.active=true;
+    auto &peer=sc.sc_awdl_peer;
+    auto &l=peer.llw;
+    auto &stats=sc.sc_awdl_completions.llwBa;
+    sc.sc_ic.ic_state=IEEE80211_S_RUN;
+    sc.sc_ic.ic_bss=&sc.sc_vif.vif_mn.ni;
+    l.channel=sc.sc_awdl_tx_channel=peer.channel=157;
+    memcpy(sc.sc_awdl_mac,firstMac,6);
+    memcpy(peer.mac,nextMac,6);
+    peer.ba.state=PeerBaState::Active;
+    peer.ba.firmwareMayExist=true;
+    peer.ba.nextSequence=900;
+    peer.ba.window=32;
+    txError=0;
+    for (unsigned i=0;i<4;i++) {
+        rxBaNowUS=(i+1)*1000000;
+        l.submitted(4092+i,rxBaNowUS,true);
+        l.confirmed(4092+i,++rxBaNowUS);
+        mwx_llw_ba_poll(&sc,rxBaNowUS,true);
+        assert(stats.sent==(i==3));
+    }
+    BaRequest req{};
+    assert(parseBaRequest(txBytes,33,req) && req.tid==7 && req.ssn==0 && req.token==129);
+    uint8_t f[33];
+    buildBaHeader(f,33,nextMac,firstMac,baResponse);
+    const Packet packet{f,33};
+    f[26]=130;
+    ItlAWDL::write16(f+29,(32<<6)|(7<<2)|baImmediate);
+    assert(mwx_awdl_ba_rx(&sc,&packet,157) && !l.tx.accepted());
+    f[26]=129;
+    assert(mwx_awdl_ba_rx(&sc,&packet,157) && l.tx.accepted());
+    MwxAwdlPeerFirmware fw{};
+    l.tx.inFlight=1;
+    mwx_llw_ba_service(&sc,fw);
+    assert(!l.tx.active());
+    l.tx.inFlight=0;
+    mwx_llw_ba_service(&sc,fw);
+    assert(l.tx.active() && stats.activated==1 && stats.window==32);
+    buildBaHeader(f,33,nextMac,firstMac,baDelba);
+    ItlAWDL::write16(f+26,7<<12);
+    assert(mwx_awdl_ba_rx(&sc,&packet,157) && l.cleanup() && stats.delRx==1);
+    mwx_llw_ba_service(&sc,fw);
+    assert(!l.tx.active() && !l.tx.firmwareMayExist);
+    l.submitted(0,5000000,true);
+    l.confirmed(0,5000001);
+    mwx_llw_ba_poll(&sc,5000001,false);
+    assert(stats.sent==1);
+    mwx_llw_ba_poll(&sc,5000001,true);
+    assert(stats.sent==2 && stats.token==130);
+    mwx_llw_ba_poll(&sc,5800000,true);
+    assert(stats.timeout==1 && stats.delTx==1 && txBytes[27]==0x78);
+    l.submitted(1,6000000,true); l.confirmed(1,6000001);
+    mwx_llw_ba_poll(&sc,6000001,true);
+    assert(stats.sent==2);
+    l.submitted(2,7000000,true); l.confirmed(2,7000001);
+    mwx_llw_ba_poll(&sc,7000001,true);
+    assert(stats.sent==3 && !l.response({130,0,0x101e},7000002));
+    assert(l.response({131,0,0x101e},7000002));
+    rxBaNowUS=7000003;
+    fw.txError7=EIO;
+    mwx_llw_ba_service(&sc,fw);
+    assert(!l.tx.active() && l.cleanup() && stats.failed==1);
+    fw.txError7=0;
+    rxBaNowUS+=600000;
+    mwx_llw_ba_service(&sc,fw);
+    assert(!l.cleanup());
+    assert(peer.ba.active() && peer.ba.nextSequence==900 && peer.ba.window==32);
+    auto w=makeWtblBa(4095,32,true,7);
+    auto a=makeStaBa(4095,32,true,7);
+    assert(w.ba.tid==7 && w.ba.sn==4095 && a.ba.tid==7 && a.ba.ba_en==128);
+}
 
 static void testBaRxDiagnostics()
 {
@@ -254,7 +382,7 @@ static void testBaRxDiagnostics()
     assert(sc.sc_awdl_reorder[0].head == 312 && sc.sc_awdl_reorder[1].head == 700);
     assert(counts.peerBaRxTidMask == ((1 << 0) | (1 << 1) | (1 << 5)));
 
-    sc.sc_awdl_reorder[1].receive(&packet, 702, 1500, [](mbuf_t) {}, [](mbuf_t) {});
+    sc.sc_awdl_reorder[1].receive({&packet, 157, 1500}, 702, 1500, [](const MtkAwdl::ReorderEntry<mbuf_t> &) {}, [](const MtkAwdl::ReorderEntry<mbuf_t> &) {});
     buildBaHeader(frame, sizeof(frame), nextMac, firstMac, baDelba);
     ItlAWDL::write16(frame + 26, (1 << 12) | delbaInitiator);
     assert(mwx_awdl_ba_rx(&sc, &packet, 157));
@@ -262,7 +390,7 @@ static void testBaRxDiagnostics()
     assert(rx.active && !rx1.active && !rx1.firmwareMayExist && rxBaFlushes == 1);
 
     // Deliver buffered frames before same-TID renegotiation resets WTBL.
-    sc.sc_awdl_reorder[0].receive(&packet, 315, 1000, [](mbuf_t) {}, [](mbuf_t) {});
+    sc.sc_awdl_reorder[0].receive({&packet, 157, 1000}, 315, 1000, [](const MtkAwdl::ReorderEntry<mbuf_t> &) {}, [](const MtkAwdl::ReorderEntry<mbuf_t> &) {});
     buildBaRequest(frame, nextMac, firstMac, 8, 320);
     assert(mwx_awdl_ba_rx(&sc, &packet, 157));
     mwx_awdl_rx_ba_service(&sc, firmware, 0);
@@ -298,7 +426,7 @@ static void testBaRxDiagnostics()
     assert(counts.peerBaRxReconfigs == 4 && sc.sc_awdl_reorder[0].head == 320);
     rxBaNowUS = 2000;
 
-    // 超时只留下本 TID 的待清理记录，后续重试再清理。
+    // A timeout leaves only this TID pending cleanup on the next retry.
     buildBaRequest(frame, nextMac, firstMac, 12, 400);
     assert(mwx_awdl_ba_rx(&sc, &packet, 157));
     rxBaCommands.clear();
@@ -314,6 +442,190 @@ static void testBaRxDiagnostics()
     assert(mwx_awdl_ba_rx(&sc, &packet, 157));
     mwx_awdl_rx_ba_service(&sc, firmware, 0);
     assert(rxBaCommands.back() == 4 && counts.peerBaRxRespSent == 8);
+}
+
+static void testAwayBaDecline()
+{
+    using namespace MtkAwdl;
+    mwx_softc sc{};
+    ieee80211_node node{};
+    sc.sc_ic.ic_bss = &node;
+    sc.sc_awdl_dev_active = true;
+    sc.sc_awdl_tx_channel = 157;
+    sc.sc_offchan.phase = Phase::Away;
+    sc.sc_offchan.sessionMode = MtkAwdl::SessionMode::OffChannelSession;
+    sc.sc_offchan.away = 149;
+    sc.sc_offchan.visitEnd = rxBaNowUS + 60000;
+    memcpy(sc.sc_awdl_mac, firstMac, 6);
+    uint8_t frame[baRequestLength];
+    buildBaRequest(frame, nextMac, firstMac, 72, 123);
+    ItlAWDL::write16(frame + 27, (32 << 6) | (5 << 2) | baImmediate);
+    Packet packet{frame, sizeof(frame)};
+    auto &c = sc.sc_awdl_completions;
+    const auto tasks = scheduledTasks;
+    rxBaCommands.clear();
+    assert(mwx_awdl_ba_rx(&sc, &packet, 149));
+    assert(rxBaCommands == std::vector<int>{4} && c.peerBaRxAwayDeclines == 1);
+    BaResponse response{};
+    assert(parseBaResponse(txBytes, sizeof(txBytes), response));
+    assert(response.status == 37 && response.token == 72 && response.parameters == ((32 << 6) | (5 << 2) | baImmediate));
+    assert(!memcmp(txBytes + 4, nextMac, 6) && !memcmp(txBytes + 10, firstMac, 6) &&
+           !memcmp(txBytes + 16, awdlBssid, 6));
+    assert(c.peerBaRxRejected == 1 && c.peerBaRxRejectResponder == 1 && !c.peerBaRxRejectFilter);
+
+    // A matching home WCID still has no role during a visit.
+    sc.sc_awdl_peer.active = true; sc.sc_awdl_peer.channel = 157;
+    memcpy(sc.sc_awdl_peer.mac, nextMac, 6);
+    txError = ENOBUFS;
+    assert(mwx_awdl_ba_rx(&sc, &packet, 149) && c.peerBaRxAwayDeclines == 1);
+    txError = 0;
+    assert(c.peerBaRxRejectResponder == 2);
+    rxBaCommands.clear();
+    assert(mwx_awdl_ba_send(&sc, &node, txBytes, sizeof(txBytes)) == EBUSY);
+    sc.sc_offchan.visitEnd = rxBaNowUS;
+    assert(mwx_awdl_ba_rx(&sc, &packet, 149) && c.peerBaRxAwayDeclines == 1);
+    sc.sc_offchan.visitEnd += 60000;
+    assert(mwx_awdl_ba_rx(&sc, &packet, 157));
+    frame[16] ^= 1; assert(mwx_awdl_ba_rx(&sc, &packet, 149)); frame[16] ^= 1;
+    frame[4] ^= 1; assert(!mwx_awdl_ba_rx(&sc, &packet, 149)); frame[4] ^= 1;
+    frame[10] |= 1; assert(mwx_awdl_ba_rx(&sc, &packet, 149)); frame[10] &= 0xfe;
+    packet.length = 32; assert(mwx_awdl_ba_rx(&sc, &packet, 149)); packet.length = sizeof(frame);
+    sc.sc_offchan.phase = Phase::Leaving;
+    assert(mwx_awdl_ba_rx(&sc, &packet, 149));
+    assert(rxBaCommands.empty() && scheduledTasks == tasks && !sc.sc_awdl_peer.rxBa[5].pending);
+
+    // By default (sc_awdl_offchan_rx_ba == false), away ADDBA requests are declined
+    // with status 37 both before and after WCID 14 is active on ch 149 (so off-channel
+    // TX BA can operate without unstable off-channel RX BA).
+    sc.sc_offchan.phase = Phase::Away;
+    sc.sc_offchan.sessionMode = MtkAwdl::SessionMode::OffChannelSession;
+    sc.sc_offchan.away = 149;
+    sc.sc_offchan.visitEnd = rxBaNowUS + 80000;
+    sc.sc_awdl_peer = {};
+    sc.sc_awdl_rx_ba_enabled = sc.sc_awdl_ba_enabled = sc.sc_awdl_tx_amsdu = true;
+    sc.sc_awdl_offchan_rx_ba = false;
+    peerRequestAllowed = true;
+    buildBaRequest(frame, nextMac, firstMac, 31, 500);
+    auto declinesBefore = c.peerBaRxAwayDeclines;
+    rxBaCommands.clear();
+    assert(mwx_awdl_ba_rx(&sc, &packet, 149));
+    assert(rxBaCommands == std::vector<int>{4} && c.peerBaRxAwayDeclines == declinesBefore + 1);
+    assert(!sc.sc_awdl_pending_rx_ba.valid);
+    sc.sc_awdl_peer.active = true;
+    sc.sc_awdl_peer.channel = 149;
+    memcpy(sc.sc_awdl_peer.mac, nextMac, 6);
+    rxBaCommands.clear();
+    declinesBefore = c.peerBaRxAwayDeclines;
+    assert(mwx_awdl_ba_rx(&sc, &packet, 149));
+    assert(rxBaCommands == std::vector<int>{4} && c.peerBaRxAwayDeclines == declinesBefore + 1);
+    assert(!sc.sc_awdl_peer.rxBa[0].pending);
+    sc.sc_awdl_peer = {};
+
+    // When off-channel RX BA is explicitly enabled, an uninstalled away peer stashes
+    // pendingRxBa for WCID 14 installation instead of declining with status 37; once
+    // WCID 14 is active on channel 149, both RX BA and TX BA negotiate and accept cleanly.
+    sc.sc_awdl_offchan_rx_ba = true;
+    const auto prevDeclines = c.peerBaRxAwayDeclines;
+    buildBaRequest(frame, nextMac, firstMac, 33, 512);
+    assert(mwx_awdl_ba_rx(&sc, &packet, 149));
+    assert(c.peerBaRxAwayDeclines == prevDeclines && sc.sc_awdl_pending_rx_ba.valid);
+    assert(sc.sc_awdl_pending_rx_ba.channel == 149 && sc.sc_awdl_pending_rx_ba.request.ssn == 512);
+    peerRequestAllowed = false;
+
+    sc.sc_awdl_peer.active = true;
+    sc.sc_awdl_peer.channel = 149;
+    memcpy(sc.sc_awdl_peer.mac, nextMac, 6);
+    rxBaCommands.clear();
+    const auto wakesBefore = awayWakeups;
+    assert(mwx_awdl_ba_rx(&sc, &packet, 149) && sc.sc_awdl_peer.rxBa[0].pending && awayWakeups == wakesBefore + 1);
+    MwxAwdlPeerFirmware firmware;
+    mwx_awdl_rx_ba_service(&sc, firmware, 0);
+    assert((rxBaCommands == std::vector<int>{1, 3}) && sc.sc_awdl_peer.rxBa[0].active);
+    assert(sc.sc_awdl_reorder[0].head == 512);
+
+    // If visitEnd expires during programRxBa so mwx_awdl_ba_send returns EBUSY,
+    // RxBa activates immediately and sets responsePending to send ADDBA Resp on the next visit
+    // (including across same-band 157 <-> 149 when offchan is enabled) without re-running MCU commands.
+    sc.sc_offchan.enabled = true;
+    sc.sc_awdl_peer.width = {CMD_CBW_20MHZ, 149};
+    assert(sc.sc_awdl_peer.usableOnChannel(nextMac, 149, true));
+    assert(sc.sc_awdl_peer.usableOnChannel(nextMac, 157, true));
+    assert(!sc.sc_awdl_peer.usableOnChannel(nextMac, 157, true, 157, CMD_CBW_80MHZ));
+    assert(sc.sc_awdl_peer.usableOnChannel(nextMac, 157, true, 157, CMD_CBW_20MHZ));
+    assert(!sc.sc_awdl_peer.usableOnChannel(nextMac, 6, true));
+    // During Discovery sweeps on away (sessionMode != OffChannelSession), away ADDBA is silently ignored
+    // without sending STATUS_REFUSED so off-channel peers promote to OffChannelSession and retry cleanly.
+    sc.sc_offchan.sessionMode = MtkAwdl::SessionMode::Discovery;
+    const auto declinesBeforeDisc = c.peerBaRxAwayDeclines;
+    sc.sc_awdl_peer.rxBa[0].pending = false;
+    buildBaRequest(frame, nextMac, firstMac, 43, 500);
+    ItlAWDL::write16(frame + 27, (64 << 6) | (0 << 2) | baImmediate);
+    assert(mwx_awdl_ba_rx(&sc, &packet, 149));
+    assert(c.peerBaRxAwayDeclines == declinesBeforeDisc);
+    assert(!sc.sc_awdl_peer.rxBa[0].pending);
+    sc.sc_offchan.sessionMode = MtkAwdl::SessionMode::OffChannelSession;
+    buildBaRequest(frame, nextMac, firstMac, 44, 600);
+    ItlAWDL::write16(frame + 27, (64 << 6) | (2 << 2) | baImmediate);
+    assert(mwx_awdl_ba_rx(&sc, &packet, 149) && sc.sc_awdl_peer.rxBa[2].pending);
+    rxBaCommands.clear();
+    advanceNowAfterProgramRxBa = 80000;  // Visit expires right as programRxBa finishes.
+    mwx_awdl_rx_ba_service(&sc, firmware, 2);
+    advanceNowAfterProgramRxBa = 0;
+    assert((rxBaCommands == std::vector<int>{1}) && sc.sc_awdl_peer.rxBa[2].active &&
+           sc.sc_awdl_peer.rxBa[2].responsePending);
+    // Pure Single-Track Strategy B: home gaps in OffChannelSession are 100% silent (deferred Resp stays pending).
+    sc.sc_offchan.phase = Phase::Home;
+    sc.sc_offchan.sessionMode = MtkAwdl::SessionMode::OffChannelSession;
+    sc.sc_offchan.allowHomeData = false;
+    rxBaCommands.clear();
+    mwx_awdl_rx_ba_service(&sc, firmware, 2);
+    assert(rxBaCommands.empty() && sc.sc_awdl_peer.rxBa[2].responsePending);
+    // Returning to Away 149 in OffChannelSession delivers the deferred ADDBA Resp with 0 MCU cmds.
+    sc.sc_offchan.phase = Phase::Away;
+    sc.sc_offchan.visitEnd = rxBaNowUS + 80000;
+    mwx_awdl_rx_ba_service(&sc, firmware, 2);
+    assert((rxBaCommands == std::vector<int>{3}) && !sc.sc_awdl_peer.rxBa[2].responsePending);
+
+    // Transient TX BA errors (ETIMEDOUT / ECANCELED) back off to cooldownRetryUS after maxAttempts
+    // instead of permanently locking out TX BA; peer refusal (retry=false) still stops retrying.
+    sc.sc_awdl_peer.ba = {};
+    for (uint8_t i = 0; i < TxBa::maxAttempts; ++i) {
+        assert(sc.sc_awdl_peer.ba.canRequest(rxBaNowUS));
+        sc.sc_awdl_peer.ba.request(uint8_t(50 + i), rxBaNowUS);
+        mwx_awdl_ba_error(&sc, 60, true, true);
+        if (i + 1 < TxBa::maxAttempts) {
+            assert(!sc.sc_awdl_peer.ba.canRequest(rxBaNowUS + TxBa::retryUS - 1));
+            rxBaNowUS += TxBa::retryUS;
+        }
+    }
+    assert(sc.sc_awdl_peer.ba.attempts == 0 && sc.sc_awdl_peer.ba.retryAllowed);
+    assert(!sc.sc_awdl_peer.ba.canRequest(rxBaNowUS + TxBa::retryUS));
+    assert(!sc.sc_awdl_peer.ba.canRequest(rxBaNowUS + TxBa::cooldownRetryUS - 1));
+    assert(sc.sc_awdl_peer.ba.canRequest(rxBaNowUS + TxBa::cooldownRetryUS));
+    rxBaNowUS += TxBa::cooldownRetryUS;
+    sc.sc_awdl_peer.ba.request(60, rxBaNowUS);
+    mwx_awdl_ba_error(&sc, 37, false, false);  // Explicit peer decline: never retry.
+    assert(!sc.sc_awdl_peer.ba.retryAllowed && !sc.sc_awdl_peer.ba.canRequest(rxBaNowUS + TxBa::cooldownRetryUS * 10));
+    sc.sc_awdl_peer.ba = {};
+    sc.sc_offchan.visitEnd = rxBaNowUS + 80000;
+
+    sc.sc_awdl_peer.ba.request(41, rxBaNowUS);
+    uint8_t respFrame[baRequestLength];
+    buildBaHeader(respFrame, sizeof(respFrame), nextMac, firstMac, baResponse);
+    respFrame[26] = 41;
+    ItlAWDL::write16(respFrame + 27, 0);
+    ItlAWDL::write16(respFrame + 29, (64 << 6) | baImmediate | baAmsdu);
+    Packet respPkt{respFrame, sizeof(respFrame)};
+    assert(mwx_awdl_ba_rx(&sc, &respPkt, 149));
+    assert(sc.sc_awdl_peer.ba.accepted() && sc.sc_awdl_peer.ba.amsdu);
+    assert(sc.sc_awdl_completions.baTrace.gen > 0 &&
+           strstr(sc.sc_awdl_completions.baTrace.text, "TRESP") != nullptr);
+    // BaTrace slides out oldest entries without overflowing its fixed buffer.
+    MtkAwdl::BaTrace trace{};
+    for (uint32_t i = 0; i < 40; ++i)
+        trace.log(i * 10000ULL, "RREQ", 0, i, i + 1, 149);
+    assert(trace.gen == 40 && strlen(trace.text) < MtkAwdl::BaTrace::capacity);
+    assert(strstr(trace.text, "390:RREQ 0/39/40/149") != nullptr);
 }
 
 static void testBaRetryBudget()
@@ -369,10 +681,17 @@ static void testRxReordering()
     assert((delivered == std::vector<int>{1, 2}) && reorder.head == 1);
     reorder.receive(4, 3, 2000, deliver, discard);
     reorder.receive(5, 6, 3000, deliver, discard);
-    reorder.expire(41999, deliver);
+    // Must survive single-slot (65.5 ms) and two-slot (131 ms) AWDL hops.
+    reorder.expire(67536, deliver);
+    reorder.expire(151999, deliver);
     assert(delivered.size() == 2);
-    reorder.expire(42000, deliver);
-    assert((delivered == std::vector<int>{1, 2, 4, 5}) && reorder.head == 7);
+    // Timeout skips only the timed-out hole (1..2 -> deliver 3) while keeping
+    // the newer gap (4..5 -> buffered 6) ordered until its own timeout.
+    assert(reorder.expire(152000, deliver));
+    assert((delivered == std::vector<int>{1, 2, 4}) && reorder.head == 4 && reorder.queued == 1);
+    assert(!reorder.expire(301999, deliver));
+    assert(reorder.expire(302000, deliver));
+    assert((delivered == std::vector<int>{1, 2, 4, 5}) && reorder.head == 7 && reorder.queued == 0);
     uint8_t bar[20] = {0x84};
     ItlAWDL::write16(bar + 16, (5 << 12) | 4);
     ItlAWDL::write16(bar + 18, 12 << 4);
@@ -380,14 +699,19 @@ static void testRxReordering()
     uint16_t ssn;
     assert(parseBar(bar, sizeof(bar), tid, ssn) && tid == 5 && ssn == 12);
     assert(!parseBar(bar, 19, tid, ssn));
-    reorder.receive(6, 12, 43000, deliver, discard);
-    reorder.bar(ssn, 43001, deliver);
+    reorder.receive(6, 12, 303000, deliver, discard);
+    reorder.bar(ssn, 303001, deliver);
     assert(delivered.back() == 6 && reorder.head == 13);
-    reorder.receive(7, 14, 44000, deliver, discard);
-    reorder.receive(8, 90, 45000, deliver, discard);
+    reorder.receive(7, 14, 304000, deliver, discard);
+    reorder.receive(8, 90, 305000, deliver, discard);
     assert(delivered.back() == 7 && reorder.head == 83 && reorder.queued == 1);
+    reorder.receive(9, 1, 305500, deliver, discard); // stale DropOld state before ADDBA reset
+    reorder.resetSession(100, 16, deliver);
+    assert(delivered.back() == 8 && reorder.head == 100 && reorder.window == 16 &&
+           reorder.queued == 0 && reorder.consecutiveDropOld == 0 &&
+           !reorder.hasLastDropOldSn && reorder.gapSince == 0);
     reorder.clear(discard);
-    assert(discarded.back() == 8 && reorder.window == 0 && reorder.queued == 0);
+    assert(reorder.window == 0 && reorder.queued == 0);
 }
 
 static void testBandwidthAndSequence()
@@ -756,6 +1080,10 @@ static void testLifecycle()
     assert(slot.matches(firstMac, 157) && !slot.matches(nextMac, 157) && !slot.matches(firstMac, 149));
     assert(!slot.stickyForOtherPeer(157, 1000000));
     slot.lastDataAckUS = 1000000;
+    slot.homeAck = {161, 800000};
+    slot.awayAck = {149, 1000000};
+    assert(slot.lastAckOnChannel(161) == 800000 && slot.lastAckOnChannel(149) == 1000000);
+    assert(!slot.lastAckOnChannel(44) && !slot.lastAckOnChannel(0));
     assert(slot.stickyForOtherPeer(157, 3999999));
     assert(!slot.stickyForOtherPeer(157, 4000000));
     assert(!slot.stickyForOtherPeer(149, 2000000));
@@ -764,6 +1092,9 @@ static void testLifecycle()
     slot.inFlight = 2;
     slot.ba.state = PeerBaState::Active;
     slot.ba.firmwareMayExist = true;
+    slot.llw.tx.state = PeerBaState::Active;
+    slot.llw.tx.firmwareMayExist = true;
+    slot.llw.run = 4;
     slot.rxBa[0].active = slot.rxBa[0].firmwareMayExist = true;
     slot.rxBa[1].active = slot.rxBa[1].firmwareMayExist = true;
     slot.rxBa[1].tid = 1;
@@ -771,10 +1102,12 @@ static void testLifecycle()
     assert(!slot.replace(firmware, nextMac, 157));
     assert((firmware.commands == std::vector<Command>{
         Firmware::AddBss, Firmware::Rlm, Firmware::AddSta, Firmware::AssociateSta,
-        Firmware::FlushRx, Firmware::FlushRx, Firmware::Drain, Firmware::ClearBa,
+        Firmware::FlushRx, Firmware::FlushRx, Firmware::Drain, Firmware::ClearBa, Firmware::ClearBa,
         Firmware::ClearRxBa, Firmware::ClearRxBa, Firmware::DeleteSta, Firmware::DeleteBss,
         Firmware::AddBss, Firmware::Rlm, Firmware::AddSta, Firmware::AssociateSta}));
     assert(slot.matches(nextMac, 157) && slot.inFlight == 0);
+    assert(!slot.llw.tx.active() && !slot.llw.tx.firmwareMayExist && !slot.llw.run);
+    assert(!slot.lastAckOnChannel(161) && !slot.lastAckOnChannel(149));
 
     firmware.clearBaError = EIO;
     slot.ba.firmwareMayExist = true;
@@ -839,17 +1172,162 @@ static void testFailureSteps()
     assert(!firmware.bssActive && !firmware.stationActive);
 }
 
+static void testRxBaRecoveryAndSticky()
+{
+    RxBa rx = {};
+    // Below burst threshold (7 QoS frames): should not emit recovery DELBA.
+    for (uint8_t i = 0; i < RxBa::recoveryBurstThreshold - 1; ++i)
+        assert(!rx.shouldSendRecoveryDelba(1000000ULL + i * 1000ULL, false));
+    // 8th QoS frame within 200ms triggers recovery DELBA.
+    assert(rx.shouldSendRecoveryDelba(1010000ULL, false));
+    assert(rx.recoveryDelbas == 1);
+    // Cooldown (500ms) suppresses both QoS burst and BAR immediately after.
+    for (uint8_t i = 0; i < RxBa::recoveryBurstThreshold; ++i)
+        assert(!rx.shouldSendRecoveryDelba(1100000ULL + i * 1000ULL, false));
+    assert(!rx.shouldSendRecoveryDelba(1400000ULL, true));
+    // After cooldown expires, BAR triggers immediately without needing 8 frames.
+    assert(rx.shouldSendRecoveryDelba(1600000ULL, true));
+    // Window reset: sparse frames >200ms apart never reach threshold.
+    assert(!rx.shouldSendRecoveryDelba(2200000ULL, false));
+    assert(!rx.shouldSendRecoveryDelba(2500000ULL, false));
+    assert(rx.unackedBurstCount == 1);
+    // Cap maxRecoveryDelbas for QoS bursts (still allows explicit BAR after cooldown).
+    uint64_t t = 3000000ULL;
+    while (rx.recoveryDelbas < RxBa::maxRecoveryDelbas) {
+        t += RxBa::recoveryCooldownUS + 20000ULL;
+        for (uint8_t i = 0; i < RxBa::recoveryBurstThreshold - 1; ++i)
+            assert(!rx.shouldSendRecoveryDelba(t + i * 1000ULL, false));
+        assert(rx.shouldSendRecoveryDelba(t + 10000ULL, false));
+    }
+    t += RxBa::recoveryCooldownUS + 20000ULL;
+    for (uint8_t i = 0; i < RxBa::recoveryBurstThreshold; ++i)
+        assert(!rx.shouldSendRecoveryDelba(t + i * 1000ULL, false));
+    assert(rx.shouldSendRecoveryDelba(t + 20000ULL, true));
+    // resetRecovery() restores budget (called on RACT).
+    rx.resetRecovery();
+    assert(rx.recoveryDelbas == 0 && rx.unackedBurstCount == 0);
+    // Active sessions ignore normal/BAR recovery DELBA, but allow forceDesync after consecutive DropOlds.
+    rx.active = true;
+    assert(!rx.shouldSendRecoveryDelba(t + 1000000ULL, true));
+    assert(rx.shouldSendRecoveryDelba(t + 1000000ULL, false, true));
+    assert(!rx.shouldSendRecoveryDelba(t + 1100000ULL, false, true)); // cooldown respected
+    rx.active = false;
+    rx.pending = true;
+    assert(!rx.shouldSendRecoveryDelba(t + 2000000ULL, true));
+    assert(!rx.shouldSendRecoveryDelba(t + 2000000ULL, false, true));
+    rx.pending = false;
+    rx.unsupported = true;
+    assert(!rx.shouldSendRecoveryDelba(t + 2000000ULL, true));
+    assert(!rx.shouldSendRecoveryDelba(t + 2000000ULL, false, true));
+
+    // RxReorder auto-resync:
+    // - Late A-MPDU retransmissions within baWindow behind head must NEVER resync/tear down BA.
+    // - Repeated identical old SNs must NEVER trigger Desync or roll back head.
+    // - Genuine near-zero reset (advancing SNs 0..5 behind head <= baWindow) signals Desync on 6th advancing SN.
+    // - Far randomized-SN reconnect (> baWindow behind head, e.g. head=896 -> sn=3665,3666,3667)
+    //   signals Desync on the 3rd strictly advancing SN (tolerating retries of the same SN).
+    {
+        MtkAwdl::RxReorder<int> r{};
+        r.head = 820;
+        r.window = 64;
+        std::vector<int> delivered, discarded;
+        auto del = [&](int p) { delivered.push_back(p); };
+        auto dis = [&](int p) { discarded.push_back(p); };
+        using O = MtkAwdl::RxReorder<int>::ReceiveOutcome;
+        for (int i = 0; i < 20; ++i)
+            assert(r.receive(100 + i, uint16_t(810 + (i % 8)), uint64_t(1000 + i * 100), del, dis) == O::DropOld);
+        assert(delivered.empty() && discarded.size() == 20 && r.head == 820);
+
+        // Identical duplicate old SN (0 or 500) repeated 20 times must NEVER trigger Desync.
+        r = {};
+        r.head = 20;
+        r.window = 64;
+        delivered.clear(); discarded.clear();
+        for (int i = 0; i < 20; ++i)
+            assert(r.receive(10 + i, 0, uint64_t(1000 + i * 1000), del, dis) == O::DropOld);
+        assert(delivered.empty() && discarded.size() == 20 && r.head == 20);
+
+        // Genuine near-zero reset (6 strictly advancing SNs 0..5 behind head=20) triggers Desync without rolling back head.
+        r = {};
+        r.head = 20;
+        r.window = 64;
+        delivered.clear(); discarded.clear();
+        for (uint16_t sn = 0; sn < 5; ++sn)
+            assert(r.receive(10 + sn, sn, uint64_t(1000 + sn * 1000), del, dis) == O::DropOld);
+        assert(r.receive(15, 5, 6000, del, dis) == O::Desync);
+        assert(delivered.empty() && discarded.size() == 6 && r.head == 20);
+        assert(r.receive(18, 20, 9000, del, dis) == O::InOrder);
+        assert((delivered == std::vector<int>{18}) && r.head == 21);
+
+        // Identical duplicate far-old SN (500) repeated 20 times must NEVER trigger Desync.
+        r = {};
+        r.head = 1000;
+        r.window = 64;
+        delivered.clear(); discarded.clear();
+        for (int i = 0; i < 20; ++i)
+            assert(r.receive(200 + i, 500, uint64_t(1000 + i * 100), del, dis) == O::DropOld);
+        assert(delivered.empty() && discarded.size() == 20 && r.head == 1000);
+
+        // Far randomized-SN reconnect burst (head=896, new session sn=3665, 3666, 3666(retry), 3667):
+        // heals on the 3rd distinct advancing SN (3667) without rolling back head or delivering old frames.
+        r = {};
+        r.head = 896;
+        r.window = 64;
+        delivered.clear(); discarded.clear();
+        assert(r.receive(301, 3665, 1000, del, dis) == O::DropOld);
+        assert(r.receive(302, 3666, 1100, del, dis) == O::DropOld);
+        assert(r.receive(303, 3666, 1200, del, dis) == O::DropOld); // MAC retry does not advance or reset count
+        assert(r.receive(304, 3667, 1300, del, dis) == O::Desync);
+        assert(delivered.empty() && discarded.size() == 4 && r.head == 896);
+
+        // ReorderEntry carries original (rxChannel, rxTimeUS) through buffered release & expire.
+        MtkAwdl::RxReorder<MtkAwdl::ReorderEntry<int>> meta{};
+        meta.head = 10;
+        meta.window = 16;
+        std::vector<MtkAwdl::ReorderEntry<int>> metaDelivered;
+        auto metaDel = [&](const MtkAwdl::ReorderEntry<int> &e) { metaDelivered.push_back(e); };
+        auto metaDis = [&](const MtkAwdl::ReorderEntry<int> &) {};
+        assert(meta.receive({101, 149, 123456}, 11, 123456, metaDel, metaDis) ==
+               MtkAwdl::RxReorder<MtkAwdl::ReorderEntry<int>>::ReceiveOutcome::Buffered);
+        assert(metaDelivered.empty());
+        assert(meta.expire(123456 + 200000, metaDel));
+        assert(metaDelivered.size() == 1 && metaDelivered[0].packet == 101 &&
+               metaDelivered[0].channel == 149 && metaDelivered[0].rxTimeUS == 123456);
+    }
+
+    // Slot::hasRecentTraffic protects freshly established RX BA / pending BA from eviction.
+    Slot slot = {};
+    slot.active = true;
+    slot.channel = 149;
+    memcpy(slot.mac, firstMac, sizeof(firstMac));
+    assert(!slot.hasRecentTraffic(5000000ULL));
+    slot.rxBa[0].pending = true;
+    assert(slot.hasRecentTraffic(5000000ULL));
+    slot.rxBa[0].pending = false;
+    slot.rxBa[0].active = true;
+    slot.rxBa[0].setupUS = 4500000ULL;
+    assert(slot.hasRecentTraffic(5000000ULL));
+    assert(slot.stickyForOtherPeer(149, 5000000ULL));
+    assert(!slot.hasRecentTraffic(4500000ULL + Slot::stickyGraceUS));
+    slot.rxBa[0].active = false;
+    slot.ba.request(1, 5000000ULL);
+    assert(slot.hasRecentTraffic(5000000ULL));
+}
+
 int main()
 {
     testBaActionAndState();
     testBaRetryBudget();
     testBaRxDiagnostics();
+    testAwayBaDecline();
     testBandwidthAndSequence();
     testRxReordering();
     testBaWireFormat();
     testWireFormat();
     testLifecycle();
     testFailureSteps();
+    testRxBaRecoveryAndSticky();
+    testLlwBa();
 }
 """
 with tempfile.TemporaryDirectory(prefix="mtk-awdl-wcid-test-") as path:
@@ -859,9 +1337,11 @@ with tempfile.TemporaryDirectory(prefix="mtk-awdl-wcid-test-") as path:
     errors = driver.split("static void\nmwx_awdl_ba_error(", 1)[1].split("static void\nmwx_awdl_rx_ba_service", 1)[0]
     rx = driver.split("static bool\nmwx_awdl_ba_rx(", 1)[1].split("static int\nmwx_awdl_ba_send", 1)[0]
     responder = driver.split("static void\nmwx_awdl_rx_ba_service(", 1)[1].split("static void\nmwx_awdl_rx_deliver", 1)[0]
+    sender = driver.split("static int\nmwx_awdl_ba_send(", 1)[1].split("// The request reserves", 1)[0]
     source.write_text(body.replace("// BA_ERROR_AND_RX",
                                   "static void\nmwx_awdl_ba_error(" + errors +
                                   "static bool\nmwx_awdl_ba_rx(" + rx +
+                                  "static int\nmwx_awdl_ba_send(" + sender +
                                   "static void\nmwx_awdl_rx_ba_service(" + responder))
     subprocess.run(["clang++", "-std=c++14", "-Wall", "-Wextra", "-Werror",
                     "-Wno-missing-field-initializers", "-fsanitize=address,undefined",

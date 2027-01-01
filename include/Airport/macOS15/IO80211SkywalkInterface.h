@@ -25,7 +25,13 @@ typedef UInt64 IO80211FlowQueueHash;
 class IO80211Peer;
 class CCPipe;
 class IO80211APIUserClient;
-struct apple80211_wme_ac;
+/* IO80211 exports WME ACs using C++ enum apple80211_wme_ac (32-bit unsigned). */
+enum apple80211_wme_ac : unsigned int {
+    APPLE80211_WME_AC_ENUM_BE = 0,
+    APPLE80211_WME_AC_ENUM_BK = 1,
+    APPLE80211_WME_AC_ENUM_VI = 2,
+    APPLE80211_WME_AC_ENUM_VO = 3
+};
 struct apple80211_interface_availability;
 struct apple80211_cca_report;
 struct apple80211_stat_report;
@@ -200,6 +206,14 @@ public:
     OSString *setInterfaceRole(unsigned int);
     void *setInterfaceId(unsigned int);
     int getInterfaceRole();
+    // 24H241 exports these non-virtual companion-interface accessors.
+    uint32_t getInterfaceId();
+    void setCompanionInterfaceId(unsigned int);
+    void setLowLatencyEnabled(bool);
+    void setInitMacAddress(ether_addr &);
+    void setParentInterface(class IO80211VirtualInterface *);
+    // 24H241 exports this non-virtual (__ZN23IO80211SkywalkInterface8getIfnetEv).
+    struct __ifnet *getIfnet();
 };
 static_assert(sizeof(IO80211SkywalkInterface) == 0x118, "WCL ABI size");
 #endif

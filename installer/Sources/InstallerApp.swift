@@ -79,7 +79,7 @@ struct ContentView: View {
     // Deployment State
     @State private var destinations: [EFIDestination] = []
     @State private var selectedDestination: EFIDestination?
-    private let appVersion: String = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "2.4.2"
+    private let appVersion: String = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "2.4.8"
     #if MTK_AWDL_BETA
     private let isAwdlBeta: Bool = true
     #else
@@ -464,6 +464,10 @@ struct ContentView: View {
                     Text("Ethernet Legacy (SimpleMtkWlan)").tag(DriverFlavor.ethernet)
                 }
                 .pickerStyle(SegmentedPickerStyle())
+
+                Text("Incompatible with SimpleMtkWlan.kext: remove SimpleMtkWlan.kext from EFI/OC/Kexts, config.plist, and /Library/Extensions when using AirportMtkWlan.")
+                    .font(.system(size: 11, weight: .medium))
+                    .foregroundColor(ThemeColors.redText)
 
                 VStack(alignment: .leading, spacing: 10) {
                     if isAwdlBeta && selectedFlavor != .ethernet {

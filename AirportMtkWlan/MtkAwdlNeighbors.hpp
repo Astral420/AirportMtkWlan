@@ -78,7 +78,7 @@ inline size_t alignRouteSockaddr(size_t saLen)
 
 } // namespace MtkAwdlNdp
 
-#if defined(KERNEL) && defined(MTK_NATIVE_AWDL) && defined(AIRPORT_WCL) && __IO80211_TARGET == __MAC_26_0
+#if defined(KERNEL) && defined(MTK_NATIVE_AWDL) && defined(AIRPORT_WCL)
 #include <IOKit/IOLocks.h>
 #include <kern/thread_call.h>
 
@@ -117,6 +117,9 @@ private:
     void *routeSock = nullptr;
     bool initialized = false;
     bool stopping = false;
+    bool workerQueued = false;
+    bool workerRunning = false;
+    bool workDirty = false;
     bool enabled = false;
 
     bool desiredActive = false;

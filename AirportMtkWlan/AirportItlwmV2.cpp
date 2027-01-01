@@ -12,12 +12,14 @@
 #include <crypto/sha1.h>
 #include <net80211/ieee80211_priv.h>
 #include <net80211/ieee80211_var.h>
+#include <libkern/c++/OSCollectionIterator.h>
+#include <libkern/c++/OSDictionary.h>
 
 #include "AirportItlwmSkywalkInterface.hpp"
 #include "CountryLocale.hpp"
 #include "IOPCIEDeviceWrapper.hpp"
 #include <HAL/MtkNvramHelper.hpp>
-#if defined(MTK_NATIVE_AWDL) && defined(AIRPORT_WCL) && __IO80211_TARGET == __MAC_26_0
+#if defined(MTK_NATIVE_AWDL) && defined(AIRPORT_WCL)
 #include <HAL/MtkAwdlDiagnostics.hpp>
 #include <IOKit/IOUserClient.h>
 #include <libkern/c++/OSDictionary.h>
@@ -35,7 +37,7 @@ OSDefineMetaClassAndStructors(CTimeout, OSObject)
 IO80211WorkQueue *_fWorkloop;
 IOCommandGate *_fCommandGate;
 
-#if defined(MTK_NATIVE_AWDL) && defined(AIRPORT_WCL) && __IO80211_TARGET == __MAC_26_0
+#if defined(MTK_NATIVE_AWDL) && defined(AIRPORT_WCL)
 unsigned int mtk_awdl_diagnostics_armed;
 
 static bool readAwdlTuneBool(OSObject *obj, bool &out)
@@ -68,7 +70,7 @@ static inline void formatU32Words(char *buf, size_t cap, const uint32_t *words, 
 
 static bool parseAwdlTuneDict(OSDictionary *tuneDict, MtkAwdl::PeerTuneRequest &req)
 {
-    if (!tuneDict || tuneDict->getCount() == 0 || tuneDict->getCount() > 16)
+    if (!tuneDict || tuneDict->getCount() == 0 || tuneDict->getCount() > 20)
         return false;
     OSCollectionIterator *iter = OSCollectionIterator::withCollection(tuneDict);
     if (!iter)
@@ -87,6 +89,30 @@ static bool parseAwdlTuneDict(OSDictionary *tuneDict, MtkAwdl::PeerTuneRequest &
         if (strcmp(key, "fixed_ba") == 0) {
             ok = readAwdlTuneBool(val, req.fixedBa);
             req.setFixedBa = true;
+        } else if (strcmp(key, "offchan") == 0) {
+            ok = readAwdlTuneBool(val, req.offchan);
+            req.setOffchan = true;
+        } else if (strcmp(key, "offchan_rx_open") == 0) {
+            ok = readAwdlTuneBool(val, req.offchanRxOpen);
+            req.setOffchanRxOpen = true;
+        } else if (strcmp(key, "offchan_normal_switch") == 0) {
+            ok = readAwdlTuneBool(val, req.offchanNormalSwitch);
+            req.setOffchanNormalSwitch = true;
+        } else if (strcmp(key, "offchan_rx_ba") == 0) {
+            ok = readAwdlTuneBool(val, req.offchanRxBa);
+            req.setOffchanRxBa = true;
+        } else if (strcmp(key, "tx_ba") == 0) {
+            ok = readAwdlTuneBool(val, req.txBa);
+            req.setTxBa = true;
+        } else if (strcmp(key, "offchan_2g") == 0) {
+            ok = readAwdlTuneBool(val, req.offchan2g);
+            req.setOffchan2g = true;
+        } else if (strcmp(key, "offchan_dwell_ms") == 0 || strcmp(key, "offchan_home_ms") == 0) {
+            const bool dwell = strcmp(key, "offchan_dwell_ms") == 0;
+            auto *n = OSDynamicCast(OSNumber, val);
+            const auto ms = n ? n->unsigned64BitValue() : 0;
+            ok = dwell ? ms >= 20 && ms <= 400 : ms >= 80 && ms <= 2000;
+            if (ok) (dwell ? req.dwellMs : req.homeMs) = uint16_t(ms);
         } else if (strcmp(key, "he") == 0) {
             ok = readAwdlTuneBool(val, req.he);
             req.setHe = true;
@@ -173,10 +199,10 @@ static bool parseAwdlTuneDict(OSDictionary *tuneDict, MtkAwdl::PeerTuneRequest &
             return false;
         req.setWtblPatch = true;
     }
-    const bool hasConfigChange = req.setFixedBa || req.setMaxBw || req.setCapMask ||
+    const bool hasConfigChange = req.setTxAmsdu || req.setFixedBa || req.setMaxBw || req.setCapMask ||
         req.setMatchingSco || req.setTwoStage || req.setBssConnected ||
-        req.setApRole || req.setRaFixed;
-    if (req.setWtblPatch && hasConfigChange)
+        req.setApRole || req.setRaFixed || req.setOffchanRxBa || req.setTxBa;
+    if (req.setWtblPatch && (hasConfigChange || req.setHe || req.tunesVisits()))
         return false;
     if (!hasConfigChange && (req.dumpWtbl || req.setWtblPatch) && !setResetStats)
         req.resetStats = false;
@@ -186,7 +212,7 @@ static bool parseAwdlTuneDict(OSDictionary *tuneDict, MtkAwdl::PeerTuneRequest &
 
 IOReturn AirportItlwm::setProperties(OSObject *properties)
 {
-#if defined(MTK_NATIVE_AWDL) && defined(AIRPORT_WCL) && __IO80211_TARGET == __MAC_26_0
+#if defined(MTK_NATIVE_AWDL) && defined(AIRPORT_WCL)
     auto *dict = OSDynamicCast(OSDictionary, properties);
     auto *tuneObj = dict ? dict->getObject("MtkAwdlTune") : nullptr;
     const bool data = dict && dict->getObject("MtkArmAwdlIPv6");
@@ -219,17 +245,22 @@ IOReturn AirportItlwm::setProperties(OSObject *properties)
                 return result;
             MtkAwdl::AnnouncementCompletions counts;
             if (self->fHalService->readAwdlAnnouncementCompletions(counts)) {
-                char summary[224];
+                char summary[448];
                 snprintf(summary, sizeof(summary),
-                    "gen=%u fixed_ba=%u max_bw=%u bw=%u cap_mask=0x%02x sco=%u two_stage=%u bss_conn=%u ap_role=%u ra_fixed=%u he=%u amsdu=%u",
+                    "gen=%u fixed_ba=%u max_bw=%u bw=%u cap_mask=0x%02x sco=%u two_stage=%u bss_conn=%u ap_role=%u ra_fixed=%u he=%u amsdu=%u offchan=%u offchan_2g=%u offchan_dwell_ms=%u offchan_home_ms=%u offchan_rx_open=%u offchan_normal_sw=%u offchan_rx_ba=%u tx_ba=%u",
                     counts.peerTuneGen, unsigned(counts.peerFixedBa), unsigned(counts.peerMaxBw),
                     unsigned(counts.peerBw), unsigned(counts.peerCapMask),
                     unsigned(counts.peerMatchingSco), unsigned(counts.peerTwoStage),
                     unsigned(counts.peerBssConnected), unsigned(counts.peerApRole),
-                    unsigned(counts.peerRaFixed), unsigned(counts.heEnabled),
-                    unsigned(counts.peerTxAmsdu));
+                    unsigned(counts.peerRaFixed), unsigned(counts.heEnabled), unsigned(counts.peerTxAmsdu),
+                    unsigned(counts.offchan), unsigned(counts.offchan2g), counts.dwellMs, counts.homeMs,
+                    unsigned(counts.offchanRxOpen), unsigned(counts.offchanNormalSwitch),
+                    unsigned(counts.offchanRxBa),
+                    unsigned(counts.peerBaState != MtkAwdl::PeerBaState::Disabled));
                 self->setProperty("MtkAwdlTuneApplied", summary);
             }
+            if (req.tunesVisits())
+                self->awdlChannelChanged();
             MtkAwdl::WtblDiag diag;
             if (self->fHalService->readAwdlWtblDiag(diag)) {
                 char row[160];
@@ -553,7 +584,7 @@ bool AirportItlwm::init(OSDictionary *properties)
     bool ret = super::init(properties);
     if (ret) ret = frontendLifecycle.init();
     awdlSyncEnable = true;
-#if defined(MTK_NATIVE_AWDL) && defined(AIRPORT_WCL) && __IO80211_TARGET == __MAC_26_0
+#if defined(MTK_NATIVE_AWDL) && defined(AIRPORT_WCL)
     awdlRegistrationLock = ret ? IOLockAlloc() : nullptr;
     if (ret && !awdlRegistrationLock)
         ret = false;
@@ -689,6 +720,200 @@ initCCLogs()
     return driverLogPipe && driverDataPathPipe && driverSnapshotsPipe && driverFaultReporter;
 }
 
+void AirportItlwm::btPortResetThread(void *arg, void *)
+{
+    auto self = static_cast<AirportItlwm *>(arg);
+    if (!self)
+        return;
+    const bool done = self->btPortResetAction();
+    if (!done && self->btPortResetAttempts < 4 && self->fBtPortResetCall) {
+        /* BT is still absent: the port may still be settling, try again. */
+        thread_call_enter_delayed(self->fBtPortResetCall,
+            mach_absolute_time() + 15ULL * 1000 * 1000 * 1000);
+        return;
+    }
+    thread_call_t call = self->fBtPortResetCall;
+    self->fBtPortResetCall = nullptr;
+    if (call)
+        thread_call_free(call);
+    self->release();
+}
+
+bool AirportItlwm::btPortResetAction()
+{
+    ++btPortResetAttempts;
+    setProperty("MtkBtPortResetAttempts",
+                static_cast<unsigned long long>(btPortResetAttempts), 32);
+    auto setStatus = [this](const char *s) { setProperty("MtkBtPortResetStatus", s); };
+
+    /* Skip when the BT USB device (MT7921/MT7922, remapped or not) is present. */
+    bool btPresent = false;
+    OSDictionary *devMatch = IOService::serviceMatching("IOUSBHostDevice");
+    if (devMatch) {
+        OSIterator *iter = IOService::getMatchingServices(devMatch);
+        if (iter) {
+            while (IOService *dev = OSDynamicCast(IOService, iter->getNextObject())) {
+                OSNumber *vid = OSDynamicCast(OSNumber, dev->getProperty("idVendor"));
+                if (vid && (vid->unsigned32BitValue() == 0x0e8d ||
+                            vid->unsigned32BitValue() == 0x13d3 ||
+                            vid->unsigned32BitValue() == 0x0489)) {
+                    btPresent = true;
+                    break;
+                }
+            }
+            iter->release();
+        }
+        devMatch->release();
+    }
+    if (btPresent) {
+        /*
+         * Even when the BT USB device is present, HCI control transfers may
+         * be dead after handoff. Force one port reset on the first attempt so
+         * the firmware kext re-runs its handoff. -mtkbtnoforcereset disables.
+         */
+        if (!btForceReset || btPortResetAttempts > 1) {
+            setStatus("bt-present");
+            XYLog("btPortReset: BT USB device already present, skip\n");
+            return true;
+        }
+        XYLog("btPortReset: BT present, forcing reset (attempt %u)\n", btPortResetAttempts);
+    }
+
+    /*
+     * Power-cycle the BT core through the WiFi HAL CONN/HIF remap window.
+     *
+     * The early resetBtSubsystem() in start() runs right after attach(), while
+     * the WiFi MCU is still down and the CONN clock domain may not be ready:
+     * the BTSYS_RST writes then land on stale shadow registers and the BT USB
+     * PHY never drives D+. This delayed action runs ~15 s later once WiFi is
+     * fully up and passing traffic, so the same register sequence actually
+     * resets BTSYS and lets the BT USB function boot. Doing the BTSYS reset
+     * here (before the xHCI port reset below) is what makes a warm reboot
+     * recover instead of leaving the device absent.
+     *
+     * Disable with -mtknolatesubsysreset.
+     */
+    {
+        int disableLateReset = 0;
+        if (!PE_parse_boot_argn("-mtknolatesubsysreset", &disableLateReset,
+                                sizeof(disableLateReset))) {
+            int lateRv = -1;
+            uint32_t lateDevId = 0xffffffff, lateMisc = 0, lateRguWf = 0, lateConnV3 = 0;
+            if (auto *hal = OSDynamicCast(MtkMwx, fHalService)) {
+                lateRv = hal->resetBtSubsystem(&lateDevId, &lateMisc, &lateRguWf, &lateConnV3);
+                setProperty("MtkBtSubsysResetLate",
+                            static_cast<unsigned long long>(lateRv), 32);
+                setProperty("MtkBtRegDevIdLate",
+                            static_cast<unsigned long long>(lateDevId), 32);
+                setProperty("MtkBtRegMiscLate",
+                            static_cast<unsigned long long>(lateMisc), 32);
+                setProperty("MtkBtRegRguWfLate",
+                            static_cast<unsigned long long>(lateRguWf), 32);
+                setProperty("MtkBtRegConnV3Late",
+                            static_cast<unsigned long long>(lateConnV3), 32);
+                /* Give the BT core time to boot its USB function. */
+                IOSleep(150);
+            }
+            setStatus(lateRv == 0 ? "late-reset-ok" : "late-reset-fail");
+            XYLog("btPortReset: late BTSYS reset rv=%d devId=0x%08x misc=0x%08x rguWf=0x%08x connV3=0x%08x\n",
+                  lateRv, lateDevId, lateMisc, lateRguWf, lateConnV3);
+        }
+    }
+
+    OSDictionary *xhcMatch = IOService::serviceMatching("AppleUSBXHCIPCI");
+    IOService *xhc = xhcMatch ? IOService::copyMatchingService(xhcMatch) : nullptr;
+    if (xhcMatch)
+        xhcMatch->release();
+    if (!xhc) {
+        setStatus("no-xhci");
+        XYLog("btPortReset: AppleUSBXHCIPCI not found\n");
+        return false;
+    }
+    OSNumber *loc = OSDynamicCast(OSNumber, xhc->getProperty("locationID"));
+    if (!loc || loc->unsigned32BitValue() != 0x14000000U) {
+        setStatus("bad-xhci-location");
+        XYLog("btPortReset: unexpected XHCI locationID=%u, skip\n",
+              loc ? loc->unsigned32BitValue() : 0U);
+        xhc->release();
+        return false;
+    }
+    IOPCIDevice *pci = OSDynamicCast(IOPCIDevice, xhc->getProvider());
+    if (!pci) {
+        setStatus("no-pci-provider");
+        XYLog("btPortReset: XHCI provider is not IOPCIDevice\n");
+        xhc->release();
+        return false;
+    }
+    IOMemoryMap *map = pci->mapDeviceMemoryWithRegister(kIOPCIConfigBaseAddress0, 0);
+    if (!map) {
+        setStatus("map-bar0-failed");
+        XYLog("btPortReset: map BAR0 failed\n");
+        xhc->release();
+        return false;
+    }
+    volatile uint32_t *base = reinterpret_cast<volatile uint32_t *>(map->getVirtualAddress());
+    /* USB2 port 10 (HS10, locationID 0x14a00000): PORTSC = 0x400 + 9*0x10. */
+    volatile uint32_t *portsc = base + (0x490 / sizeof(uint32_t));
+    uint32_t before = *portsc;
+    /*
+     * Power the port (PP) before requesting a reset (PR): xHCI ignores PR
+     * while PP=0, which is why the first attempt read back unchanged. Do not
+     * write 1 to PED (bit 1).
+     *
+     * NOTE: a PP 0->1 power cycle was tried here to re-init the BT USB PHY,
+     * but it wedged BTSYS (MTK_BT_MISC RST_DONE stayed 0, subsystem reset
+     * timed out) without making the device enumerate, so it was reverted.
+     */
+    *portsc = (before & ~0x00000002U) | 0x00000200U | 0x00000010U;
+    bool cleared = false;
+    for (int i = 0; i < 500; i++) {
+        if ((*portsc & 0x00000010U) == 0) {
+            cleared = true;
+            break;
+        }
+        IOSleep(1);
+    }
+    const uint32_t after = *portsc;
+    auto bit = [](uint32_t v, unsigned n) { return (v >> n) & 1U; };
+    char bits[256];
+    snprintf(bits, sizeof(bits),
+             "before: CCS=%u PED=%u OCA=%u PR=%u PLS=%u PP=%u CSC=%u PEC=%u "
+             "WRC=%u OCC=%u PRC=%u PLC=%u CEC=%u CAS=%u WCE=%u WDE=%u WOE=%u DR=%u",
+             bit(before, 0), bit(before, 1), bit(before, 2), bit(before, 3),
+             (before >> 5) & 0xfU, bit(before, 9), bit(before, 16), bit(before, 17),
+             bit(before, 18), bit(before, 19), bit(before, 20), bit(before, 21),
+             bit(before, 22), bit(before, 23), bit(before, 24), bit(before, 25),
+             bit(before, 26), bit(before, 30));
+    setProperty("MtkBtPortResetBitsBefore", bits);
+    XYLog("btPortReset: %s\n", bits);
+    snprintf(bits, sizeof(bits),
+             "after:  CCS=%u PED=%u OCA=%u PR=%u PLS=%u PP=%u CSC=%u PEC=%u "
+             "WRC=%u OCC=%u PRC=%u PLC=%u CEC=%u CAS=%u WCE=%u WDE=%u WOE=%u DR=%u",
+             bit(after, 0), bit(after, 1), bit(after, 2), bit(after, 3),
+             (after >> 5) & 0xfU, bit(after, 9), bit(after, 16), bit(after, 17),
+             bit(after, 18), bit(after, 19), bit(after, 20), bit(after, 21),
+             bit(after, 22), bit(after, 23), bit(after, 24), bit(after, 25),
+             bit(after, 26), bit(after, 30));
+    setProperty("MtkBtPortResetBitsAfter", bits);
+    XYLog("btPortReset: %s\n", bits);
+    const bool powered = (after & 0x00000200U) != 0;
+    setProperty("MtkBtPortResetPortSCBefore",
+                static_cast<unsigned long long>(before), 32);
+    setProperty("MtkBtPortResetPortSCAfter",
+                static_cast<unsigned long long>(after), 32);
+    setProperty("MtkBtPortResetPowered",
+                static_cast<unsigned long long>(powered), 32);
+    if (!powered)
+        setStatus("port-power-off");
+    else
+        setStatus(cleared ? "reset-done" : "reset-timeout");
+    XYLog("btPortReset: port 0x14a00000 PORTSC before=0x%08x after=0x%08x powered=%d cleared=%d\n",
+          before, after, powered ? 1 : 0, cleared ? 1 : 0);
+    map->release();
+    xhc->release();
+    return powered && cleared;
+}
+
 bool AirportItlwm::start(IOService *provider)
 {
 #if __IO80211_TARGET == __MAC_15_2
@@ -778,6 +1003,34 @@ bool AirportItlwm::start(IOService *provider)
         super::stop(provider);
         releaseAll();
         return false;
+    }
+
+    /*
+     * Linux btmtk-style BT subsystem reset. Opt-in via -mtkbtsubsysreset
+     * because writing MT7921 BTSYS_RST registers unconditionally during start()
+     * can freeze/wedge MT7922 and other cards on boot or warm reboot.
+     */
+    {
+        int enableBtSubsysReset = 0;
+        if (PE_parse_boot_argn("-mtkbtsubsysreset", &enableBtSubsysReset,
+                               sizeof(enableBtSubsysReset)) && enableBtSubsysReset) {
+            int btResetRv = -1;
+            uint32_t btDevId = 0xffffffff, btMisc = 0, rguWf = 0, connV3 = 0;
+            if (auto *hal = OSDynamicCast(MtkMwx, fHalService))
+                btResetRv = hal->resetBtSubsystem(&btDevId, &btMisc, &rguWf, &connV3);
+            setProperty("MtkBtSubsysReset",
+                        static_cast<unsigned long long>(btResetRv), 32);
+            setProperty("MtkBtRegDevIdEarly",
+                        static_cast<unsigned long long>(btDevId), 32);
+            setProperty("MtkBtRegMiscEarly",
+                        static_cast<unsigned long long>(btMisc), 32);
+            setProperty("MtkBtRegRguWfEarly",
+                        static_cast<unsigned long long>(rguWf), 32);
+            setProperty("MtkBtRegConnV3Early",
+                        static_cast<unsigned long long>(connV3), 32);
+            XYLog("btSubsysReset: rv=%d devId=0x%08x misc=0x%08x rguWf=0x%08x connV3=0x%08x\n",
+                  btResetRv, btDevId, btMisc, rguWf, connV3);
+        }
     }
 
 #ifdef AIRPORT_WCL
@@ -916,7 +1169,7 @@ bool AirportItlwm::start(IOService *provider)
     setLinkStatus(kIONetworkLinkValid);
     if (TAILQ_EMPTY(&fHalService->get80211Controller()->ic_ess))
         fHalService->get80211Controller()->ic_flags |= IEEE80211_F_AUTO_JOIN;
-#if defined(MTK_NATIVE_AWDL) && defined(AIRPORT_WCL) && __IO80211_TARGET == __MAC_26_0
+#if defined(MTK_NATIVE_AWDL) && defined(AIRPORT_WCL)
     {
         int no_awdl = 0;
         if (PE_parse_boot_argn("-mtknoawdl", &no_awdl, sizeof(no_awdl))) {
@@ -954,6 +1207,31 @@ bool AirportItlwm::start(IOService *provider)
         roleTimer->setTimeoutMS(1000);
     else
         OSSafeReleaseNULL(roleTimer);
+    {
+        int enableBtPortReset = 0;
+        int disableBtPortReset = 0;
+        int forceBtPortReset = 0;
+        btForceReset = PE_parse_boot_argn("-mtkbtforceportreset", &forceBtPortReset,
+                                         sizeof(forceBtPortReset)) && forceBtPortReset;
+        setProperty("MtkBtPortResetForce", static_cast<unsigned long long>(btForceReset ? 1 : 0), 32);
+        // Opt-in only: btPortResetAction() pokes hardcoded AppleUSBXHCIPCI BAR0
+        // port HS10 (0x490) and re-runs resetBtSubsystem(), which is unsafe on
+        // arbitrary motherboards and non-MT7921 cards.
+        if (PE_parse_boot_argn("-mtkbtportreset", &enableBtPortReset,
+                               sizeof(enableBtPortReset)) && enableBtPortReset &&
+            !PE_parse_boot_argn("-mtkbtportresetoff", &disableBtPortReset,
+                                sizeof(disableBtPortReset))) {
+            fBtPortResetCall = thread_call_allocate(btPortResetThread, this);
+            if (fBtPortResetCall) {
+                retain();
+                thread_call_enter_delayed(fBtPortResetCall,
+                    mach_absolute_time() + 15ULL * 1000 * 1000 * 1000);
+                XYLog("btPortReset: scheduled in 15s\n");
+            } else {
+                XYLog("btPortReset: thread_call_allocate failed\n");
+            }
+        }
+    }
     return true;
 }
 
@@ -999,7 +1277,7 @@ void AirportItlwm::stopProvider(IOService *provider)
     if (fNetIf)
         static_cast<AirportItlwmSkywalkInterface *>(fNetIf)->stopWCL();
 #endif
-#if defined(MTK_NATIVE_AWDL) && defined(AIRPORT_WCL) && __IO80211_TARGET == __MAC_26_0
+#if defined(MTK_NATIVE_AWDL) && defined(AIRPORT_WCL)
     if (awdlRegistrationLock) {
         IOLockLock(awdlRegistrationLock);
         awdlStopping = true;
@@ -1008,6 +1286,8 @@ void AirportItlwm::stopProvider(IOService *provider)
         fAwdlIf = nullptr;
         IOLockUnlock(awdlRegistrationLock);
         if (interface) {
+            // Drain the off-gate companion worker before virtual detach takes the gate.
+            static_cast<MtkAWDLInterface *>(interface)->stopLLW();
             detachVirtualInterface(interface, true);
             interface->release();
         }
@@ -1026,7 +1306,7 @@ void AirportItlwm::stopProvider(IOService *provider)
 
 void AirportItlwm::free()
 {
-#if defined(MTK_NATIVE_AWDL) && defined(AIRPORT_WCL) && __IO80211_TARGET == __MAC_26_0
+#if defined(MTK_NATIVE_AWDL) && defined(AIRPORT_WCL)
     if (awdlRegistrationLock) {
         IOLockFree(awdlRegistrationLock);
         awdlRegistrationLock = nullptr;
@@ -1239,6 +1519,15 @@ setLinkStateGated(OSObject *target, void *arg0, void *arg1, void *arg2, void *ar
     bool bsdOk = that->bsdInterface->setLinkState((IO80211LinkState)(uint64_t)arg0);
     static_cast<AirportItlwmSkywalkInterface *>(that->fNetIf)->handleWCLLink(
         (IO80211LinkState)(uint64_t)arg0 == kIO80211NetworkLinkUp);
+    /*
+     * WCLNetManager::firstLinkUp() cross-checks its BSS state through the
+     * bulletin board; an 802.1X enterprise join reports "join out of sync"
+     * and drops the link after 10 s unless the standard BSS/SSID/link
+     * notifications are published (AppleBCMWLAN does this on link change).
+     */
+    that->fNetIf->postMessage(APPLE80211_M_LINK_CHANGED, nullptr, 0, false);
+    that->fNetIf->postMessage(APPLE80211_M_BSSID_CHANGED, nullptr, 0, false);
+    that->fNetIf->postMessage(APPLE80211_M_SSID_CHANGED, nullptr, 0, false);
     return bsdOk ? kIOReturnSuccess : kIOReturnError;
 #else
     bool skywalkOk = that->fNetIf->setLinkState((IO80211LinkState)(uint64_t)arg0, (unsigned int)(uint64_t)arg1);
@@ -1419,7 +1708,17 @@ IOReturn AirportItlwm::outputStartGated(OSObject *owner, void *arg0, void *arg1,
         mbuf_t next = mbuf_nextpkt(m);
         mbuf_setnextpkt(m, NULL);
 #ifdef AIRPORT_WCL
-        self->enqueuePacket(m);
+        {
+            /* Tell IO80211's InterfaceMonitor that a packet entered the
+               submission path. Its LQM/PeerMonitor "data path stuck" logic
+               depends on these counters; without them the link is torn down
+               every ~10 s even though traffic flows normally. */
+            uint32_t frameLen = mbuf_pkthdr_len(m);
+            UInt32 enqStatus = self->enqueuePacket(m);
+            if (enqStatus == kIOReturnOutputSuccess && self->fNetIf)
+                self->fNetIf->recordOutputPacket(
+                    (apple80211_wme_ac)APPLE80211_WME_AC_BE, 1, int(frameLen));
+        }
 #else
         self->outputPacket(m, NULL);
 #endif
@@ -1549,6 +1848,9 @@ IOReturn AirportItlwm::setHardwareAddress(const void *addrP, UInt32 addrBytes)
     if (!replay && wasRunning) {
         status = hal->stopInterfaceOwned(token);
         if (status != kIOReturnSuccess) {
+#ifdef AIRPORT_WCL
+            ic->ic_wcl_mac_reconfig = false;
+#endif
             IOReturn released = hal->finishMacChange(token, false);
             return released == kIOReturnSuccess ? status : released;
         }
@@ -1622,7 +1924,7 @@ IOReturn AirportItlwm::getPacketFilters(const OSSymbol *group, UInt32 *filters) 
 SInt32 AirportItlwm::
 enableFeature(IO80211FeatureCode code, void *data)
 {
-#if defined(MTK_NATIVE_AWDL) && defined(AIRPORT_WCL) && __IO80211_TARGET == __MAC_26_0
+#if defined(MTK_NATIVE_AWDL) && defined(AIRPORT_WCL)
     if (mtk_awdl_diagnostics_enabled())
         XYLog("AWDL diag: controller feature request code=%u\n", (unsigned)code);
 #endif
@@ -1706,7 +2008,7 @@ getCARD_CAPABILITIES(OSObject *object,
     PE_parse_boot_argn("-mtkawdl", &allow_awdl, sizeof(allow_awdl));
     PE_parse_boot_argn("-mtkrsdb", &allow_rsdb, sizeof(allow_rsdb));
 
-#if defined(MTK_NATIVE_AWDL) && defined(AIRPORT_WCL) && __IO80211_TARGET == __MAC_26_0
+#if defined(MTK_NATIVE_AWDL) && defined(AIRPORT_WCL)
     const bool awdlProbe = !isMT7902() && mtk_awdl_diagnostics_enabled();
     bool dualBand = false;
     if (awdlProbe) {
@@ -2297,7 +2599,7 @@ IOReturn AirportItlwm::setPowerStateOn()
     return status;
 }
 
-#if !defined(MTK_NATIVE_AWDL) || !defined(AIRPORT_WCL) || __IO80211_TARGET != __MAC_26_0
+#if !defined(MTK_NATIVE_AWDL) || !defined(AIRPORT_WCL)
 __asm__(".globl __ZN23IO80211VirtualInterfaceC1EPK11OSMetaClass\n"
         ".set __ZN23IO80211VirtualInterfaceC1EPK11OSMetaClass, __ZN23IO80211VirtualInterfaceC2EPK11OSMetaClass\n");
 
@@ -2398,10 +2700,10 @@ IOReturn AirportItlwm::setAwdlMacAddress(const uint8_t *mac, bool enable)
     return fHalService->setAwdlMacAddress(mac, enable);
 }
 
-uint8_t AirportItlwm::getAwdlChannel(bool &allowed)
+uint8_t AirportItlwm::getAwdlChannel(bool &allowed, uint8_t *visitHome, uint8_t *windowChannel)
 {
     allowed = false;
-    return fHalService ? fHalService->getAwdlChannel(allowed) : 0;
+    return fHalService ? fHalService->getAwdlChannel(allowed, visitHome, windowChannel) : 0;
 }
 
 bool AirportItlwm::readAwdlAnnouncementCompletions(MtkAwdl::AnnouncementCompletions &counts)
@@ -2419,19 +2721,19 @@ void AirportItlwm::observeAwdlAction(mbuf_t packet, uint32_t channel, int32_t rs
     IOLockUnlock(awdlRegistrationLock);
 }
 
-void mtkAwdlObserveData(IOEthernetController *owner, mbuf_t packet, uint32_t channel, bool batch)
+void mtkAwdlObserveData(IOEthernetController *owner, mbuf_t packet, uint32_t channel, bool batch, uint64_t rxTimeUS)
 {
     if (auto *controller = OSDynamicCast(AirportItlwm, owner))
-        controller->observeAwdlData(packet, channel, batch);
+        controller->observeAwdlData(packet, channel, batch, rxTimeUS);
 }
 
-void AirportItlwm::observeAwdlData(mbuf_t packet, uint32_t channel, bool batch)
+void AirportItlwm::observeAwdlData(mbuf_t packet, uint32_t channel, bool batch, uint64_t rxTimeUS)
 {
     if (!_fWorkloop || !_fWorkloop->inGate() || !awdlRegistrationLock ||
         !IOLockTryLock(awdlRegistrationLock))
         return;
     if (mtk_awdl_diagnostics_enabled() && fAwdlIf && !fAwdlIf->isInactive())
-        static_cast<MtkAWDLInterface *>(fAwdlIf)->observeData(packet, channel, batch);
+        static_cast<MtkAWDLInterface *>(fAwdlIf)->observeData(packet, channel, batch, rxTimeUS);
     IOLockUnlock(awdlRegistrationLock);
 }
 
@@ -2448,6 +2750,25 @@ void AirportItlwm::flushAwdlRx()
         return;
     if (mtk_awdl_diagnostics_enabled() && fAwdlIf && !fAwdlIf->isInactive())
         static_cast<MtkAWDLInterface *>(fAwdlIf)->flushRxBatch();
+    IOLockUnlock(awdlRegistrationLock);
+}
+
+void AirportItlwm::serviceAwdlSlots(const uint8_t *slots, const MtkAwdl::VisitIntent *intent)
+{
+    if (fHalService) fHalService->serviceAwdlSlots(slots, intent);
+}
+
+void mtkAwdlChannelChanged(IOEthernetController *owner)
+{
+    if (auto *controller = OSDynamicCast(AirportItlwm, owner))
+        controller->awdlChannelChanged();
+}
+
+void AirportItlwm::awdlChannelChanged()
+{
+    if (!awdlRegistrationLock || !IOLockTryLock(awdlRegistrationLock)) return;
+    if (fAwdlIf && !fAwdlIf->isInactive())
+        static_cast<MtkAWDLInterface *>(fAwdlIf)->radioChanged(this);
     IOLockUnlock(awdlRegistrationLock);
 }
 
@@ -2477,7 +2798,7 @@ void AirportItlwm::awdlTxCompleted()
 
 IOReturn AirportItlwm::registerAwdlInterface(const ether_addr &requestedAddress)
 {
-    if (!mtk_awdl_diagnostics_enabled() || !_fWorkloop)
+    if (isMT7902() || !mtk_awdl_diagnostics_enabled() || !_fWorkloop)
         return kIOReturnNotReady;
     if (!IOLockTryLock(awdlRegistrationLock))
         return kIOReturnBusy;

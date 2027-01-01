@@ -61,12 +61,20 @@ harness = r"""
 #include <cstdio>
 #include <cstring>
 
-#define MT_PHY_TYPE_OFDM 1
-#define MT_PHY_TYPE_HT   2
-#define MT_PHY_TYPE_VHT  4
-#define MT_PHY_TYPE_HE_SU 8
-#define MT_TX_RATE_MODE_SHIFT 6
-#define MT_TX_RATE_NSS_SHIFT  10
+#include <cstddef>
+#include <cerrno>
+#define htole16(x) (uint16_t(x))
+#define htole32(x) (uint32_t(x))
+#define __packed __attribute__((packed))
+#define __aligned(x) __attribute__((aligned(x)))
+#define IEEE80211_ADDR_LEN 6
+#define IEEE80211_NWID_LEN 32
+#define GENMASK(high, low) ((UINT32_MAX >> (31 - (high))) & (UINT32_MAX << (low)))
+#include "if_mwxreg.h"
+#include "MtkMwxAwdlPeer.hpp"
+#include "MtkMwxOffchannel.hpp"
+#include <HAL/MtkAwdlAnnouncement.hpp>
+using MwxOffchannel::Phase;
 
 static int g_knob_rate = 1;
 static int g_knob_ht = 1;
@@ -91,12 +99,21 @@ static int PE_parse_boot_argn(const char *arg, void *ptr, int len)
     return 0;
 }
 
+constexpr int MWX_HW_MT7922=22;
+static uint64_t mwx_now_us() {return 1000000;}
+static uint32_t lastTxd5;
 struct mwx_awdl_completions_stub {
+    MtkAwdl::LLWNegotiation llwNegotiation;
     uint8_t txRateIdx = 0;
 };
 
 struct mwx_softc {
+    int sc_hwtype=MWX_HW_MT7922;
     mwx_awdl_completions_stub sc_awdl_completions{};
+    MwxOffchannel::State sc_offchan{};
+    MwxAwdlPeer::Slot sc_awdl_peer{};
+    struct { int num_streams = 2; } sc_capa;
+    struct { int fixedMcs = 11; } sc_awdl_he;
     uint8_t sc_awdl_rate_idx = 0;
     uint16_t sc_awdl_rate_hold = 0;
     uint16_t sc_awdl_rate_acks = 0;
@@ -104,6 +121,7 @@ struct mwx_softc {
     uint8_t sc_awdl_rate_consec_fails = 0;
     uint16_t sc_awdl_rate_window = 0;
     uint8_t sc_awdl_tx_channel = 161;
+    MwxAwdlPeer::ChannelWidth sc_awdl_width{};
     uint32_t sc_awdl_channel_epoch = 7;
     bool sc_awdl_dev_active = true;
     struct {
@@ -111,6 +129,30 @@ struct mwx_softc {
     } sc_vif;
 };
 """
+
+# Exercise the same channel, WCID and bandwidth decisions that feed TXD6 in mwx_tx.
+tx = mwx_src.split("int\nmwx_tx(", 1)[1]
+dedicated = tx[tx.index("const bool onHome"):tx.index("const bool qosTidZero")]
+rate = tx[tx.index("const MwxAwdlPeer::ChannelWidth width"):tx.index("const uint32_t mode")]
+descriptor = """
+static unsigned mbuf_len(unsigned n) { return n; }
+static uint32_t dataTxd6(mwx_softc *sc, unsigned m = 24, unsigned fc = 8, unsigned tid = 0) {
+    struct { uint8_t mt_awdl_away; } record{sc->sc_offchan.away}, *mt = &record;
+    auto &peer = sc->sc_awdl_peer;
+    constexpr bool unicast = true, baAction = false;
+    struct {uint32_t txwi[8];} desc{}, *txp=&desc;
+    uint8_t header[512]{};
+    if (m==140) {
+        auto ip=header+34;
+        ip[0]=0x60; ip[5]=ip[45]=66; ip[6]=17;
+        ip[8]=ip[24]=0xfd; ip[40]=1; ip[42]=2;
+    }
+    header[0] = fc;
+    header[24] = tid;
+    const uint8_t snap[] = {0xaa,0xaa,3,0,0,0,0x86,0xdd};
+    memcpy(header + (fc == 8 ? 24 : 26), snap, 8);
+    memcpy(header + 4, peer.mac, 6);
+""" + dedicated + rate + "lastTxd5=txp->txwi[5]; return MwxAwdlPeer::fixedDataRate(rateVal, width); }"
 
 tests = r"""
 static inline uint32_t expected_ofdm(uint16_t rix)
@@ -125,6 +167,53 @@ static inline uint32_t expected_vht(uint16_t nssIdx, uint16_t mcs)
 
 int main()
 {
+    mwx_softc visit{};
+    visit.sc_awdl_tx_channel = 157;
+    visit.sc_awdl_peer.active = true;
+    visit.sc_awdl_peer.channel = 157;
+    visit.sc_awdl_peer.width = {CMD_CBW_80MHZ, 155};
+    visit.sc_awdl_rate_idx = 15;
+    visit.sc_offchan.phase = Phase::Away;
+    visit.sc_offchan.away = 149;
+    const auto narrow = MwxAwdlPeer::ChannelWidth{};
+    assert(dataTxd6(&visit) == MwxAwdlPeer::fixedDataRate(expected_vht(1,8), narrow));
+    // Off-channel visits never emit unadvertised HE; WCID 14 on 149 uses 20 MHz VHT 2SS MCS8.
+    visit.sc_awdl_peer.channel = 149;
+    visit.sc_awdl_peer.width = {CMD_CBW_20MHZ, 149};
+    assert(dataTxd6(&visit) == MwxAwdlPeer::fixedDataRate(expected_vht(1, 8), {CMD_CBW_20MHZ, 149}));
+    // Dual-channel 20 MHz peer installed on 149 remains usable on 5 GHz home 157 when offchan is enabled,
+    // and uses active home RA / HE rate without falling back to cross-channel fixed-rate legacy clamp.
+    visit.sc_offchan.enabled = true;
+    visit.sc_offchan.phase = Phase::Home;
+    constexpr uint32_t expected_he_2ss_mcs11 = (1u << 10) | (8u << 6) | 11;
+    assert(dataTxd6(&visit) == MwxAwdlPeer::fixedDataRate(expected_he_2ss_mcs11, {CMD_CBW_20MHZ, 149}));
+    // Wide 80 MHz peer installed on 149 remains usable on 5 GHz 80 MHz home 157 without WCID teardown.
+    visit.sc_awdl_width = {CMD_CBW_80MHZ, 155};
+    visit.sc_awdl_peer.width = {CMD_CBW_80MHZ, 155};
+    assert(dataTxd6(&visit) == MwxAwdlPeer::fixedDataRate(expected_he_2ss_mcs11, {CMD_CBW_80MHZ, 155}));
+    const auto basic = MwxAwdlPeer::fixedDataRate(expected_ofdm(11), narrow);
+    assert(dataTxd6(&visit, 138) == basic && dataTxd6(&visit, 140, 0x88) == dataTxd6(&visit));
+    assert(!lastTxd5 && !visit.sc_awdl_completions.llwNegotiation.requests);
+    assert(dataTxd6(&visit, 140, 0x88, 7) == basic);
+    assert(lastTxd5==(MT_TXD5_TX_STATUS_HOST | MtkAwdl::llwTxStatusPid));
+    assert(dataTxd6(&visit, 140, 0x88, 7)==basic && !lastTxd5);
+    assert(dataTxd6(&visit, 256) == basic && dataTxd6(&visit, 257) == dataTxd6(&visit));
+    visit.sc_awdl_width = {};
+    visit.sc_offchan.enabled = false;
+    visit.sc_offchan.phase = Phase::Away;
+    visit.sc_awdl_peer.channel = 157;
+    visit.sc_awdl_peer.width = {CMD_CBW_80MHZ, 155};
+    g_knob_vht = 0;
+    assert(dataTxd6(&visit) == MwxAwdlPeer::fixedDataRate((MT_PHY_TYPE_HT << MT_TX_RATE_MODE_SHIFT) | 7, narrow));
+    g_knob_vht = 1;
+    visit.sc_offchan.away = 6;
+    assert(dataTxd6(&visit) == MwxAwdlPeer::fixedDataRate(expected_ofdm(12), narrow));
+    mwx_awdl_rate_feedback(&visit, false, false, 0, true);
+    assert(visit.sc_awdl_rate_idx == 5);
+    for (int n = 0; n < 3; ++n) mwx_awdl_rate_feedback(&visit, true, false, 0, true);
+    assert(visit.sc_awdl_rate_idx == 4);
+    assert(dataTxd6(&visit) == MwxAwdlPeer::fixedDataRate(expected_ofdm(8), narrow));
+
     mwx_softc sc{};
     // Initial rung is 6 Mbps OFDM (rix 11).
     assert(mwx_awdl_rate_val(&sc, true) == expected_ofdm(11));
@@ -233,9 +322,9 @@ int main()
 with tempfile.TemporaryDirectory(prefix="mtk-awdl-rate-") as tmp:
     cpp = Path(tmp) / "test-awdl-rate.cpp"
     exe = Path(tmp) / "test-awdl-rate"
-    cpp.write_text("\n".join([harness, fn_rate_val, fn_rate_fb, tests]))
+    cpp.write_text("\n".join([harness, fn_rate_val, fn_rate_fb, descriptor, tests]))
     subprocess.run(
-        ["clang++", "-std=c++14", "-fsanitize=address,undefined", "-g", str(cpp), "-o", str(exe)],
+        ["clang++", "-std=c++14", "-fsanitize=address,undefined", "-g", "-I", str(root / "include"), "-I", str(root / "SimpleMtkWlan/hal_mwx"), str(cpp), "-o", str(exe)],
         check=True,
     )
     subprocess.run([str(exe)], check=True)

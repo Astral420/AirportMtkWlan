@@ -25,7 +25,13 @@ typedef UInt64 IO80211FlowQueueHash;
 class IO80211Peer;
 class CCPipe;
 class IO80211APIUserClient;
-struct apple80211_wme_ac;
+/* IO80211 exports WME ACs using C++ enum apple80211_wme_ac (32-bit unsigned). */
+enum apple80211_wme_ac : unsigned int {
+    APPLE80211_WME_AC_ENUM_BE = 0,
+    APPLE80211_WME_AC_ENUM_BK = 1,
+    APPLE80211_WME_AC_ENUM_VI = 2,
+    APPLE80211_WME_AC_ENUM_VO = 3
+};
 struct apple80211_interface_availability;
 struct apple80211_cca_report;
 struct apple80211_stat_report;
@@ -200,6 +206,11 @@ private: virtual void _abi_0e60() __asm__("__ZN23IO80211SkywalkInterface12syncDP
 private: uint8_t _layout[0x128 - sizeof(IOSkywalkEthernetInterface)];
 public:
     OSString *setInterfaceRole(unsigned int);
+    uint32_t getInterfaceId();
+    void setCompanionInterfaceId(unsigned int);
+    void setLowLatencyEnabled(bool);
+    void setInitMacAddress(ether_addr &);
+    void setParentInterface(class IO80211VirtualInterface *);
     void *setInterfaceId(unsigned int);
     int getInterfaceRole();
 };

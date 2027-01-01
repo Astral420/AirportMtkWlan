@@ -380,9 +380,10 @@ using MtkAwdl::PeerBaState;
 struct TxBa {
     static constexpr uint64_t timeoutUS = 750000;       // Spans Low-Power/Idle off-channel gap (up to 448 ms) + margin.
     static constexpr uint64_t retryUS = 500000;
+    static constexpr uint64_t cooldownRetryUS = 5000000; // Long backoff after exhausting quick retries on transient errors.
     static constexpr uint64_t prepareUS = 30000;        // Drains up to 16 non-aggregated in-flight frames (~5-10 ms).
     static constexpr uint64_t prepareRetryUS = 150000;
-    static constexpr uint64_t commitUS = 50000;
+    static constexpr uint64_t commitUS = 250000;        // Spans off-channel visit switch latency if ADDBA Resp arrives near visit end.
     static constexpr uint8_t maxAttempts = 4;  // Initial request plus three retries.
     PeerBaState state;
     uint8_t token, attempts;
@@ -451,20 +452,122 @@ struct TxBa {
     }
 };
 
+// One state per installed peer. TID 7 never borrows the TID 0 SSN,
+// in-flight count or retry budget. No agreement survives WCID replacement.
+struct LlwBa {
+    TxBa tx;
+    uint64_t lastUS, confirmedUS, serviceUS;
+    uint8_t channel;
+    uint16_t submittedSN;
+    uint8_t run;
+    bool awaiting;
+
+    void submitted(uint16_t sn, uint64_t now, bool probe) {
+        if (awaiting) run = 0; // the preceding sample never had a clean TXS
+        awaiting = probe;
+        confirmedUS = 0;
+        if (!lastUS || now-lastUS >= 3000000 || sn != ((submittedSN+1)&4095)) run = 0;
+        if (!probe) run = 0;
+        submittedSN = sn;
+        lastUS = now;
+    }
+
+    void confirmed(uint16_t sn, uint64_t now) {
+        if (!awaiting || sn!=submittedSN || now-lastUS>=500000) return;
+        awaiting = false;
+        confirmedUS = now;
+        if (run<4) ++run;
+    }
+
+    bool ready(uint64_t now) const {
+        return run>=4 && confirmedUS && now-confirmedUS<400000 && !tx.inFlight &&
+            !tx.sendDelba && tx.canRequest(now);
+    }
+
+    void begin(uint8_t token, uint64_t now) {
+        tx.nextSequence = (submittedSN+1)&4095;
+        tx.request(token,now);
+        tx.nextRequestUS = now+2000000;
+        confirmedUS = 0;
+    }
+
+    void fail(bool notify, bool retry) {
+        tx.stop(PeerBaState::Failed,notify);
+        tx.retryAllowed = retry;
+        confirmedUS = 0;
+    }
+
+    bool response(const MtkAwdl::BaResponse &r, uint64_t now) {
+        if (!tx.requested() || tx.accepted() || tx.expired(now) || r.token!=tx.token ||
+            (r.parameters & MtkAwdl::baTidMask)!=(7u<<2)) return false;
+        if (r.status || !(r.parameters & MtkAwdl::baImmediate) || !r.window()) {
+            fail(!r.status,false);
+            return true;
+        }
+        tx.window = r.window()>MtkAwdl::baWindow ? MtkAwdl::baWindow : r.window();
+        tx.deadlineUS = now+TxBa::commitUS;
+        return true;
+    }
+
+    bool cleanup() const { return tx.firmwareMayExist && !tx.active() && !tx.requested(); }
+};
+
 constexpr uint8_t rxBaTids = 8;
 
 struct RxBa {
     static constexpr uint64_t duplicateWindowUS = 500000;
+    static constexpr uint64_t recoveryBurstWindowUS = 200000;
+    static constexpr uint64_t recoveryCooldownUS = 500000;
+    static constexpr uint8_t recoveryBurstThreshold = 8;
+    static constexpr uint8_t maxRecoveryDelbas = 6;
     MtkAwdl::BaRequest pendingRequest;
     uint16_t ssn, window;
     uint8_t tid, token;
-    bool pending, active, firmwareMayExist, stopping, unsupported;
+    bool pending, active, firmwareMayExist, stopping, unsupported, responsePending;
     uint64_t setupUS;
+    uint64_t lastBurstUS, lastRecoveryDelbaUS;
+    uint8_t unackedBurstCount, recoveryDelbas;
 
     bool matchesDuplicate(const MtkAwdl::BaRequest &request, uint16_t reorderHead, uint64_t now) const {
         return active && ssn == request.ssn && token == request.token &&
             MtkAwdl::RxReorder<void *>::distance(reorderHead, request.ssn) < window &&
             setupUS && now >= setupUS && now - setupUS < duplicateWindowUS;
+    }
+
+    void resetRecovery() {
+        unackedBurstCount = 0;
+        recoveryDelbas = 0;
+        lastBurstUS = 0;
+    }
+
+    // IEEE 802.11-2020 §10.24.7 self-healing: if the originator keeps sending BARs or
+    // QoS data bursts while our recipient RX BA is inactive (e.g. after a WCID rebuild
+    // where DELBA was lost or missed), emit a rate-limited Recipient DELBA so the peer
+    // immediately re-initiates ADDBA Request.
+    bool shouldSendRecoveryDelba(uint64_t now, bool fromBar, bool forceDesync = false) {
+        if ((!forceDesync && active) || pending || responsePending || stopping || unsupported)
+            return false;
+        if (lastRecoveryDelbaUS && now >= lastRecoveryDelbaUS &&
+            now - lastRecoveryDelbaUS < recoveryCooldownUS)
+            return false;
+        if (fromBar || forceDesync) {
+            lastRecoveryDelbaUS = now;
+            unackedBurstCount = 0;
+            return true;
+        }
+        if (recoveryDelbas >= maxRecoveryDelbas)
+            return false;
+        if (!lastBurstUS || now < lastBurstUS || now - lastBurstUS > recoveryBurstWindowUS)
+            unackedBurstCount = 1;
+        else if (unackedBurstCount < 255)
+            ++unackedBurstCount;
+        lastBurstUS = now;
+        if (unackedBurstCount < recoveryBurstThreshold)
+            return false;
+        unackedBurstCount = 0;
+        lastRecoveryDelbaUS = now;
+        ++recoveryDelbas;
+        return true;
     }
 };
 
@@ -609,25 +712,71 @@ struct Slot {
     bool active;
     uint32_t inFlight;
     TxBa ba;
+    LlwBa llw;
     RxBa rxBa[rxBaTids];
     uint64_t lastDataAckUS, lastDataRxUS;
+    // The same WCID may carry data on both the associated and visit channels.
+    struct ChannelAck {
+        uint8_t channel;
+        uint64_t timeUS;
+    } homeAck, awayAck;
+
+    uint64_t lastAckOnChannel(uint8_t ch) const {
+        if (!ch) return 0;
+        if (homeAck.channel == ch) return homeAck.timeUS;
+        return awayAck.channel == ch ? awayAck.timeUS : 0;
+    }
 
     void stopRxBa() {
         for (auto &session : rxBa)
-            session.active = session.pending = false;
+            session.active = session.pending = session.responsePending = false;
     }
 
     static constexpr uint64_t stickyGraceUS = 3000000;
 
+    bool matchesPeer(const uint8_t *destination) const {
+        return active && memcmp(mac, destination, sizeof(mac)) == 0;
+    }
+
     bool matches(const uint8_t *destination, uint8_t currentChannel) const {
-        return active && currentChannel == channel && memcmp(mac, destination, sizeof(mac)) == 0;
+        return matchesPeer(destination) && currentChannel == channel;
+    }
+
+    bool usableOnChannel(const uint8_t *destination, uint8_t currentChannel,
+                         bool offchanEnabled = false, uint8_t homeChannel = 0,
+                         uint8_t homeWidthCode = CMD_CBW_20MHZ,
+                         uint8_t desiredWidthCode = CMD_CBW_20MHZ) const {
+        if (!matchesPeer(destination) || !currentChannel)
+            return false;
+        if (currentChannel == channel) {
+            if (homeChannel && currentChannel == homeChannel)
+                return width.code == homeWidthCode;
+            return desiredWidthCode == CMD_CBW_20MHZ || width.code == desiredWidthCode;
+        }
+        if (homeChannel && currentChannel == homeChannel && width.code != homeWidthCode)
+            return false;
+        return offchanEnabled && (currentChannel >= 36) == (channel >= 36) &&
+            (width.code == CMD_CBW_20MHZ ||
+             (homeChannel && currentChannel == homeChannel && width.code == homeWidthCode));
+    }
+
+    bool hasRecentTraffic(uint64_t nowUS) const {
+        if (!active)
+            return false;
+        uint64_t lastData = lastDataAckUS > lastDataRxUS ? lastDataAckUS : lastDataRxUS;
+        for (const auto &session : rxBa) {
+            if (session.pending || session.responsePending)
+                return true;
+            if (session.active && session.setupUS > lastData)
+                lastData = session.setupUS;
+        }
+        if (ba.requested())
+            return true;
+        return lastData && nowUS >= lastData && nowUS - lastData < stickyGraceUS;
     }
 
     bool stickyForOtherPeer(uint8_t currentChannel, uint64_t nowUS) const {
-        if (!active || currentChannel != channel)
-            return false;
-        const uint64_t lastData = lastDataAckUS > lastDataRxUS ? lastDataAckUS : lastDataRxUS;
-        return lastData && nowUS >= lastData && nowUS - lastData < stickyGraceUS;
+        return currentChannel == channel && hasRecentTraffic(nowUS);
     }
 
     // MCU commands may time out after applying the update. Keep ownership until
@@ -636,12 +785,17 @@ struct Slot {
     Failure remove(Firmware &firmware) {
         active = false;
         ba.stop(PeerBaState::Idle);
+        llw.tx.stop(PeerBaState::Idle);
         stopRxBa();
         for (uint8_t tid = 0; tid < rxBaTids; ++tid)
             firmware.finishRxBa(tid, channel);
         if (staMayExist) {
             const auto drainError = firmware.drain(inFlight);
             if (drainError) return {FailStep::StaRemove, drainError};
+            if (llw.tx.firmwareMayExist) {
+                const auto error = firmware.clearBa(llw.tx);
+                if (error) return {FailStep::BaRemove,error};
+            }
             if (ba.firmwareMayExist) {
                 const auto error = firmware.clearBa(ba);
                 if (error) return {FailStep::BaRemove, error};
@@ -672,9 +826,11 @@ struct Slot {
             return cleanup;
 
         ba = {};
+        llw = {};
         for (auto &session : rxBa)
             session = {};
         lastDataAckUS = lastDataRxUS = 0;
+        homeAck = awayAck = {};
         channel = newChannel;
         width = newWidth;
         memcpy(mac, destination, sizeof(mac));

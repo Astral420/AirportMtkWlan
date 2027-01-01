@@ -26,9 +26,10 @@
 #include <libkern/OSKextLib.h>
 #include <libkern/c++/OSMetaClass.h>
 #include <IOKit/IOFilterInterruptEventSource.h>
+#include <kern/thread_call.h>
 
 #include "MtkMwx.hpp"
-#if defined(MTK_NATIVE_AWDL) && defined(AIRPORT_WCL) && __IO80211_TARGET == __MAC_26_0
+#if defined(MTK_NATIVE_AWDL) && defined(AIRPORT_WCL)
 #include <HAL/MtkAwdlAnnouncement.hpp>
 #include <HAL/MtkAwdlPeerIdentity.hpp>
 #endif
@@ -190,6 +191,17 @@ public:
     IOTimerEventSource *roleTimer;
     uint32_t roleChecks;
     void watchdogAction(IOTimerEventSource *timer);
+    /*
+     * MT7921 combo workaround: on a warm reboot the BT USB function can fail
+     * SET_ADDRESS and xHCI gives up, leaving Bluetooth absent until a full
+     * power cycle. Reset the BT port once after Wi-Fi init so USB re-enumerates
+     * it. Opt-in via -mtkbtportreset (disable with -mtkbtportresetoff).
+     */
+    static void btPortResetThread(void *arg, void *);
+    bool btPortResetAction();
+    thread_call_t fBtPortResetCall = nullptr;
+    uint32_t btPortResetAttempts = 0;
+    bool btForceReset = false;
     static IOReturn halDebugPollGated(OSObject *, void *, void *, void *, void *);
     uint32_t watchdogBusyCount = 0;
     
@@ -229,15 +241,17 @@ public:
     bool isMT7922();
     bool isMT7902();
     IO80211VirtualInterface *getAwdlInterface() const { return fAwdlIf; }
-#if defined(MTK_NATIVE_AWDL) && defined(AIRPORT_WCL) && __IO80211_TARGET == __MAC_26_0
+#if defined(MTK_NATIVE_AWDL) && defined(AIRPORT_WCL)
     void observeAwdlAction(mbuf_t, uint32_t channel, int32_t rssi);
-    void observeAwdlData(mbuf_t, uint32_t channel, bool batch = false);
+    void observeAwdlData(mbuf_t, uint32_t channel, bool batch = false, uint64_t rxTimeUS = 0);
     void flushAwdlRx();
     void awdlTxCompleted();
     IOReturn transmitAwdlAnnouncement(const uint8_t *, size_t, MtkAwdl::TxKind, uint8_t, bool doorbell = true);
     void flushAwdlData();
     IOReturn setAwdlMacAddress(const uint8_t *, bool);
-    uint8_t getAwdlChannel(bool &allowed);
+    uint8_t getAwdlChannel(bool &allowed, uint8_t *visitHome = nullptr, uint8_t *windowChannel = nullptr);
+    void serviceAwdlSlots(const uint8_t *, const MtkAwdl::VisitIntent * = nullptr);
+    void awdlChannelChanged();
     bool readAwdlAnnouncementCompletions(MtkAwdl::AnnouncementCompletions &);
     IOReturn registerAwdlInterface(const ether_addr &);
     MtkAwdl::PeerIdentity awdlTestPeer;

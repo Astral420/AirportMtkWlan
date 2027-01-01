@@ -1,3 +1,143 @@
+## AirportMtkWlan v2.4.8 (Bluetooth `decmpfs` & UAF Panic Fixes, AirPods AAC-LC, AWDL `HomeOnly` RX Filter Fix & Boot Safety)
+
+> [!CAUTION]
+> **`AirportMtkWlan.kext` does NOT work alongside `SimpleMtkWlan.kext`.**
+> If you previously installed `SimpleMtkWlan.kext` (or `SimpleMtkBtFw` / `SimpleMtkBtPatcher` / `MtkWireless*` / `mtkwm.kext`), **remove it completely** from `EFI/OC/Kexts/`, `EFI/OC/config.plist`, and `/Library/Extensions/` (plus `sudo kmutil clear-staging` if it was in `/Library/Extensions`).
+
+### Overview
+**`v2.4.8`** merges community fixes for `bluetoothd` APFS `decmpfs` page-dirtying crashes (**`PR #68`** by `@seaurching`) and Sequoia AirPods AAC-ELD silence (**`PR #66`** by `@meivenn`), fixes the `AirportMtkBtPatcher` USB reset/re-enumeration use-after-free kernel panic (**`#56`**), fixes missing AWDL multicast RX in the associated `HomeOnly` path (**`#65`**, verified by `@ZaydelJmz`), and makes the `v2.4.7` MT7921-specific `BTSYS_RST` / hardcoded xHCI `HS10` port-reset paths **opt-in** to prevent boot freezes and warm-reboot regressions on MT7922 and other motherboards (**`#41`**, **`#46`**, **`#55`**, **`#65`**).
+
+### What's Fixed & New Since v2.4.7
+1. **Keep `bluetoothd` Pages Code-Sign Valid & Stop Dirtying APFS `decmpfs` Pages (`PR #68` by `@seaurching`, `AirportMtkBtPatcher.cpp`)**:
+   - Restores original bytes only when they actually differ and skips recording/restoring unmodified pages in the 16-entry `g_patchedPages` ring, preventing APFS `"compressed data hash mismatch"` → `SIGBUS` crash loops on `bluetoothd` and preserving real patch records across re-validation.
+2. **Force AAC-LC Instead of Apple AAC-ELD for AirPods on Sequoia (`PR #66` by `@meivenn`, `AirportMtkBtPatcher.cpp`, `#51`)**:
+   - Stops `bluetoothd` from picking the silent `AVDTP_CODEC_APPLE_AACELD` (`004C:8001`) vendor codec with AirPods on macOS 15 Sequoia (`< Tahoe`), restoring normal AirPods playback without 3-second auto-pause or ACL disconnects (`-mtkbtnoaaclc` disables).
+3. **Fix `AirportMtkBtPatcher` `g_btPatchLogSvc` Use-After-Free Kernel Panic (`AirportMtkBtPatcher.cpp`, `#56`)**:
+   - Allocates `g_btPatchLogLock` in `init()`, retains/releases `g_btPatchLogSvc` properly across swaps, clears it on `gIOTerminatedNotification` for `IOUSBHostDevice`, and checks `!isInactive()` before calling `setProperty("MtkBtPatcherLog", ...)`. Fixes the `CR2: 0x268` panic in `btPatchLog` ← `newHostDeviceRequest` after USB reset/re-enumeration.
+4. **Clear `MT_WF_RFCR` AWDL RX Drop Bits in Associated `HomeOnly` Path (`SimpleMtkWlan/hal_mwx/MtkMwx.cpp`, `#65`)**:
+   - Clears `awdlRxBits` when associated on an allowed AWDL channel with `sc->sc_awdl_dev_active` (recording original bits in `sc->sc_offchan_filter_bits` so `mwx_offchan_release_filter()` restores them on disable), fixing `MtkAwdlRxDataMulticast = 0` in `HomeOnly` mode.
+5. **Make `resetBtSubsystem()` & Hardcoded xHCI `HS10` Port Reset Opt-In (`AirportMtkWlan/AirportItlwmV2.cpp`, `#41`, `#46`, `#55`, `#65`)**:
+   - `v2.4.7` ran `MtkMwx::resetBtSubsystem()` during `start()` and again 15 s later alongside a hardcoded write to `AppleUSBXHCIPCI` BAR0 offset `0x490` (`HS10` / `0x14a00000`) whenever VIDs `0x0e8d`/`0x13d3` were absent — unsafe on arbitrary motherboards and non-MT7921 cards.
+   - Both are now **opt-in** (`-mtkbtsubsysreset` and `-mtkbtportreset`), and Foxconn VID `0x0489` is also recognized in the `btPresent` check when opted in.
+
+---
+
+## AirportMtkWlan v2.4.7 (Sequoia AWDL & BT Discovery/Warm-Reboot Fixes, Opt-In `llw0` Continuity Camera & `apple80211_wme_ac` ABI Fix)
+
+> [!CAUTION]
+> **`AirportMtkWlan.kext` does NOT work alongside `SimpleMtkWlan.kext`.**
+> If you previously installed `SimpleMtkWlan.kext` (or `SimpleMtkBtFw` / `SimpleMtkBtPatcher` / `MtkWireless*` / `mtkwm.kext`), **remove it completely** from `EFI/OC/Kexts/`, `EFI/OC/config.plist`, and `/Library/Extensions/` (plus `sudo kmutil clear-staging` if it was in `/Library/Extensions`).
+
+### Overview
+**`v2.4.7`** fixes the **`apple80211_wme_ac` C++ ABI regression** introduced in `v2.4.5`/`v2.4.6` across both Tahoe and Sequoia builds, integrates **`PR #61`** (`@seaurching`: MT7921 Sequoia `15.8.3`/`24H241` Bluetooth warm-reboot `WMT FUNC_CTRL=0` shutdown, `BTLEAdvFixup` extended advertising + `LE Extended Advertising Report` event-mask bit 12, `WF_RF_PIN_CTRL` shared-antenna routing, `IOGeneralMemoryDescriptor` panic fix, and opt-in `-mtkawdl=1` Sequoia AWDL/AirDrop) while preserving all Tahoe `bluetoothd` legacy-scan and S3-wake patches, and integrates **`PR #60`** (`@netsflex`: opt-in `-mtkllw` `llw0` companion interface with TID 7 Block Ack and unicast MI improvements).
+
+### What's Fixed & New Since v2.4.6
+1. **Fix `apple80211_wme_ac` C++ Symbol Mangling / Vtable ABI (`include/Airport/macOS15 & macOS26/IO80211SkywalkInterface.h`)**:
+   - Restores `apple80211_wme_ac` from `typedef unsigned int` (which changed `recordOutputPacket`, `logTxPacket`, `logTxCompletionPacket`, `notifyQueueState`, and `getTxSubQueue` C++ mangled signatures to `j` / `Ejii` in `v2.4.5`–`v2.4.6`) to `enum apple80211_wme_ac : unsigned int`, matching Apple's `BootKernelExtensions.kc` (`17apple80211_wme_ac`) ABI on both macOS 15 Sequoia and macOS 26 Tahoe.
+2. **MT7921 Sequoia 15.8.3 (`24H241`) Bluetooth Warm-Reboot, Antenna Coex, BLE Discovery & Opt-In AWDL/AirDrop (`PR #61` by `@seaurching`, Issues #58, #59)**:
+   - **Clean Warm-Reboot Shutdown (`AirportMtkBtFw.cpp`, `BtMtk.cpp`)**: Sends MediaTek WMT `FUNC_CTRL=0` disable in `systemWillShutdown()` before reboot/poweroff and triggers `subsystemReset()` + async `IOUSBHostDevice::reset()` (`BtReenumCtx`, bounded to 3 attempts, disable with `-mtkbtfwresetoff`) instead of retrying on stale USB handles across warm reboots.
+   - **OS-Scoped `bluetoothd` Patches (`AirportMtkBtPatcher.cpp`)**: Applies `BTLEAdvFixup` extended advertising/scanning/connection patches + `HCI_LE_EVENT_MASK_EXT_ADV_REPORT` (bit 12) on Sequoia (`< Tahoe`), while keeping Tahoe's legacy-scan (`DisableExtScans` / `DisableScanEnhancements` / `DisableEnhancedConnections` / `V2`) and S3-wake (`3b`/`3c`/`3d`) patches intact on macOS 26 Tahoe (`-mtkbtextscan` disables scan forcing for HCI hex capture).
+   - **Safe `IOGeneralMemoryDescriptor` Read & Opt-In 2M PHY (`AirportMtkBtPatcher.cpp`, `BtMtk.cpp`)**: Uses `IOBufferMemoryDescriptor::getBytesNoCopy()` when available and falls back to `prepare`/`readBytes`/`complete` for `IOGeneralMemoryDescriptor` without touching invalid `prepare()` state; adds `-mtkbt2mphy` opt-in (`1M` default for antenna-sharing coexistence).
+   - **Shared 2.4 GHz RF Pin Mux (`SimpleMtkWlan/hal_mwx/MtkMwx.cpp`)**: Issues `WF_RF_PIN_CTRL(INIT)` gated on `chip_cap` bit 3 so shared 2.4 GHz antenna switches cleanly route BT RX/TX.
+   - **Sequoia `15.8.3` Opt-In `awdl0` / AirDrop (`AirportMtkWlan/`, `include/Airport/macOS15/`)**: Enables bidirectional AirDrop on MT7921 (`24H241`, verified ~2.5 MB/s) explicitly when `-mtkawdl=1` is present in `boot-args`, keeping default Sequoia boots and `WIFI_ONLY` builds protected by the Issue `#45` rejection guard (`docs/awdl-sequoia-24H241.md`).
+3. **Opt-In `llw0` Continuity Camera Companion Interface & AWDL Hardening (`PR #60` by `@netsflex`, `docs/llw0-camera.md`)**:
+   - Registers an opt-in `llw0` companion interface on the AWDL workloop when `-mtkllw` is set, adding TID 7 Block Ack (`MtkMwxLLWBa.inc`), scoped IPv6 NDP reply matching (`MtkLLWSetup.hpp`), serialized `MtkAwdlPeerCache`, and tracked unicast MI transmissions (`MtkAwdlUnicastMI.hpp`) verified for wireless iPhone microphone capture on MT7922 Tahoe.
+
+---
+
+## AirportMtkWlan v2.4.6 (Automatic Bluetooth NVRAM Setup, AWDL RX BA Session Reset & Diagnostic Grabber Updates)
+
+> [!CAUTION]
+> **`AirportMtkWlan.kext` does NOT work alongside `SimpleMtkWlan.kext`.**
+> If you previously installed `SimpleMtkWlan.kext` (or `SimpleMtkBtFw` / `SimpleMtkBtPatcher` / `MtkWireless*` / `mtkwm.kext`), **remove it completely** from `EFI/OC/Kexts/`, `EFI/OC/config.plist`, and `/Library/Extensions/` (plus `sudo kmutil clear-staging` if it was in `/Library/Extensions`).
+
+### Overview
+**`v2.4.6`** automates the required OpenCore Bluetooth NVRAM configuration (`bluetoothInternalControllerInfo` and `bluetoothExternalDongleFailed` under both `NVRAM -> Add` and `NVRAM -> Delete`) inside the Graphical Installer to resolve macOS Sequoia/Tahoe `bluetoothd` initialization loops (`#51`, `#58`, `#59`), cleans up `USBDeviceController::bulkWrite()` buffer ownership, resets AWDL RX Block Ack reorder session state cleanly across `ADDBA` setup/reconfiguration (`#55`), and expands `mtk-grab-logs.sh` with Bluetooth/`sharingd` diagnostics and `SIGPIPE`-safe USB detection.
+
+### What's Fixed & New Since v2.4.5
+1. **Installer Automated Bluetooth NVRAM Provisioning (`installer/Sources/EFIManager.swift`, Issues #51, #58, #59)**:
+   - Automatically writes `bluetoothInternalControllerInfo` (`14` zero bytes, preserving any non-empty user value) and `bluetoothExternalDongleFailed` (`00`) under both `NVRAM -> Add` and `NVRAM -> Delete` for `7C436110-AB2A-4BBB-A880-FE41995C9F82` whenever deploying Full Suite Bluetooth kexts on macOS Sequoia or Tahoe.
+   - Keeps Tahoe-specific `bt_pcie_srs=1 bt-transport-override=0` injection scoped to the macOS 26 Tahoe target while still stripping legacy `-ibtcompatbeta`.
+   - Verified in `tests/bluetooth/test-installer-conflicts.py`.
+2. **AWDL RX Block Ack Reorder Clean Session Reset (`include/HAL/MtkAwdlBa.hpp`, `SimpleMtkWlan/hal_mwx/MtkMwx.cpp`, Issue #55)**:
+   - Adds `RxReorder::resetSession()` and invokes it whenever a new or reconfigured AWDL `ADDBA` agreement is installed (`mwx_awdl_rx_ba_service`), draining buffered entries and clearing stale `consecutiveDropOld`, `hasLastDropOldSn`, and `gapSince` timer state.
+   - Verified in `tests/awdl/test-peer-wcid.py`.
+3. **Bluetooth USB Memory Hygiene & Diagnostic Grabber Updates (`bluetooth/AirportMtkBtFw/USBDeviceController.cpp`, `tools/mtk-grab-logs.sh`, Issues #51, #55, #58, #59)**:
+   - Fixes missing `buffer->release()` on the success path of `USBDeviceController::bulkWrite()`.
+   - Eliminates `printf: write error: Broken pipe` in the `mtk-grab-logs.sh` USB IORegistry check (`case` pattern instead of `grep -q`), expands Foxconn/Lite-On/AMD USB BT IDs (`0489`/`04ca`/`13d3`/`35f5`) plus `FirmwareLoaded`/`fw_name` capture, logs Bluetooth NVRAM variable presence in `01-system-boot.txt`, and captures filtered `bluetoothd` / `sharingd` diagnostics in `06-wifi-userspace-logs.txt`.
+
+---
+
+## AirportMtkWlan v2.4.5 (Native 802.1X / WPA2-Enterprise Join, WCL Association Struct & Sequoia LQM Fixes)
+
+> [!CAUTION]
+> **`AirportMtkWlan.kext` does NOT work alongside `SimpleMtkWlan.kext`.**
+> If you previously installed `SimpleMtkWlan.kext` (or `SimpleMtkBtFw` / `SimpleMtkBtPatcher` / `MtkWireless*` / `mtkwm.kext`), **remove it completely** from `EFI/OC/Kexts/`, `EFI/OC/config.plist`, and `/Library/Extensions/` (plus `sudo kmutil clear-staging` if it was in `/Library/Extensions`).
+
+### Overview
+**`v2.4.5`** fixes native **802.1X / WPA2-Enterprise** association completion, Sequoia `WCLNetManager::joinDone` payload sizing (`0x10` bytes), Sequoia LQM SNR/noise reporting, and Data Path Stall (DPS) TX packet accounting (`PR #57`), while keeping all `v2.4.4` Strategy B AWDL / AirDrop, MT7920, and Bluetooth S3 wake / USB panic fixes intact.
+
+### What's Fixed & New Since v2.4.4
+1. **Native 802.1X / WPA2-Enterprise & WCL Join Completion (`PR #57` by `@seaurching`, Issues #58, #19)**:
+   - **`AssociationEvent` Exact `0x10`-Byte Layout (`AirportMtkWlan/WCL/WCL.hpp`, `WCL.cpp`)**: Fixes `IO80211SkywalkInterface::AssociationEvent` struct size (`0x10` bytes instead of `0x08`) required by `WCLNetManager::joinDone` on both macOS Sequoia and macOS Tahoe, preventing silent event drops during enterprise association.
+   - **Sequoia `LqmUpdate` SNR/Noise Layout & `apple80211_wme_ac` Header Fix (`WCL.hpp`, `include/Airport/macOS15 & macOS26/IO80211SkywalkInterface.h`)**: Populates `snrValid` (`0x0b`), `snr` (`0x0c`), and `noise` (`0x10`) for accurate Sequoia signal-quality metrics and fixes the WME access-category typedef in both SDK headers.
+   - **Reassoc & 802.1X Key Handling (`WCL.cpp`, `ieee80211_pae_input.c`)**: Handles `setWCL_REASSOC()` cleanly without corrupting EAPOL state, clears TX/pairwise keys via `installWCLKey()` when `len == 0`, completes `FirstBeacon` join notifications for authorized/enterprise links (`portAuthorized || ic->ic_wcl_enterprise`), and adds `EAPOL_KEY_DROP` diagnostics.
+2. **Skywalk Link State, DPS TX Accounting & Clean Console Logs (`AirportItlwmV2.cpp`, `WCL.cpp`)**:
+   - **Link & TX Progress Reporting**: Emits `APPLE80211_M_LINK_CHANGED` / `BSSID_CHANGED` / `SSID_CHANGED` in `setLinkStateGated()` and calls `recordOutputPacket()` in `outputStartGated()` to prevent false macOS Data Path Stall (DPS) detections.
+   - **Gated WCL Debug Tracing (`-mtkwcldbg`)**: Silences high-volume WCL/802.1X debug logs in normal builds while allowing full trace output on demand via the `-mtkwcldbg` boot-arg.
+   - **Regression Test Coverage (`tests/association/reassoc-rsn-test.py`)**: Covers RSN/reassociation and WCL join state invariants (53/53 test suite checks passing).
+3. **Documentation Updates (`README.md`, Issue #58)**:
+   - Documents `-mtkwcldbg` and standard Dortania Bluetooth NVRAM keys (`bluetoothInternalControllerInfo`, `bluetoothExternalDongleFailed`) under `7C436110-AB2A-4BBB-A880-FE41995C9F82`.
+
+---
+
+## AirportMtkWlan v2.4.4 (Multi-Channel AWDL Strategy B, MT7920 Support, BT S3 Wake & Async USB Panic Fix)
+
+> [!CAUTION]
+> **`AirportMtkWlan.kext` does NOT work alongside `SimpleMtkWlan.kext`.**
+> If you previously installed `SimpleMtkWlan.kext` (or `SimpleMtkBtFw` / `SimpleMtkBtPatcher` / `MtkWireless*` / `mtkwm.kext`), **remove it completely** from `EFI/OC/Kexts/`, `EFI/OC/config.plist`, and `/Library/Extensions/` (plus `sudo kmutil clear-staging` if it was in `/Library/Extensions`).
+
+### Overview
+**`v2.4.4`** delivers multi-channel off-channel **Strategy B AWDL / AirDrop**, **MediaTek MT7920 (`14c3:7920`)** Wi-Fi + Bluetooth support, critical **Bluetooth panic and S3 sleep/wake fixes** (`#56`, `#53`, `#52`, `#51`), **`net80211` neighbor-frame / generation isolation** (`#45`), and deeper **PCIe D3hot->D0 recovery** (`#47`).
+
+### What's Fixed & New Since v2.4.3
+1. **Fix `IOUSBHostFamily` / `bluetoothd` Kernel Panic on USB Device Requests (`bluetooth/AirportMtkBtPatcher/AirportMtkBtPatcher.cpp`, `MtkBtIds.hpp`, Issue #56)**:
+   - **`isTargetMtkBtHostDevice()` + `bRequest == 0` Filter**: `newHostDeviceRequest()` now strictly filters to known/remapped MediaTek Bluetooth `IOUSBHostDevice` instances and HCI class command requests (`request.bRequest == 0`), leaving unrelated USB audio DACs, hubs, and HID devices untouched.
+   - **Pre-Dispatch Descriptor Completion & `gHciStateLock`**: Completes `IOMemoryDescriptor` immediately after `readBytes` *before* forwarding async `oldHostDeviceRequest(..., completion, ...)` transfers (preventing use-after-completion panics), eliminates shared unlocked global request descriptors/buffers, and guards `_randomAddressInit`, `gAdvHandles`, and `gExtAdvLogCount` under `gHciStateLock` (released before USB I/O).
+   - **Regression Test Coverage (`tests/bluetooth/test-device-request.py`)**: Verifies target BT device matching, descriptor completion ordering, and locking invariants.
+2. **Strategy B Multi-Channel Off-Channel AWDL & Skywalk Stability (`PR #54` by `@XiaoweiTSN`, Issues #55, #49, #46, #43, #41, #39, #36)**:
+   - **Cross-Channel AWDL (`AWDLSessionState`, `AWDLVisitPlan`, `MtkMwxOffchannel`, `MtkAwdlInterface`)**: Implements probe-then-commit `AwayProbeTracker` (`Idle` -> `Probing` -> `ConfirmedAway` / `HomeFallback`), `DataMode` home/away airtime budgeting (`updateInterfaceDataStats`), bidirectional off-channel Block Ack, 4096-entry Skywalk TX packet pool cascade (`{4096, 2048, 1024, 512, 256}`), and failed channel-return recovery with separate WCID 14 home/away ACK tracking.
+   - **`net80211` Neighbor-Frame & Scan/Assoc Isolation (`ieee80211_input.c`, Issue #45)**: Enforces `from_bss` validation plus `sc_assoc_gen`, `key_gen`, and `sc_scan_gen` guards across RX/BGSCAN paths alongside lifecycle/MCU/DMA/BA safety hardening (`57eb78f`), plus public-KPI `MtkAwdlNeighborManager` teardown (`thread_call_cancel` drain instead of private KPI `thread_call_cancel_wait`).
+3. **Bluetooth S3 Wake, Warm-Reboot Reset Race & Tahoe `bluetoothd` Fixes (`PR #54` by `@XiaoweiTSN`, Issues #53, #52, #51)**:
+   - **`AirportMtkBtFw` Lifecycle & `configNum == 0` Recovery (`AirportMtkBtFw.cpp`, `BtMtk.cpp`, `USBDeviceController.cpp`)**: Fixes `super::start` / `PMinit` ordering, `super::stop(provider)` cleanup, publishing IOReg properties before `close(this)`, `configNum == 0` interface configuration recovery, and `subsystemReset()` retry handling.
+   - **Tahoe `bluetoothd` S3 Wake & Transport Bypass (`AirportMtkBtPatcher.cpp`, `tests/bluetooth/test-patcher-s3-wake.py`)**: Adds `3b`/`3c`/`3d` patches (`FindTransportType` `0x0b` NVRAM bypass for `#53` and `BTDeviceDestroy` clean restart for S3 zombie controllers) and USB interface child remapping.
+4. **MediaTek MT7920 (`14c3:7920`) Wi-Fi + Bluetooth Support (`PR #50` by `@IceFire-Fox`)**:
+   - Adds MT7920 PCIe ID (`14c3:7920`) and `CHIPID 0x7961` + `MT_HW_BOUND` detection using bundled `WIFI_*_MT7961_1a` (`mwx-mt7961_patch_mcu_1a_2_hdr`, `mwx-mt7961_ram_code_1a`) firmware blobs in `include/FwBinary.cpp`, plus Foxconn MT7920 USB BT IDs (`0489:e134`, `0489:e135`, `0489:e158`) mapped through `AirportMtkBtFw` / `AirportMtkBtPatcher`.
+5. **PCIe `LPCTL` D3hot->D0 Recovery & Diagnostic Log Grabber (`SimpleMtkWlan/hal_mwx/MtkMwx.cpp`, `tools/mtk-grab-logs.sh`, Issues #47, #51, #53)**:
+   - `mwx_ensure_drv_own()` adds `mwx_pci_d3_cycle()` (`D3hot->D0`) + `mwx_wfsys_reset()` escalation after FLR when `LPCTL` driver-own remains wedged, with `misc` and `wfsys_rv` logging.
+   - `mtk-grab-logs.sh` adds `smbtp` to both the kernel log predicate and `dmesg` capture filter.
+
+---
+
+## AirportMtkWlan v2.4.3 (Fix Cold-Boot Wi-Fi + Bluetooth Firmware Semaphore Race & `cmd=0x10` Timeout)
+
+> [!CAUTION]
+> **`AirportMtkWlan.kext` does NOT work alongside `SimpleMtkWlan.kext`.**
+> If you previously installed `SimpleMtkWlan.kext` (or `SimpleMtkBtFw` / `SimpleMtkBtPatcher` / `MtkWireless*` / `mtkwm.kext`), **remove it completely** from `EFI/OC/Kexts/`, `EFI/OC/config.plist`, and `/Library/Extensions/` (plus `sudo kmutil clear-staging` if it was in `/Library/Extensions`).
+
+### Overview
+**`v2.4.3`** resolves the cold-boot Wi-Fi initialization failure seen on MediaTek **MT7921 / MT7922** combo cards when running the Full Suite (`AirportMtkWlan` + `AirportMtkBtFw` + `AirportMtkBtPatcher`) on both macOS Tahoe (`#46`) and macOS Sequoia (`#47`, `PR #48`), where `mwx0` logged `command 10 timeout (seq=1)` / `preinit hardware init failed error=35` / `Skywalk interface init fail` and left Wi-Fi unable to turn on while Bluetooth worked.
+
+### What's Fixed Since v2.4.2
+1. **Cold-Boot Patch Semaphore Contention & `PATCH_IS_DL` Recovery (`SimpleMtkWlan/hal_mwx/MtkMwx.cpp`, PR #48 by `@kagaminehaku`, Issues #46, #47)**:
+   - **`mwx_load_firmware()` EAGAIN Retry**: Retries `mwx_mcu_patch_sem_ctrl(sc, 1)` up to 10 times (200 ms interval, aborting immediately on `sc->sc_detaching`) when `AirportMtkBtFw` currently holds the shared chip ROM patch semaphore (`PATCH_NOT_DL_SEM_FAIL` / `EAGAIN`).
+   - **`PATCH_IS_DL` (`-1`) Handling**: When `AirportMtkBtFw` has already downloaded the shared ROM patch, `mwx_load_firmware()` now skips ROM patch upload and jumps cleanly to WM firmware upload (`load_wm:`) without releasing an unheld semaphore.
+   - **Non-Resetting Semaphore Wait & `mwx_preinit()` Recovery Retry**: `mwx_mcu_patch_sem_ctrl()` now passes `resetOnTimeout = false` to `mwx_mcu_wait_resp_int()` so transient semaphore contention never triggers an asynchronous `mwx_reset()` mid-attach, and `mwx_preinit()` retries `mwx_init_hardware(sc)` up to 3 attempts (250 ms interval) when a recovery DMA/WFSYS reset returns `EAGAIN`.
+2. **Regression Test Coverage (`tests/lifecycle/test-firmware-semaphore.py`)**:
+   - Host ASan/UBSan test verifying contention retries, `PATCH_IS_DL` skip-to-WM path without semaphore release or buffer leaks, 10-attempt exhaustion, non-resetting `ETIMEDOUT`, and immediate `sc_detaching` abort.
+
+---
+
 ## AirportMtkWlan v2.4.2 (Hotfix: Fix Sequoia `wifip2pd` / `IOSkywalkNetworkInterface::getBSDInterface()` Kernel Panic)
 
 ### Overview

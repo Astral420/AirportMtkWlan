@@ -25,6 +25,11 @@ struct OSSymbol : OSObject {
     explicit OSSymbol(const char *s) : key(s) {}
     const char *getCStringNoCopy() const { return key; }
 };
+struct OSString : OSObject {
+    const char *text;
+    explicit OSString(const char *s) : text(s) {}
+    const char *getCStringNoCopy() const { return text; }
+};
 struct OSBoolean : OSObject {
     bool v; explicit OSBoolean(bool b) : v(b) {}
     bool getValue() const { return v; }
@@ -56,6 +61,31 @@ static void testTune() {
         link.configure(req.he,true);
         assert(link.enabled == value && !link.fallbackChannel);
         link.configure(req.he,false); assert(!link.enabled);
+    }
+    for (bool value : {false,true}) {
+        OSBoolean b(value); OSDictionary dict{OSSymbol("offchan_rx_open"), &b};
+        MtkAwdl::PeerTuneRequest r;
+        assert(parseAwdlTuneDict(&dict,r) && r.tunesVisits() && r.setOffchanRxOpen && r.offchanRxOpen == value);
+        assert(!r.setOffchan && !r.setOffchan2g);
+    }
+    for (const char *key : {"offchan","offchan_2g"}) {
+        for (bool value : {false,true}) {
+            OSBoolean b(value); OSDictionary d{OSSymbol(key), &b};
+            MtkAwdl::PeerTuneRequest r;
+            assert(parseAwdlTuneDict(&d,r) && r.tunesVisits() && !r.setHe && !r.setFixedBa);
+            assert(!strcmp(key,"offchan") ? (r.setOffchan && r.offchan == value) :
+                (r.setOffchan2g && r.offchan2g == value));
+        }
+    }
+    for (const char *key : {"offchan_dwell_ms","offchan_home_ms"}) {
+        bool dwell = !strcmp(key,"offchan_dwell_ms");
+        for (unsigned ms : {19,20,60,79,80,250,300,301,400,401,2000,2001}) {
+            OSNumber n(ms); OSDictionary d{OSSymbol(key), &n};
+            MtkAwdl::PeerTuneRequest r;
+            bool valid = dwell ? ms >= 20 && ms <= 400 : ms >= 80 && ms <= 2000;
+            assert(parseAwdlTuneDict(&d,r) == valid);
+            if (valid) assert((dwell ? r.dwellMs : r.homeMs) == ms);
+        }
     }
     OSNumber bad(2); OSDictionary dict{OSSymbol("he"), &bad};
     MtkAwdl::PeerTuneRequest req;

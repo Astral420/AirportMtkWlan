@@ -66,7 +66,7 @@ with tempfile.TemporaryDirectory(prefix="amtk-efi-test-") as tmpdir:
 
     oc = tmp / "EFI/OC"
     (oc / "Kexts").mkdir(parents=True, exist_ok=True)
-    for k in ["Lilu.kext", "MtkWirelessBT.kext", "BlueToolFixup.kext"]:
+    for k in ["Lilu.kext", "MtkWirelessBT.kext", "BlueToolFixup.kext", "SimpleMtkWlan.kext"]:
         (oc / "Kexts" / k).mkdir()
 
     initial_plist = {
@@ -116,6 +116,7 @@ with tempfile.TemporaryDirectory(prefix="amtk-efi-test-") as tmpdir:
     ]:
         assert entries[disabled]["Enabled"] is False, f"{disabled} should have been disabled"
     assert "SimpleMtkBtPatcher.kext" not in entries, "SimpleMtkBtPatcher.kext should be replaced/removed"
+    assert not (oc / "Kexts" / "SimpleMtkWlan.kext").exists(), "Incompatible SimpleMtkWlan.kext should be removed from Kexts/"
 
     for enabled in ["AirportMtkWlan.kext", "AirportMtkBtPatcher.kext", "AirportMtkBtFw.kext"]:
         assert entries[enabled]["Enabled"] is True, f"{enabled} should be enabled"
@@ -127,6 +128,12 @@ with tempfile.TemporaryDirectory(prefix="amtk-efi-test-") as tmpdir:
     boot_args = out_plist["NVRAM"]["Add"]["7C436110-AB2A-4BBB-A880-FE41995C9F82"]["boot-args"]
     assert "bt_pcie_srs=1" in boot_args and "bt-transport-override=0" in boot_args
     assert "-ibtcompatbeta" not in boot_args
+    bt_add = out_plist["NVRAM"]["Add"]["7C436110-AB2A-4BBB-A880-FE41995C9F82"]
+    assert bt_add["bluetoothInternalControllerInfo"] == b"\x00" * 14
+    assert bt_add["bluetoothExternalDongleFailed"] == b"\x00"
+    bt_del = out_plist["NVRAM"]["Delete"]["7C436110-AB2A-4BBB-A880-FE41995C9F82"]
+    assert "bluetoothInternalControllerInfo" in bt_del
+    assert "bluetoothExternalDongleFailed" in bt_del
     assert any(oc.glob("config.plist.backup-*")), "Expected config.plist backup"
 
 print("PASS: EFIManager disables MtkWirelessBT/conflicting kexts & AirportMtkBtPatcher guards 0xE9 short jumps")

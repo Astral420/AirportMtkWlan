@@ -34,6 +34,8 @@ static constexpr MtkUsbId kNonBamMt7922Ids[] = {
     { 0x04CA, 0x3804 }, { 0x04CA, 0x3807 }, { 0x04CA, 0x38E4 },
     { 0x0E8D, 0x0616 }, { 0x0E8D, 0xA616 }, { 0x0E8D, 0xC616 },
     { 0x0E8D, 0xE616 }, { 0x0E8D, 0x7920 },
+    // MT7920 (Linux btusb 'Additional MediaTek MT7920 Bluetooth devices'); dev_id 0x7961 + fw_flavor 1a
+    { 0x0489, 0xE134 }, { 0x0489, 0xE135 }, { 0x0489, 0xE158 },
     { 0x35F5, 0x7922 },
 };
 
@@ -62,6 +64,20 @@ inline bool isNonBamMt7922(uint32_t vid, uint32_t pid) {
 
 inline bool isNonBamMt7921(uint32_t vid, uint32_t pid) {
     return containsUsbId(kNonBamMt7921Ids, sizeof(kNonBamMt7921Ids) / sizeof(kNonBamMt7921Ids[0]), vid, pid);
+}
+
+inline bool isNativeBamUsbId(uint32_t vid, uint32_t pid) {
+    static constexpr MtkUsbId kNativeBamIds[] = {
+        { 0x13D3, 0x3568 },
+        { 0x0E8D, 0x7922 },
+        { 0x0489, 0xE0D8 }, { 0x0489, 0xE0E0 }, { 0x0489, 0xE0F1 },
+        { 0x0489, 0xE0F2 }, { 0x0489, 0xE0F6 },
+    };
+    return containsUsbId(kNativeBamIds, sizeof(kNativeBamIds) / sizeof(kNativeBamIds[0]), vid, pid);
+}
+
+inline bool isKnownMtkBtUsbId(uint32_t vid, uint32_t pid) {
+    return isNativeBamUsbId(vid, pid) || isNonBamMt7922(vid, pid) || isNonBamMt7921(vid, pid);
 }
 
 inline bool shouldRemapBamUsbId(uint32_t vid, uint32_t pid, bool allowMt7921) {

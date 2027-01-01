@@ -140,9 +140,12 @@ public:
     bool setup();
     bool shutdown();
     bool getFirmwareName(char *fwname, size_t len);
+    /* Human-readable label of the furthest setup step reached (for IORegistry). */
+    const char *getStatus() const { return m_status; }
 
 private:
     bool setupUsb();
+    bool setup79xxOnce(const char *fwname, u32 devId);
     bool setupFirmware79xx(const char *fwname, u32 devId);
     bool hciWmtSync(btmtk_hci_wmt_params *params);
     bool buildFirmwareName(char *fwname, size_t len, u32 devId, u32 fwVersion, u32 fwFlavor);
@@ -165,6 +168,7 @@ private:
     u32 m_fwVersion {0};
     u32 m_fwFlavor {0};
     char m_loadedFirmwareName[64] {};
+    const char *m_status {"init"};
 };
 
 #endif /* BtMtk_h */
