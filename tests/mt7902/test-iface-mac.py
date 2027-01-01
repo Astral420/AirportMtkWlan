@@ -69,6 +69,8 @@ def build(source, here, output, variant, defines, baseline=False):
         *(extract(rf"^(?:static )?(?:int|void|bool|uint32_t|IOReturn|struct mwx_mac_drain \*)\n{name}\([^;{{]+^\{{.*?^\}}", hal)
           for name in hal_static),
         extract(r"^void\nmwx_reset\(.*?^\}", hal),
+        *(extract(rf"^(?:static )?(?:int|void)\n{name}\([^;{{]+^\{{.*?^\}}", hal)
+          for name in (("mwx_fullreset", "mwx_reset_task") if not baseline else ())),
         extract(r"^struct mwx_sync_work \{.*?^\};", hal),
         *(extract(rf"^static (?:void|IOReturn)\n{name}\(.*?^\}}", hal)
           for name in ("mwx_sync_drop", "mwx_sync_execute", "mwx_sync_complete_gated", "mwx_sync_task", "mwx_sync_wait_gated")),

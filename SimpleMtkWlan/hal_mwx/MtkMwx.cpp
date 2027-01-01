@@ -1740,7 +1740,12 @@ mwx_init_hw(struct ifnet *ifp)
 		sc->sc_output_blocked = false;
 	ifq_clr_oactive(&ifp->if_snd);
 	sc->sc_dma_stall_logged = 0;
-	sc->sc_resetting = 0;
+	/*
+	 * Do not clear sc_resetting here: reset tasks (mwx_reset_task and
+	 * mwx_fullreset) own sc_resetting across mwx_init() and its synchronous
+	 * IEEE80211_EVT_DRIVER_READY callback so WCL cannot re-enter
+	 * setHardwareAddress() and deadlock sc_nswq.
+	 */
 	mwx_scan_reset_rx_deaf(sc);
 	if (sc->sc_dma_to != NULL)
 		timeout_add_sec(&sc->sc_dma_to, 2);
@@ -4403,6 +4408,15 @@ mwx_preinit(struct mwx_softc *sc)
 		if (i + 1 >= max_attempts)
 			break;
 		if (sc->sc_hwtype == MWX_HW_MT7902) {
+			uint32_t misc = mwx_read(sc, MT_CONN_ON_MISC);
+			if (misc != UINT32_MAX &&
+			    (misc & MT_TOP_MISC2_FW_N9_RDY) != 0 && sc->sc_tag) {
+				MWX_DEV_LOG(sc,
+				    "preinit MT7902 stale misc=0x%08x; escalating to PCIe FLR\n",
+				    misc);
+				(void)mwx_dma_disable(sc, 1);
+				(void)mwx_pci_flr(sc, sc->sc_tag);
+			}
 			MWX_DEV_LOG(sc,
 			    "preinit hardware init returned EAGAIN on MT7902; re-establishing ownership and retrying (%d/1)\n",
 			    i + 1);
@@ -5244,12 +5258,12 @@ mwx_fullreset(struct mwx_softc *sc, bool *init_started)
 			mwx_intr_publish(sc, sc->sc_intr_mask);
 	}
 	sc->sc_fw_restart = 0;
-	sc->sc_resetting = 0;
 	if (rv == 0 && (ifp->if_flags & IFF_UP)) {
 		if (init_started != NULL)
 			*init_started = true;
 		rv = mwx_init(ifp);
 	}
+	sc->sc_resetting = 0;
 	MWX_DEV_LOG(sc, "full reset done rv=%d\n", rv);
 	splx(s);
 	return rv;
@@ -17399,8 +17413,16 @@ MtkMwx::debugPoll()
 		txq_stuck = mcu_stuck = 0;
 		last_txq_dma = last_mcu_dma = 0xffffffff;
 		stall_dumped = 0;
-		sc->sc_hard_reset = 1;
-		mwx_reset(sc);
+		if (sc->sc_hwtype == MWX_HW_MT7902) {
+			if (!mwx_request_fullreset(sc, "TX/MCU DMA stall",
+			    MWX_FULLRESET_DMA_DISABLED)) {
+				sc->sc_hard_reset = 1;
+				mwx_reset(sc);
+			}
+		} else {
+			sc->sc_hard_reset = 1;
+			mwx_reset(sc);
+		}
 		return;
 	}
 

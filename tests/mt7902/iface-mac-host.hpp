@@ -272,7 +272,7 @@ struct mwx_softc {
     bool sc_syspm_waking = false;
     bool sc_sys_suspended = false;
     bool sc_memh = true;
-    int sc_resetting = 0;
+    int sc_resetting = 0, sc_fw_restart = 0;
     uint32_t sc_iface_changing = 0, sc_iface_change_seq = 0;
     bool sc_mac_active = false, sc_mac_replay = false, sc_mac_restoring = false;
     bool sc_mac_transition = false, sc_mac_finish_pending = false, sc_mac_cleanup_repair = false;

@@ -90,6 +90,8 @@ enum ieee80211_phymode {
 #define MT_MCU_CMD_STOP_DMA 0x2
 #define MT_MCU_CMD_STOP_DMA_FW_RELOAD 0x4
 #define MT_PCIE_MAC_INT_ENABLE 0x3004
+#define MT_CONN_ON_MISC 0x7c0600f0
+#define MT_TOP_MISC2_FW_N9_RDY 0x3
 #define MCU_EXT_CMD_SET_RX_PATH 0x4eed
 #define MCU_EXT_CMD_CHANNEL_SWITCH 0x08
 #define CMD_CBW_20MHZ 0
@@ -98,6 +100,8 @@ enum ieee80211_phymode {
 #define CMD_CBW_160MHZ 3
 
 #define IEEE80211_IS_CHAN_2GHZ(c) (((c)->ic_flags & IEEE80211_CHAN_2GHZ) != 0)
+#define IEEE80211_IS_MULTICAST(_a) (*(_a) & 0x01)
+#define IEEE80211_ADDR_EQ(a, b) (memcmp((a), (b), 6) == 0)
 #define IEEE80211_ADDR_EQ(a, b) (memcmp((a), (b), 6) == 0)
 #define IEEE80211_ADDR_COPY(d, s) memcpy((d), (s), 6)
 #define ether_sprintf(a) "00:11:22:33:44:55"
@@ -121,6 +125,7 @@ static T mtod_impl(struct mbuf *m) { return reinterpret_cast<T>(m->data.data());
 struct ieee80211_channel { uint16_t ic_freq = 0; uint32_t ic_flags = 0; uint16_t ic_center_freq1 = 0; };
 struct ieee80211_node {
     ieee80211_channel *ni_chan = nullptr;
+    uint8_t ni_bssid[6] = {0x02, 0xaa, 0xbb, 0xcc, 0xdd, 0xee};
     unsigned ni_flags = 0, ni_chw = 0, ni_vht_chanwidth = 0, ni_vht_chan1 = 0, ni_htcaps = 0, ni_vhtcaps = 0;
 };
 struct ifmedia_entry { int ifm_media = IFM_AUTO; };
@@ -193,6 +198,7 @@ struct mwx_hw_capa {
 
 struct mwx_softc {
     int sc_hwtype = MWX_HW_MT7902;
+    void *sc_tag = (void *)1;
     ieee80211com sc_ic;
     mwx_vif sc_vif;
     mwx_hw_capa sc_capa;
@@ -267,6 +273,9 @@ static std::vector<int> initHwResults;
 static int ensureDrvOwnCalls = 0;
 static int ensureDrvOwnResult = 0;
 static std::string lastEnsureDrvOwnCtx;
+static uint32_t preinitMiscReg = 0;
+static int preinitDmaDisableCalls = 0;
+static int preinitFlrCalls = 0;
 static int resetCalls = 0;
 static bool observedAscanInNewstate = false;
 static bool newstateCalled = false;
@@ -288,6 +297,9 @@ static void resetStubs()
     ensureDrvOwnCalls = 0;
     ensureDrvOwnResult = 0;
     lastEnsureDrvOwnCtx.clear();
+    preinitMiscReg = 0;
+    preinitDmaDisableCalls = 0;
+    preinitFlrCalls = 0;
     resetCalls = 0;
     observedAscanInNewstate = false;
     newstateCalled = false;
@@ -342,6 +354,26 @@ static void mwx_intr_publish(mwx_softc *, uint32_t) {}
 static void mwx_set(mwx_softc *, uint32_t, uint32_t) {}
 static void mwx_clear(mwx_softc *, uint32_t, uint32_t) {}
 static void mwx_write(mwx_softc *, uint32_t, uint32_t) {}
+static uint32_t mwx_read(mwx_softc *, uint32_t reg)
+{
+    if (reg == MT_CONN_ON_MISC)
+        return preinitMiscReg;
+    return 0;
+}
+static int mwx_dma_disable(mwx_softc *, int force)
+{
+    if (force)
+        preinitDmaDisableCalls++;
+    trace.push_back("dma_disable");
+    return 0;
+}
+static int mwx_pci_flr(mwx_softc *, void *)
+{
+    preinitFlrCalls++;
+    preinitMiscReg = 0;
+    trace.push_back("pci_flr");
+    return 0;
+}
 static bool mtkReadNvramAscii(const char *, const char *, char *, size_t) { return false; }
 static char mtkParseBandOption(const char *, size_t) { return 0; }
 static int PE_parse_boot_argn(const char *, void *, int) { return 0; }
@@ -557,23 +589,57 @@ int main()
         assert(ensureDrvOwnCalls == 1);
         assert(sc.sc_fw_loaded == 0);
 
-        // 6) MT7921/MT7922 retry EAGAIN up to 3 times without preinit-retry ownership (upstream 432451c)
+        // 6) B1-Fix-1B: MT7902 EAGAIN with stale misc=0x00000001 escalates to DMA disable + PCIe FLR
+        resetStubs();
+        initSoftc(sc, MWX_HW_MT7902, me, bss, ch);
+        sc.sc_fw_loaded = 0;
+        preinitMiscReg = 0x00000001;
+        initHwResults = {EAGAIN, 0};
+        assert(mwx_preinit(&sc) == 0);
+        assert(initHwCalls == 2);
+        assert(preinitDmaDisableCalls == 1);
+        assert(preinitFlrCalls == 1);
+        assert(ensureDrvOwnCalls == 1);
+        assert(sc.sc_fw_loaded == 1);
+
+        // 7) B1-Fix-1B: MT7902 EAGAIN with clean misc=0 or inaccessible UINT32_MAX skips FLR
+        for (uint32_t miscVal : {0u, UINT32_MAX}) {
+            resetStubs();
+            initSoftc(sc, MWX_HW_MT7902, me, bss, ch);
+            sc.sc_fw_loaded = 0;
+            preinitMiscReg = miscVal;
+            initHwResults = {EAGAIN, 0};
+            assert(mwx_preinit(&sc) == 0);
+            assert(initHwCalls == 2);
+            assert(preinitDmaDisableCalls == 0);
+            assert(preinitFlrCalls == 0);
+            assert(ensureDrvOwnCalls == 1);
+            assert(sc.sc_fw_loaded == 1);
+        }
+
+        // 8) MT7921/MT7922 retry EAGAIN up to 3 times without preinit-retry ownership or FLR (upstream 432451c)
         for (int hw : {MWX_HW_MT7921, MWX_HW_MT7922}) {
             resetStubs();
             initSoftc(sc, hw, me, bss, ch);
             sc.sc_fw_loaded = 0;
+            preinitMiscReg = 0x00000001;
             initHwResults = {EAGAIN, 0};
             assert(mwx_preinit(&sc) == 0);
             assert(initHwCalls == 2);
+            assert(preinitDmaDisableCalls == 0);
+            assert(preinitFlrCalls == 0);
             assert(ensureDrvOwnCalls == 0);
             assert(sc.sc_fw_loaded == 1);
 
             resetStubs();
             initSoftc(sc, hw, me, bss, ch);
             sc.sc_fw_loaded = 0;
+            preinitMiscReg = 0x00000001;
             initHwResults = {EAGAIN, EAGAIN, EAGAIN};
             assert(mwx_preinit(&sc) == EAGAIN);
             assert(initHwCalls == 3);
+            assert(preinitDmaDisableCalls == 0);
+            assert(preinitFlrCalls == 0);
             assert(ensureDrvOwnCalls == 0);
             assert(sc.sc_fw_loaded == 0);
         }

@@ -1118,6 +1118,25 @@ static bool mt7902ProposalESuspendParkAndFlrEscalation()
             drvOwnRetryCalls != 0 || initHwCalls != 2 || !scParity.sc_fw_loaded)
             return false;
     }
+
+    /* B1-Fix-1A: mwx_fullreset keeps sc_resetting == 1 across mwx_init() and clears it after return. */
+    for (int chip : {MWX_HW_MT7902, MWX_HW_MT7921, MWX_HW_MT7922}) {
+        resetFixture();
+        mwx_softc scReset;
+        scReset.sc_hwtype = chip;
+        scReset.sc_ic.ic_if.if_flags = IFF_UP | IFF_RUNNING;
+        reloadReady = true;
+        static int observedInInit;
+        observedInInit = -1;
+        static mwx_softc *probedSc;
+        probedSc = &scReset;
+        interfaceInitProbe = [] { observedInInit = probedSc->sc_resetting; };
+        bool initStarted = false;
+        if (mwx_fullreset(&scReset, &initStarted) != 0 || !initStarted ||
+            observedInInit != 1 || scReset.sc_resetting != 0)
+            return false;
+        interfaceInitProbe = nullptr;
+    }
     return true;
 }
 

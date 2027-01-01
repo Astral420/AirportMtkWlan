@@ -1,4 +1,5 @@
 /* Hardware/OS edges; init, preinit and stop are extracted production bodies. */
+#define MWX_HW_MT7921 7921
 #define MWX_HW_MT7902 7902
 #define MWX_HW_MT7922 7922
 #define MWX_FLAG_SCANNING 1
@@ -18,6 +19,10 @@
 #define MT_MCU_CMD_WAKE_RX_PCIE 1
 #define MT_MCU_CMD_STOP_DMA 2
 #define MT_MCU_CMD_STOP_DMA_FW_RELOAD 4
+#define MT_CONN_ON_MISC 6
+#define MT_TOP_MISC2_FW_N9_RDY 0x3
+#define MT_CONN_ON_LPCTL 7
+#define PCIE_LPCR_HOST_OWN_SYNC (1U << 2)
 #define MCU_EXT_CMD_SET_RX_PATH 1
 #define MT7921_FILTER_ENABLE (1U << 31)
 #define M_DEVBUF 0
@@ -77,9 +82,14 @@ static void mwx_write(mwx_softc *, int reg, uint32_t v) {
 static uint32_t mwx_read(mwx_softc *, int reg) {
     if (reg == 102) return irqHost;
     if (reg == 103) return irqEnabled;
+    if (reg == MT_CONN_ON_MISC || reg == MT_CONN_ON_LPCTL) return 0;
     return 5;
 }
 static int mwx_ensure_drv_own(mwx_softc *, const char *) { return 0; }
+static int mwx_dma_disable(mwx_softc *, int) { return 0; }
+static int mwx_pci_flr(mwx_softc *, int) { return 0; }
+static void mwx_dump_dma_state(mwx_softc *, const char *) {}
+static int mwx_mcu_drv_pmctrl(mwx_softc *) { return 0; }
 static int mwx_init_hardware(mwx_softc *) { return ++hardwareCalls == hardwareFailAt ? EIO : 0; }
 static int mwx_mcu_set_deep_sleep(mwx_softc *, int) { if (waitProbe) waitProbe(); return 0; }
 static int mt7921_mcu_set_mac_enable(mwx_softc *, int, int enable) {
@@ -105,7 +115,8 @@ static int mwx_mcu_wf_rf_pin_ctrl(mwx_softc *, uint8_t) { return 0; }
 static void mwx_cancel_nswq_tasks(mwx_softc *) {}
 static bool mwx_drain_nswq(mwx_softc *) { return true; }
 static void mwx_clear_setkey_queue(mwx_softc *) {}
-enum { MWX_FF_PHASE_INIT_HW = 3 };
+enum { MWX_FF_PHASE_INIT_HW = 3, MWX_FF_PHASE_RESET = 7 };
+static void mwx_ff_begin_generation(mwx_softc *, uint32_t) {}
 static void mwx_ff_record_phase(mwx_softc *, uint32_t, int32_t, uint32_t, uint32_t) {}
 static int mt7921_mcu_set_beacon_filter(mwx_softc *, int) { return 0; }
 static void mwx_scan_reset_rx_deaf(mwx_softc *) {}

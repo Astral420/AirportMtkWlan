@@ -1257,6 +1257,93 @@ static bool lateWorkerFailureHoldsToken()
     return true;
 }
 
+static bool resetDriverReadyReentrantMacChangeNoDeadlock()
+{
+    /*
+     * B1-Fix-1A regression: both mwx_reset_task() and mwx_fullreset() run on
+     * sc_nswq and emit IEEE80211_EVT_DRIVER_READY inside mwx_init().  macOS WCL
+     * synchronously re-enters setHardwareAddress() from ResetInterface(1).
+     * Keeping sc_resetting == 1 across mwx_init() rejects that re-entry with
+     * kIOReturnBusy instead of deadlocking sc_nswq for 6 s and latching
+     * sc_mac_repair = true.
+     */
+    static AirportItlwm *activeApp = nullptr;
+    static int driverReadyEvents = 0;
+    static int observedResetting = 0;
+    static IOReturn reentrantMacStatus = kIOReturnSuccess;
+    static IOReturn reentrantEnableStatus = kIOReturnSuccess;
+    auto handler = [](ieee80211com *ic, int event, void *) {
+        if (event != IEEE80211_EVT_DRIVER_READY)
+            return;
+        auto *sc = static_cast<mwx_softc *>(ic->ic_if.if_softc);
+        ++driverReadyEvents;
+        observedResetting = sc->sc_resetting;
+        reentrantMacStatus = activeApp->setHardwareAddress(newMac, 6);
+        reentrantEnableStatus = activeApp->fHalService->enable(activeApp->fNetIf);
+    };
+
+    for (int chip : {MWX_HW_MT7902, MWX_HW_MT7921, MWX_HW_MT7922}) {
+        for (bool fullReset : {false, true}) {
+            mwx_softc sc; MtkMwx hal; NetInterface net; WatchdogTimer dog;
+            AirportItlwm app;
+            prepare(sc, hal, IFF_UP | IFF_RUNNING, oldMac);
+            sc.sc_hwtype = chip;
+            app.fHalService = &hal; app.fNetIf = app.bsdInterface = &net; app.watchdogTimer = &dog;
+            activeApp = &app;
+            driverReadyEvents = 0;
+            observedResetting = -1;
+            reentrantMacStatus = kIOReturnSuccess;
+            reentrantEnableStatus = kIOReturnSuccess;
+            sc.sc_ic.ic_event_handler = handler;
+            useRealHal = true;
+
+            if (fullReset) {
+                sc.sc_resetting = 1;
+                CHECK(mwx_fullreset(&sc, nullptr) == 0);
+            } else {
+                sc.sc_resetting = 1;
+                sc.sc_hard_reset = true;
+                mwx_reset_task(&sc);
+            }
+            CHECK(sc.sc_resetting == 0);
+            CHECK(!sc.sc_mac_repair);
+            CHECK((sc.sc_ic.ic_if.if_flags & (IFF_UP | IFF_RUNNING)) == (IFF_UP | IFF_RUNNING));
+#ifdef AIRPORT_WCL
+            CHECK(driverReadyEvents == 1);
+            CHECK(observedResetting == 1);
+            CHECK(reentrantMacStatus == kIOReturnBusy);
+            CHECK(reentrantEnableStatus == kIOReturnNotReady);
+#endif
+            // After reset finishes and clears sc_resetting, MAC change and disable/enable work cleanly.
+            sc.sc_ic.ic_event_handler = nullptr;
+            CHECK(app.setHardwareAddress(newMac, 6) == kIOReturnSuccess);
+            CHECK(eq(sc.sc_ic.ic_myaddr, newMac) && !sc.sc_mac_repair);
+            CHECK(hal.disableReal(&net) == kIOReturnSuccess);
+            CHECK(hal.enableReal(&net) == kIOReturnSuccess);
+            useRealHal = false;
+
+            // Error path during reset must never leak sc_resetting == 1.
+            prepare(sc, hal, IFF_UP | IFF_RUNNING, oldMac);
+            sc.sc_hwtype = chip;
+            hardwareFailAt = 1;
+            if (fullReset) {
+                sc.sc_resetting = 1;
+                initFailures = 2;
+                (void)mwx_fullreset(&sc, nullptr);
+            } else {
+                sc.sc_resetting = 1;
+                sc.sc_hard_reset = true;
+                mwx_reset_task(&sc);
+            }
+            CHECK(sc.sc_resetting == 0);
+            CHECK(!sc.sc_mac_repair);
+        }
+    }
+    activeApp = nullptr;
+    puts("PASS B1-Fix-1A: reset_task and fullreset hold sc_resetting across DRIVER_READY, blocking re-entrant MAC change without deadlock or sc_mac_repair");
+    return true;
+}
+
 #endif  // P2B_BASELINE
 
 // ---- Negative control: compiles against the pre-owner baseline (3397c90) and against the owner. ----
@@ -1306,7 +1393,7 @@ int main()
     for (auto test : {outputDrainTimeoutKeepsReservationHeld})
         if (!test()) return 1;
 #else
-    for (auto test : {reservationAndRecovery, safeStopAndProgress, airportTransactions, simpleTransactions, deferredIrqAcrossStop, realOutputAndManagement, frontendStatus, realGatedCallbacks, timeoutAndDrain, queuedDrain, realFrontendStopTransfers, airportStopDrainsWatchdog, enableTimeoutNoStaleReady, macCompletionOwnership, macRestoreFailureAndEvents, frontendMacStoppedStateBeforeRelease, frontendMacRollbackWaitsForOutputStart, ownerRecordsStepAndRetainsToken, ownerRetriesCompletionOnly, ownerFireCompletesBeforeSubmitterResumes, ownerBackoffProgression, ownerRecoveryAdmitsNextChange, ownerParksDetachUntilRecovered, eapolEnableAfterMacRecoveryIsNotStale, ordinaryLinkTransitionsKeepOrderAndStopOnce, ownerUnstagedAndAllocationPaths, airportPublicationFailuresEndToEnd, simpleBookkeepingFailureEndToEnd, lateWorkerFailureHoldsToken, outputStopSpiDrainAndStages, publicPowerLease, actualLookupAdmissionRace, completionSetupFailures, outputDrainTimeoutKeepsReservationHeld})
+    for (auto test : {reservationAndRecovery, safeStopAndProgress, airportTransactions, simpleTransactions, deferredIrqAcrossStop, realOutputAndManagement, frontendStatus, realGatedCallbacks, timeoutAndDrain, queuedDrain, realFrontendStopTransfers, airportStopDrainsWatchdog, enableTimeoutNoStaleReady, macCompletionOwnership, macRestoreFailureAndEvents, frontendMacStoppedStateBeforeRelease, frontendMacRollbackWaitsForOutputStart, ownerRecordsStepAndRetainsToken, ownerRetriesCompletionOnly, ownerFireCompletesBeforeSubmitterResumes, ownerBackoffProgression, ownerRecoveryAdmitsNextChange, ownerParksDetachUntilRecovered, eapolEnableAfterMacRecoveryIsNotStale, ordinaryLinkTransitionsKeepOrderAndStopOnce, ownerUnstagedAndAllocationPaths, airportPublicationFailuresEndToEnd, simpleBookkeepingFailureEndToEnd, lateWorkerFailureHoldsToken, outputStopSpiDrainAndStages, publicPowerLease, actualLookupAdmissionRace, completionSetupFailures, resetDriverReadyReentrantMacChangeNoDeadlock, outputDrainTimeoutKeepsReservationHeld})
         if (!test()) return 1;
 #endif
     puts("PASS real init/preinit/owned stop, replay ordering, reset debt, rollback/publication repair and frontend status");
