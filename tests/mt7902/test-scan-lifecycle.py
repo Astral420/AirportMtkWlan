@@ -68,7 +68,7 @@ def build(template, hal, regs, output, name, extra_flags=(), mutation=None):
     executable = output / name
     cmd = [
         "clang++", "-std=c++17", "-Wall", "-Wextra", "-Werror",
-        "-Wno-unused-function", "-Wno-unused-parameter",
+        "-Wno-unused-function", "-Wno-unused-parameter", "-Wno-unused-variable",
         "-Wno-missing-field-initializers", "-Wno-reorder-init-list", "-Wno-format",
         *extra_flags, str(source), "-o", str(executable),
     ]
@@ -96,7 +96,7 @@ def main():
         (
             "mt7902-nonzero-dwell",
             ("-DAIRPORT_WCL",),
-            ("mt7921_mcu_hw_scan", "if (sc->sc_hwtype == MWX_HW_MT7902) {\n\t\treq->timeout_value = 0;", "if (0) {\n\t\treq->timeout_value = 0;"),
+            ("mt7921_mcu_hw_scan", "\treq->timeout_value = 0;", "\treq->timeout_value = htole16(nchan * 120);"),
         ),
         (
             "accept-short-scan-done",
@@ -106,7 +106,7 @@ def main():
         (
             "mt7902-redundant-cancel",
             ("-DAIRPORT_WCL",),
-            ("mt7921_mcu_scan_event", "if (sc->sc_hwtype != MWX_HW_MT7902) {", "if (1) {"),
+            ("mt7921_mcu_scan_event", "\tsc->sc_flags &= ~(MWX_FLAG_SCANNING | MWX_FLAG_BGSCAN);", "\tmt7921_mcu_hw_scan_cancel(sc);\n\tsc->sc_flags &= ~(MWX_FLAG_SCANNING | MWX_FLAG_BGSCAN);"),
         ),
         (
             "drop-stopped-scan-guard",
@@ -126,7 +126,7 @@ def main():
         (
             "drop-preinit-eagain-retry",
             ("-DAIRPORT_WCL",),
-            ("mwx_preinit", "if (sc->sc_hwtype != MWX_HW_MT7902 || rv != EAGAIN ||\n\t\t    attempt >= 1 || sc->sc_detaching) {", "if (1) {"),
+            ("mwx_preinit", "const int max_attempts = (sc->sc_hwtype == MWX_HW_MT7902) ? 2 : 3;", "const int max_attempts = 1;"),
         ),
         (
             "drop-deferred-init-setmode",

@@ -131,6 +131,7 @@ static int mwx_mcu_send_mbuf(mwx_softc *, uint32_t cmd, mbuf *m, int *seqp)
     return rv;
 }
 // STUBS
+int mt7921_mcu_set_chan_info(struct mwx_softc *, int, bool = false, uint8_t = 0, uint8_t = 0, uint8_t = 0);
 
 // PRODUCTION BODIES
 

@@ -25,7 +25,7 @@ def main():
     simple_pm = (args.source / "SimpleMtkWlan/pm.cpp").read_text()
     commands = "\n".join(
         line for line in regs.replace("\\\n", " ").splitlines()
-        if re.match(r"^#define\s+(?:MCU_UNI_CMD_HIF_CTRL\b|PCIE_LPCR_HOST_OWN_SYNC\b|"
+        if re.match(r"^#define\s+(?:MCU_UNI_CMD_(?:DEV_INFO_UPDATE|BSS_INFO_UPDATE|STA_REC_UPDATE|HIF_CTRL|OFFLOAD|SUSPEND)\b|PCIE_LPCR_HOST_OWN_SYNC\b|"
                     r"MT_WFDMA0_(?:RST|GLO_CFG_(?:CSR_DISP_BASE_PTR_CHAIN_EN|OMIT_)|"
                     r"GLO_CFG_EXT0|CSR_TX_DMASHDL_ENABLE)|MT_DMASHDL_(?:SW_CONTROL|DMASHDL_BYPASS))", line)
     )
@@ -33,6 +33,7 @@ def main():
         "mwx_intr_arm", "mwx_intr_arm_gated", "mwx_intr_publish", "mwx_intr_firmware_mask",
         "mwx_init", "mwx_fullreset", "mwx_poll", "mwx_dma_rings_allocated",
         "mwx_dma_disable", "mwx_dma_rebuild_gated", "mwx_dma_reset",
+        "mwx_mcu_is_uni_status_cmd",
         "mwx_mcu_wait_resp_int", "mwx_mcu_send_wait", "mwx_mcu_set_hif_suspend",
         "mwx_syspm_quiesce_gated", "mwx_syspm_unquiesce_gated",
         "mwx_syspm_pending", "mwx_syspm_verify_wake", "mwx_syspm_close_gated",

@@ -101,6 +101,10 @@ static int mt7921_set_channel(mwx_softc *) { return 0; }
 static int mt7921_mcu_set_sniffer(mwx_softc *, int) { return 0; }
 static int mt7921_mcu_set_rx_filter(mwx_softc *, uint32_t, uint8_t, uint32_t) { return 0; }
 static int mwx_mt7902_start_rx_path(mwx_softc *) { return 0; }
+static int mwx_mcu_wf_rf_pin_ctrl(mwx_softc *, uint8_t) { return 0; }
+static void mwx_cancel_nswq_tasks(mwx_softc *) {}
+static bool mwx_drain_nswq(mwx_softc *) { return true; }
+static void mwx_clear_setkey_queue(mwx_softc *) {}
 enum { MWX_FF_PHASE_INIT_HW = 3 };
 static void mwx_ff_record_phase(mwx_softc *, uint32_t, int32_t, uint32_t, uint32_t) {}
 static int mt7921_mcu_set_beacon_filter(mwx_softc *, int) { return 0; }
@@ -126,6 +130,7 @@ int mwx_init_hw(ifnet *);
 #define MT_DMA_CPU_IDX 8
 struct ether_header { char bytes[14]; };
 static void *mbuf_pkthdr_rcvif(mbuf *m) { return m->node; }
+static uint32_t mbuf_pkthdr_len(mbuf *) { return 64; }
 static size_t mbuf_len(mbuf *) { return 64; }
 static mbuf *m_pullup(mbuf *m, size_t) { return m; }
 static mbuf *ieee80211_encap(ifnet *, mbuf *m, ieee80211_node **ni) { *ni = m->node; ++(*ni)->refs; return m; }

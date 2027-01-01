@@ -120,7 +120,11 @@ static void release(void *buffer, int, size_t length)
 """
 
 STUBS = r"""
-struct mwx_softc { enum mwx_hw_type sc_hwtype; };
+struct mwx_softc {
+    enum mwx_hw_type sc_hwtype = MWX_HW_MT7921;
+    bool sc_is_mt7920 = false;
+    bool sc_detaching = false;
+};
 struct MtkMwx {
     mwx_softc *com;
     const char *getFirmwareName();

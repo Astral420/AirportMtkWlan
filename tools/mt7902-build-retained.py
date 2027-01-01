@@ -25,7 +25,7 @@ PRODUCT_IDS = {
     "SimpleMtkWlan": "com.laobamac.SimpleMtkWlan",
     "AirportMtkWlan": "com.flxxxxddd.AirportMtkWlan",
 }
-EXISTING_PCI = {"0x796114c3", "0x060814c3", "0x792214c3", "0x061614c3"}
+EXISTING_PCI = {"0x796114c3", "0x060814c3", "0x792214c3", "0x061614c3", "0x792014c3"}
 MT7902_PCI = "0x790214c3"
 UPSTREAM_BLOBS = {
     "mwx-mt7961_patch_mcu_1_2_hdr": (
@@ -39,6 +39,12 @@ UPSTREAM_BLOBS = {
     ),
     "mwx-mt7922_ram_code_1": (
         1018692, "7d23466438c540586f123b7f2a3d93a9dad2b2495ea60184b11c43f747b84088",
+    ),
+    "mwx-mt7961_patch_mcu_1a_2_hdr": (
+        100384, "ddd91ec6abe61883313ff336d3deb789b000646ce940b27e2126175ab07d3adb",
+    ),
+    "mwx-mt7961_ram_code_1a": (
+        802808, "b0f3a8a8644be799b73df7a200d6a80932a055fff1791f65238677119834a5f3",
     ),
 }
 MT7902_BLOBS = {

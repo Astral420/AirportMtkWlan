@@ -51,7 +51,7 @@ struct MtkMwx {
 int main() {
     MtkMwx driver;
     assert(!driver.mwx_match(nullptr));
-    const uint16_t existing[] = {0x7961, 0x0608, 0x7922, 0x0616};
+    const uint16_t existing[] = {0x7961, 0x0608, 0x7922, 0x0616, 0x7920};
     for (uint16_t product : existing) {
         IOPCIDevice supported = {0x14c3, product};
         IOPCIDevice wrongVendor = {0x1234, product};

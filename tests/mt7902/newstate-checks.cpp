@@ -66,6 +66,8 @@ struct mwx_softc {
     ieee80211com sc_ic;
     unsigned sc_flags = 0;
     int8_t sc_sta_added = 0;
+    uint32_t sc_scan_gen = 0;
+    int sc_stopping = 0;
     ieee80211_state sc_ns_state = IEEE80211_S_INIT;
     int sc_ns_arg = -1;
     int (*sc_newstate)(ieee80211com *, ieee80211_state, int) = nullptr;
@@ -117,7 +119,7 @@ static int mwx_mcu_send_wait(mwx_softc *, uint32_t cmd, void *data, size_t len)
 static int stateCallbacks;
 static int fakeNewstate(ieee80211com *, ieee80211_state, int) { trace.push_back("net80211_newstate"); stateCallbacks++; return 0; }
 
-int mt7921_mcu_set_chan_info(struct mwx_softc *, int, bool = false);
+int mt7921_mcu_set_chan_info(struct mwx_softc *, int, bool = false, uint8_t = 0, uint8_t = 0, uint8_t = 0);
 
 // PRODUCTION BODIES
 

@@ -23,7 +23,7 @@ def main():
     regs = (args.source / "SimpleMtkWlan/hal_mwx/if_mwxreg.h").read_text()
     macros = "\n".join(
         line for line in regs.replace("\\\n", " ").splitlines()
-        if re.match(r"^#define\s+(?:MCU_|CMD_S2D_|MT_DMA_|MT_WFDMA0_GLO_CFG|MT_TXD[01]_|MT_TX_|MT_HDR_FORMAT_CMD)", line)
+        if re.match(r"^#define\s+(?:MCU_|CMD_S2D_|MT_DMA_|MT_WFDMA0_GLO_CFG|MT_WFDMA0_HOST_INT_ENA|MT_TXD[01]_|MT_TX_|MT_HDR_FORMAT_CMD)", line)
     )
     descriptors = ("mwx_mcu_txd", "mwx_uni_txd")
     functions = (
@@ -31,6 +31,7 @@ def main():
         ("int", "mwx_dma_tx_enqueue"), ("static IOReturn", "mwx_dma_rebuild_gated"),
         ("int", "mwx_dma_reset"),
         ("static uint8_t", "mwx_mcu_next_seq"),
+        ("static bool", "mwx_mcu_is_uni_status_cmd"),
         ("int", "mwx_mcu_send_mbuf"), ("int", "mwx_mcu_wait_resp_int"),
         ("bool", "mwx_dma_rx_done"),
     )

@@ -72,10 +72,14 @@ static mbuf *m_pullup(mbuf *m, size_t size)
     m_freem(m);
     return coalesced;
 }
+struct IOLock {};
+static void IOLockLock(IOLock *) {}
+static void IOLockUnlock(IOLock *) {}
 enum { MWX_HW_MT7921, MWX_HW_MT7922, MWX_HW_MT7902 };
 struct mwx_queue { int d = 0; };
 struct mwx_softc {
-    struct { mbuf *mcu_m; uint32_t mcu_cmd, mcu_int; volatile int mcu_done; } sc_mcu_wait[16];
+    IOLock *sc_mcu_lock = nullptr;
+    struct { mbuf *mcu_m; uint32_t mcu_cmd, mcu_int; int mcu_error; volatile int mcu_done; uint8_t mcu_state; } sc_mcu_wait[16];
     int sc_resetting, sc_hard_reset, sc_fw_loaded;
     int sc_hwtype = 0;
     bool sc_rx_path_strict = false;
@@ -125,6 +129,7 @@ int main()
     for (auto command : statusCommands) {
         const uint8_t cid = command & MCU_CMD_FIELD_ID_MASK;
         slot.mcu_cmd = command;
+        slot.mcu_state = 1;
         mwx_mcu_rx_event(&sc, packet(MCU_UNI_EVENT_RESULT, cid, 7, full, physical, 2));
         assert(slot.mcu_done && slot.mcu_int == 7 && slot.mcu_m && wakes == 1);
         assert(slot.mcu_m->length == body);
@@ -134,6 +139,7 @@ int main()
     }
 
     slot.mcu_cmd = MCU_UNI_CMD_DEV_INFO_UPDATE;
+    slot.mcu_state = 1;
     const uint8_t cid = slot.mcu_cmd & MCU_CMD_FIELD_ID_MASK;
     auto rejects = [&](mbuf *m) {
         mwx_mcu_rx_event(&sc, m);
@@ -157,6 +163,7 @@ int main()
     assert(scans == 1 && scanLength == body && wakes == 0 && buffers == 0);
 
     slot.mcu_cmd = MCU_CMD_PATCH_SEM_CONTROL;
+    slot.mcu_state = 1;
     auto *patch = packet(0x04, 0, 0, header, header, 2);
     reinterpret_cast<mwx_mcu_rxd *>(patch->bytes + MT7921_MCU_RXD_SIZE)->ext_eid = 2;
     mwx_mcu_rx_event(&sc, patch);
@@ -164,6 +171,7 @@ int main()
     m_freem(slot.mcu_m);
     slot = {};
     slot.mcu_cmd = MCU_CE_CMD_GET_NIC_CAPAB;
+    slot.mcu_state = 1;
     mwx_mcu_rx_event(&sc, packet(0xec, 0, 0, full, physical, contiguous));
     assert(slot.mcu_done && slot.mcu_m->length == body);
     m_freem(slot.mcu_m);
@@ -196,6 +204,7 @@ int main()
         auto fresh = [&]() {
             slot = {};
             slot.mcu_cmd = MCU_EXT_CMD_SET_RX_PATH;
+            slot.mcu_state = 1;
             sc.sc_hwtype = MWX_HW_MT7902;
             sc.sc_rx_path_strict = true;
             sc.sc_rx_ring = &sc.sc_rxfwdlq;     // the shared event ring (RX0)
@@ -277,6 +286,7 @@ def main():
         macros,
         *(extract(rf"^struct {name} \{{.*?^\}} __packed;", regs) for name in structures),
         path_result,
+        extract(r"^static bool\nmwx_mcu_is_uni_status_cmd\(.*?^\}", hal),
         extract(r"^void\nmwx_mcu_rx_event\(.*?^\}", hal),
         CHECKS,
     ))

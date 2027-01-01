@@ -17,7 +17,7 @@
 #define IEEE80211_ADDR_EQ(a, b) (memcmp((a), (b), 6) == 0)
 #define IEEE80211_ADDR_COPY(d, s) memcpy((d), (s), 6)
 #define ether_sprintf(a) "00:11:22:33:44:55"
-#define MWX_DEV_LOG(...) ((void)0)
+#define MWX_DEV_LOG(sc, ...) do { if (0) printf(__VA_ARGS__); } while (0)
 #define DEVNAME(sc) "mwx0"
 #define MT_DMA_DCR0(x) 0x2000
 #define MT_DMA_DCR0_RXD_G5_EN 0x1
@@ -41,12 +41,14 @@ struct ieee80211com {
     ieee80211_node *ic_bss;
     void *ic_ibss_chan;
     uint8_t ic_myaddr[6];
+    bool ic_wcl_mac_reconfig = false;
 };
 #define ic_if ic_ac.ac_if
 struct mwx_node { uint16_t wcid; };
 struct mwx_vif { mwx_node vif_mn; };
 enum { MWX_HW_MT7921, MWX_HW_MT7922, MWX_HW_MT7902 };
 struct mwx_softc {
+    struct { uint64_t chip_cap = 0; } sc_capa;
     ieee80211com sc_ic;
     mwx_vif sc_vif;
     int sc_hwtype;
@@ -114,6 +116,7 @@ static void ieee80211_begin_scan(ifnet *) { step("begin_scan"); }
 // MT7902 additions, recorded only when the production body calls them.
 static int mt7921_mcu_set_rx_filter(mwx_softc *, uint32_t fif, uint8_t, uint32_t map) { return step("rx_filter", (long)fif, (long)map); }
 static int mwx_mt7902_start_rx_path(mwx_softc *) { return step("start_rx_path"); }
+static int mwx_mcu_wf_rf_pin_ctrl(mwx_softc *, uint8_t action) { return step("wf_rf_pin_ctrl", action); }
 // STUBS-MT7902
 
 // PRODUCTION BODIES
@@ -195,7 +198,8 @@ int main()
         auto t = run(MWX_HW_MT7921, IEEE80211_M_STA, "", 1, false);
         CHECK(!t.empty() && t[0] == "preinit", "firmware not loaded: preinit is the first step");
     }
-    // --- failure injection: aborting steps stop the sequence and return the error ---
+    // --- failure injection: cold init (fwLoaded=false, reloaded=true) aborts immediately at every failing step ---
+    // (On warm init, upstream b3f1a1d's warm_fail: reloads firmware once and retries.)
     struct { const char *name; int hw; int opmode; } aborting[] = {
         {"channel_domain", MWX_HW_MT7921, IEEE80211_M_STA},
         {"rate_txpower", MWX_HW_MT7921, IEEE80211_M_STA},
@@ -213,8 +217,8 @@ int main()
     bool abortOk = true;
     for (auto &a : aborting) {
         int rv = 0;
-        auto good = run(a.hw, a.opmode);
-        auto bad = run(a.hw, a.opmode, a.name, 1, true, &rv);
+        auto good = run(a.hw, a.opmode, "", 1, false);
+        auto bad = run(a.hw, a.opmode, a.name, 1, false, &rv);
         size_t at = 0;
         while (at < good.size() && good[at].rfind(a.name, 0) != 0) at++;
         bool ok = rv == EIO && bad.size() == at + 1 && bad.back().rfind(a.name, 0) == 0;
@@ -265,7 +269,7 @@ int main()
     // S3: on MT7902 the WTBL entry is created only after DEV+BSS succeed.
     {
         int rv = 0;
-        auto t = run(MWX_HW_MT7902, IEEE80211_M_STA, "add_dev", 1, true, &rv);
+        auto t = run(MWX_HW_MT7902, IEEE80211_M_STA, "add_dev", 0, true, &rv);
         bool noWtbl = true;
         for (auto &s : t) noWtbl &= s.rfind("wtbl_update", 0) != 0;
         CHECK(rv == EIO && noWtbl, "MT7902 add failure returns before any WTBL update");

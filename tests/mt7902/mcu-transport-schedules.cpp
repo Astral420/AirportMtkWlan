@@ -56,7 +56,7 @@ using IOReturn = int;
 constexpr IOReturn kIOReturnSuccess = 0;
 struct IOWorkLoop {
     using Action = IOReturn (*)(OSObject *, void *, void *, void *, void *);
-    IOReturn runAction(Action action, OSObject *target, void *arg, void *arg1,
+    IOReturn runAction(Action action, OSObject *target, void *arg, void *arg1 = nullptr,
         void *arg2 = nullptr)
     {
         return action(target, arg, arg1, arg2, nullptr);
@@ -71,12 +71,21 @@ static pci_intr_handle_t fixtureInterrupt()
     interruptHandle.workloop = &loop;
     return &interruptHandle;
 }
+struct IOLock {};
+static void IOLockLock(IOLock *) {}
+static void IOLockUnlock(IOLock *) {}
+static void OSSynchronizeIO() {}
 struct mwx_softc {
     mwx_queue sc_txq, sc_txmcuq, sc_txfwdlq, sc_rxq, sc_rxmcuq, sc_rxfwdlq;
     const mwx_queue *sc_rx_ring = nullptr;
     void *sc_dmat = nullptr;
+    IOLock *sc_mcu_lock = nullptr;
     uint32_t sc_mcu_seq = 0;
-    struct { mbuf *mcu_m; uint32_t mcu_cmd, mcu_int; volatile int mcu_done; } sc_mcu_wait[16] = {};
+    uint32_t sc_dma_reset_gen = 0;
+    uint32_t sc_fwdl_reset_gen = 0;
+    volatile int8_t sc_dma_resetting = 0;
+    int8_t sc_sta_added = 0;
+    struct { mbuf *mcu_m; uint32_t mcu_cmd, mcu_int; int mcu_error; volatile int mcu_done; uint8_t mcu_state; } sc_mcu_wait[16] = {};
     uint32_t sc_mcu_timeouts = 0;
     pci_intr_handle_t sc_ih = fixtureInterrupt();
     uint32_t sc_dma_rebuilding = 0;
@@ -152,6 +161,10 @@ static int mwx_queue_fill(mwx_softc *, mwx_queue *)
     return 0;
 }
 static void mwx_dma_enable(mwx_softc *) { ++generation; }
+static void mwx_txwi_reclaim_all(mwx_softc *) {}
+static void mwx_mcu_retire_all(mwx_softc *) {}
+static uint64_t fakeNowUs = 1000000;
+static uint64_t mwx_now_us() { return fakeNowUs += 1000; }
 static void mwx_reset(mwx_softc *) { ++timeouts; }
 static void tsleep_nsec(void *, int, const char *, uint64_t)
 {
@@ -239,19 +252,24 @@ static bool oldWaiterConsumesNewResult()
     assert(oldSeq == 1);
     other = &replacement;
     newReply = &reply;
+    static bool slotReused = false;
+    slotReused = false;
     sleepHook = [] {
         assert(mwx_dma_reset(&active->sc, 1) == 0);
         for (int i = 0; i < 14; ++i)
             (void)mwx_mcu_next_seq(&active->sc);
         int newSeq = 0;
         assert(mwx_mcu_send_mbuf(&active->sc, MCU_UNI_CMD_STA_REC_UPDATE, other, &newSeq) == 0);
-        assert(newSeq == 1);
-        active->sc.sc_mcu_wait[newSeq].mcu_m = newReply;
-        active->sc.sc_mcu_wait[newSeq].mcu_int = 7;
-        active->sc.sc_mcu_wait[newSeq].mcu_done = 1;
+        if (newSeq == 1) {
+            slotReused = true;
+            active->sc.sc_mcu_wait[newSeq].mcu_m = newReply;
+            active->sc.sc_mcu_wait[newSeq].mcu_int = 7;
+            active->sc.sc_mcu_wait[newSeq].mcu_done = 1;
+        }
     };
     uint32_t status = 0;
-    return mwx_mcu_wait_resp_int(&fixture.sc, command, oldSeq, &status, true) == 0 &&
+    const int rv = mwx_mcu_wait_resp_int(&fixture.sc, command, oldSeq, &status, true, 0);
+    return slotReused && rv == 0 &&
         status == 7 && generation == 1 && timeouts == 0 && reply.frees == 1;
 }
 
@@ -278,16 +296,20 @@ int main(int argc, char **argv)
         puts("CONTROL sequential producers reach different DMA entries");
     }
     const bool expectGaps = argc == 2 && strcmp(argv[1], "--expect-current-gaps") == 0;
-    const struct { const char *name; bool observed; } results[] = {
-        {"two producers selected the same DMA map and rang the same doorbell", twoProducers()},
-        {"a busy request retried successfully across a DMA reset", retryAcrossReset()},
-        {"a pre-reset waiter accepted a post-reset slot's result", oldWaiterConsumesNewResult()},
-        {"an RX batch detached before reset was dispatched after reset", localRxBatchCrossesReset()},
+    // Upstream 57eb78f fixed retryAcrossReset (sc_dma_reset_gen) and
+    // oldWaiterConsumesNewResult (mcu_state slot ownership); direct
+    // mwx_dma_tx_enqueue without sc_mcu_lock and localRxBatchCrossesReset
+    // remain tracked known gaps.
+    const struct { const char *name; bool observed; bool knownGap; } results[] = {
+        {"two producers selected the same DMA map and rang the same doorbell", twoProducers(), true},
+        {"a busy request retried successfully across a DMA reset", retryAcrossReset(), false},
+        {"a pre-reset waiter accepted a post-reset slot's result", oldWaiterConsumesNewResult(), false},
+        {"an RX batch detached before reset was dispatched after reset", localRxBatchCrossesReset(), true},
     };
     bool ok = true;
     for (const auto &item : results) {
         printf("%s %s\n", item.observed ? "KNOWN GAP" : "PASS prevented:", item.name);
-        ok &= item.observed == expectGaps;
+        ok &= item.observed == (expectGaps && item.knownGap);
     }
     return ok ? 0 : 1;
 }

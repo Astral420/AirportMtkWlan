@@ -217,8 +217,10 @@ using IOTimerEventSource = WatchdogTimer;
 static std::function<void()> finalPowerCallback;
 static IOReturn outputStopResult = 0;
 static unsigned outputStopCalls = 0, outputFlushes = 0;
+enum apple80211_wme_ac { APPLE80211_WME_AC_BE = 0 };
 struct NetInterface : IONetworkInterface {
     bool outputRunning = false, bsdLinkUp = false;
+    void recordOutputPacket(apple80211_wme_ac, int, int) {}
     IOReturn stopOutputThread() { linkOrder += 'T'; ++outputStopCalls; if (outputStopResult == 0) outputRunning = false; return outputStopResult; }   // __PRIVATE_SPI__ drain stop
     void startOutputThread() { linkOrder += 'U'; outputRunning = true; }
     void flushOutputQueue() { linkOrder += 'F'; ++outputFlushes; }
@@ -297,7 +299,10 @@ struct mwx_softc {
     void *sc_bgscan_arg = nullptr;
     size_t sc_bgscan_arg_size = 0;
     mwx_vif sc_vif;
-    struct { bool has_2ghz = false, has_5ghz = false; } sc_capa;
+    struct { bool has_2ghz = false, has_5ghz = false; uint64_t chip_cap = 0; } sc_capa;
+    int sc_stopping = 0;
+    uint32_t sc_scan_gen = 0, sc_assoc_gen = 0;
+    volatile int8_t sc_dma_resetting = 0;
     uint8_t sc_lladdr[6] = {};
     int (*sc_newstate)(ieee80211com *, int, int) = nullptr;
     uint8_t sc_syspm_request = 0;
@@ -510,7 +515,7 @@ static errno_t ifnet_set_lladdr(_ifnet *ifp, const void *address, size_t length)
     ++bsdPublishes;
     if (bsdPublishes == 1)
         ownerAtFirstBsdPublish = g_sc ? static_cast<int>(g_sc->sc_iface_changing) : 0;
-    if (bsdPublishes == 1 && failRestoreExecution) initFailures = 1;
+    if (bsdPublishes == 1 && failRestoreExecution) initFailures = 2;
     if (bsdPublishError || bsdPublishes == bsdFailAt) return EIO;
     memcpy(lastBsd, address, IEEE80211_ADDR_LEN);
     memcpy(((struct arpcom *)ifp)->ac_enaddr, address, IEEE80211_ADDR_LEN);

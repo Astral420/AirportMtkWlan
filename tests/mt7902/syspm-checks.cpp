@@ -699,14 +699,15 @@ static bool partialOffRemainsFailed(bool ownershipFails)
     controller.power_state = 1;
     controller.pmPowerState = kPowerStateOn;
     fwOwnError = ownershipFails ? EIO : 0;
+    unquiesceError = ownershipFails ? EIO : 0;
     quiesceError = ownershipFails ? 0 : EIO;
     for (unsigned repeat = 0; repeat < 2; ++repeat) {
         if (!requestPublicPower(controller, policy, kPowerStateOff) || policy.acks != 0 ||
             controller.pmPowerState != kPowerStateCount || controller.sleepStatus != kIOReturnIOError ||
-            sends != 1 || fwOwn != int(ownershipFails) || sc.sc_ic.ic_if.if_flags || !sc.sc_sys_suspended)
+            sends != (ownershipFails ? 2 : 1) || fwOwn != int(ownershipFails) || sc.sc_ic.ic_if.if_flags || !sc.sc_sys_suspended)
             return false;
     }
-    fwOwnError = quiesceError = 0;
+    fwOwnError = unquiesceError = quiesceError = 0;
     if (!requestPublicPower(controller, policy) || controller.wakeStatus != kIOReturnSuccess ||
         !ringIrqsArmed(sc) || policy.acks != 0)
         return false;
@@ -761,6 +762,7 @@ static bool associatedShutdownIsGated(bool associated, bool txFull)
     sc.sc_intr_pending = 1;
     if (associated) {
         sc.sc_ic.ic_state = IEEE80211_S_RUN;
+        sc.sc_sta_added = 1;
         sc.sc_ic.ic_opmode = IEEE80211_M_STA;
         sc.sc_ic.ic_bss = reinterpret_cast<void *>(1);
     }
@@ -1163,8 +1165,8 @@ int main()
     resetFixture();
     status = 3;
     std::array<uint8_t, 16> command{};
-    assert(mwx_mcu_send_wait(&sc, MCU_UNI_CMD_HIF_CTRL, command.data(), command.size()) == 0);
-    puts("PASS common wait still returns transport status");
+    assert(mwx_mcu_send_wait(&sc, MCU_UNI_CMD_HIF_CTRL, command.data(), command.size()) == EIO);
+    puts("PASS common wait rejects non-zero UNI status (upstream 57eb78f)");
 
     int failed = 0;
     for (int chip : {7902, 7922}) {

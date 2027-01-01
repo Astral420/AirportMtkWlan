@@ -173,6 +173,7 @@ struct ieee80211com {
     bool ic_wcl_join_requested = false;
     uint16_t ic_wcl_join_chan = 0;
     bool ic_wcl_scan_idle = false;
+    bool ic_wcl_mac_reconfig = false;
     uint8_t ic_des_esslen = 0;
     uint8_t ic_des_essid[32] = {};
     void (*ic_event_handler)(ieee80211com *, int, void *) = nullptr;
@@ -187,6 +188,7 @@ struct mwx_hw_capa {
     bool has_6ghz = false;
     uint8_t num_streams = 2;
     uint8_t antenna_mask = 3;
+    uint64_t chip_cap = 0;
 };
 
 struct mwx_softc {
@@ -201,6 +203,7 @@ struct mwx_softc {
     int8_t sc_fw_loaded = 1;
     int sc_hard_reset = 0;
     int sc_resetting = 0;
+    int sc_stopping = 0;
     int sc_dma_stall_logged = 0;
     int sc_syspm_waking = 0;
     uint32_t sc_iface_changing = 0;
@@ -214,7 +217,10 @@ struct mwx_softc {
     uint32_t sc_rxfilter = 0;
     uint32_t sc_intr_mask = 0;
     void *sc_dma_to = nullptr;
+    void *sc_ih = nullptr;
     uint8_t sc_scan_seq_num = 0;
+    uint32_t sc_scan_gen = 0;
+    uint32_t sc_scan_done_gen = 0;
     uint32_t sc_scan_start_rx = 0;
     uint32_t sc_scan_done_count = 0;
     int sc_scan_last_ieee80211_nodes = 0;
@@ -363,6 +369,18 @@ static int mt7921_mcu_set_chan_info(mwx_softc *, int) { return 0; }
 static int mt7921_set_channel(mwx_softc *) { return 0; }
 static int mt7921_mcu_set_sniffer(mwx_softc *, int) { return 0; }
 static int mt7921_mcu_set_beacon_filter(mwx_softc *, int) { return 0; }
+struct OSObject {};
+using IOReturn = int;
+constexpr IOReturn kIOReturnSuccess = 0;
+struct IOWorkLoop {
+    using Action = IOReturn (*)(OSObject *, void *, void *, void *, void *);
+    IOReturn runAction(Action fn, OSObject *t, void *a) { return fn(t, a, nullptr, nullptr, nullptr); }
+};
+struct pci_intr_handle : OSObject { IOWorkLoop *workloop = nullptr; };
+using pci_intr_handle_t = pci_intr_handle *;
+static void delay(int) {}
+static void ieee80211_reset_scan(ifnet *) {}
+static int mwx_mcu_wf_rf_pin_ctrl(mwx_softc *, uint8_t) { return 0; }
 static int mt7921_mcu_set_rx_filter(mwx_softc *, uint32_t, uint8_t, uint32_t) { return 0; }
 static int mt7921_mcu_set_associated_bss(mwx_softc *, int) { return 0; }
 static int mt7921_mac_sta_update(mwx_softc *, ieee80211_node *, int, int) { return 0; }
@@ -539,14 +557,23 @@ int main()
         assert(ensureDrvOwnCalls == 1);
         assert(sc.sc_fw_loaded == 0);
 
-        // 6) MT7921/MT7922 never retry EAGAIN (preserve upstream behavior)
+        // 6) MT7921/MT7922 retry EAGAIN up to 3 times without preinit-retry ownership (upstream 432451c)
         for (int hw : {MWX_HW_MT7921, MWX_HW_MT7922}) {
             resetStubs();
             initSoftc(sc, hw, me, bss, ch);
             sc.sc_fw_loaded = 0;
             initHwResults = {EAGAIN, 0};
+            assert(mwx_preinit(&sc) == 0);
+            assert(initHwCalls == 2);
+            assert(ensureDrvOwnCalls == 0);
+            assert(sc.sc_fw_loaded == 1);
+
+            resetStubs();
+            initSoftc(sc, hw, me, bss, ch);
+            sc.sc_fw_loaded = 0;
+            initHwResults = {EAGAIN, EAGAIN, EAGAIN};
             assert(mwx_preinit(&sc) == EAGAIN);
-            assert(initHwCalls == 1);
+            assert(initHwCalls == 3);
             assert(ensureDrvOwnCalls == 0);
             assert(sc.sc_fw_loaded == 0);
         }
@@ -660,7 +687,7 @@ int main()
 #endif
     }
 
-    // 4. P4-4: Zero scan wire dwell/timeout on MT7902; 120/nchan*120 on MT7921/22
+    // 4. P4-4: Zero scan wire dwell/timeout on all Connac2 chips (upstream b3f1a1d + MT7902)
     {
         for (int hw : {MWX_HW_MT7921, MWX_HW_MT7922, MWX_HW_MT7902}) {
             resetStubs();
@@ -670,15 +697,9 @@ int main()
             assert(sentScanReqs.size() == 1);
             const auto &r = sentScanReqs[0];
             assert(r.channels_num == 4);
-            if (hw == MWX_HW_MT7902) {
-                assert(le16toh(r.timeout_value) == 0);
-                assert(le16toh(r.channel_min_dwell_time) == 0);
-                assert(le16toh(r.channel_dwell_time) == 0);
-            } else {
-                assert(le16toh(r.timeout_value) == 4 * 120);
-                assert(le16toh(r.channel_min_dwell_time) == 120);
-                assert(le16toh(r.channel_dwell_time) == 120);
-            }
+            assert(le16toh(r.timeout_value) == 0);
+            assert(le16toh(r.channel_min_dwell_time) == 0);
+            assert(le16toh(r.channel_dwell_time) == 0);
         }
     }
 
@@ -748,11 +769,8 @@ int main()
                 assert((sc.sc_flags & (MWX_FLAG_SCANNING | MWX_FLAG_BGSCAN)) == 0);
                 assert(sc.sc_scan_done_count == doneBefore + 1);
                 assert(scanTaskQueued == 1);
-                if (hw == MWX_HW_MT7902) {
-                    assert(sentCancelSeqs.empty());
-                } else {
-                    assert(sentCancelSeqs.size() == 1 && sentCancelSeqs[0] == expectedSeq);
-                }
+                // Upstream b3f1a1d stopped sending redundant CANCEL_HW_SCAN after SCAN_DONE on all chips.
+                assert(sentCancelSeqs.empty());
 
                 // Duplicate completion after scan cleared must be ignored
                 mt7921_mcu_scan_event(&sc, &goodEvt);
@@ -769,10 +787,20 @@ int main()
         initSoftc(sc, MWX_HW_MT7902, me, bss, ch);
         sc.sc_ic.ic_state = IEEE80211_S_RUN;
         sc.sc_ic.ic_flags = 0;
+        sc.sc_scan_gen = 1;
+        sc.sc_scan_done_gen = 1;
         mwx_end_scan_task(&sc);
         assert(endScanCalls == 0);
 
         sc.sc_ic.ic_flags = IEEE80211_F_BGSCAN;
+        sc.sc_scan_gen = 2;
+        sc.sc_scan_done_gen = 2;
+        mwx_end_scan_task(&sc);
+        assert(endScanCalls == 1);
+
+        // Stale scan generation must be ignored even with BGSCAN set
+        sc.sc_scan_gen = 3;
+        sc.sc_scan_done_gen = 2;
         mwx_end_scan_task(&sc);
         assert(endScanCalls == 1);
     }

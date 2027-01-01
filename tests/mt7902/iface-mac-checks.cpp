@@ -16,6 +16,7 @@ static void prepare(mwx_softc &sc, MtkMwx &hal, int flags, const uint8_t *mac)
     sc.sc_newstate = host_newstate;
     sc.sc_ic.ic_if.if_flags = flags;
     sc.sc_ic.ic_state = IEEE80211_S_RUN;
+    sc.sc_sta_added = 1;
     sc.sc_ic.ic_opmode = IEEE80211_M_STA;
     sc.sc_ic.ic_bss = &bss;
     memcpy(sc.sc_ic.ic_myaddr, mac, 6);
@@ -116,7 +117,7 @@ static bool airportTransactions()
         app.fHalService = &hal; app.fNetIf = app.bsdInterface = &net; app.watchdogTimer = &dog;
         if (mode == 1) sc.sc_fw_loaded = false; // real cold preinit
         if (mode == 2) warmFailOnce = 1;       // real warm failure + reload
-        if (mode == 3) initFailures = 1;       // real late init failure, rollback init
+        if (mode == 3) initFailures = 2;       // real late init failure (persists across warm_fail reload), rollback init
         if (mode == 4) bsdFailAt = 1;          // OS publication rejected before mutation
         if (mode == 5) { bsdPublishError = EIO; } // OS rollback also rejected
         if (mode == 6) { sc.sc_fw_loaded = false; hardwareFailAt = 1; }
@@ -157,7 +158,7 @@ static bool simpleTransactions()
         prepare(sc, hal, IFF_UP | IFF_RUNNING, oldMac);
         app.fHalService = &hal; app.fNetIf = &net; app.watchdogTimer = &dog;
         IOEthernetAddress address; memcpy(address.bytes, newMac, 6);
-        initFailures = failures;
+        initFailures = failures * 2;
         auto status = app.setHardwareAddress(&address);
         CHECK((status == 0) == (failures == 0));
         CHECK(eq(sc.sc_ic.ic_myaddr, failures ? oldMac : newMac));

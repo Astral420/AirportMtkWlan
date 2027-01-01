@@ -37,6 +37,7 @@ def fixture(source):
         ("static bool", "mwx_dma_rings_allocated"),
         ("static IOReturn", "mwx_dma_rebuild_gated"),
         ("int", "mwx_dma_reset"), ("void", "mwx_dma_free"),
+        ("static bool", "mwx_mcu_is_uni_status_cmd"),
         ("void", "mwx_mcu_rx_event"),
         ("static uint32_t", "mwx_intr_pending"), ("int", "mwx_intr"),
         ("static bool", "mwx_dma_rx_pending"),
@@ -133,8 +134,13 @@ struct IOWorkLoop {
 };
 struct InterruptHandle : OSObject { IOWorkLoop *workloop; };
 using pci_intr_handle_t = InterruptHandle *;
+struct IOLock {};
+static void IOLockLock(IOLock *) {}
+static void IOLockUnlock(IOLock *) {}
+static void OSSynchronizeIO() {}
 struct mwx_softc {
     mwx_hw_type sc_hwtype;
+    bool sc_is_mt7920 = false;
     bool sc_rx_path_strict = false;
     const mwx_queue *sc_rx_ring = nullptr;
     mwx_queue sc_txq, sc_txmcuq, sc_txfwdlq, sc_rxq, sc_rxmcuq, sc_rxfwdlq;
@@ -146,7 +152,11 @@ struct mwx_softc {
     bool sc_fw_loaded, sc_syspm_waking, sc_syspm_recovery, sc_syspm_wake_fault;
     bool sc_memh = true;
     bool sc_hard_reset;
-    struct { mbuf *mcu_m; uint32_t mcu_cmd, mcu_int; int mcu_done; } sc_mcu_wait[16];
+    int8_t sc_sta_added = 0;
+    volatile int8_t sc_dma_resetting = 0;
+    uint32_t sc_dma_reset_gen = 0;
+    IOLock *sc_mcu_lock = nullptr;
+    struct { mbuf *mcu_m; uint32_t mcu_cmd, mcu_int; int mcu_error; int mcu_done; uint8_t mcu_state; } sc_mcu_wait[16];
     uint32_t sc_dma_stalls, sc_rx_irq_rescues;
     struct { ifnet ic_if; } sc_ic;
     struct { uint32_t shortFrame; } sc_rx_drops;
@@ -217,6 +227,8 @@ static void mwx_queue_free(mwx_softc *, mwx_queue *q)
         released.push_back(q);
     *q = {};
 }
+static void mwx_txwi_reclaim_all(mwx_softc *) {}
+static void mwx_mcu_retire_all(mwx_softc *) {}
 static int mwx_dma_disable(mwx_softc *, int)
 {
     const int result = queueResult();
@@ -381,6 +393,7 @@ static void queueFirmwareReply(mwx_softc *sc, mwx_queue *ring)
     event->cid = command & MCU_CMD_FIELD_ID_MASK;
     event->status = 7;
     sc->sc_mcu_wait[1].mcu_cmd = command;
+    sc->sc_mcu_wait[1].mcu_state = 1;
     replyWakes = 0;
 }
 
@@ -413,6 +426,7 @@ static void queueRxPathReply(mwx_softc *sc, mwx_queue *ring)
     event->status = 0;
     sc->sc_mcu_wait[1] = {};
     sc->sc_mcu_wait[1].mcu_cmd = MCU_EXT_CMD_SET_RX_PATH;
+    sc->sc_mcu_wait[1].mcu_state = 1;
     sc->sc_rx_path_strict = true;
     replyWakes = 0;
 }
@@ -689,6 +703,13 @@ int main()
         assertPrefetch(mt7902);
         assert(registers[MT_WFDMA0_HOST_INT_ENA] == sc.sc_intr_mask);
         const auto trace = writes;
+        std::vector<std::pair<uint32_t, uint32_t>> resetTrace = {
+            {MT_WFDMA0_HOST_INT_ENA, 0},
+        };
+        resetTrace.insert(resetTrace.end(), trace.begin(), trace.end());
+        const std::vector<std::pair<uint32_t, uint32_t>> quiesceOnly = {
+            {MT_WFDMA0_HOST_INT_ENA, 0},
+        };
         for (int full : {0, 1}) {
             operation = resetCalls = 0;
             writes.clear();
@@ -696,12 +717,12 @@ int main()
             registers.clear();
             assert(mwx_dma_reset(&sc, full) == 0 && resetCalls == full);
             assert((filled == std::vector<mwx_queue *>{&sc.sc_rxq, &sc.sc_rxmcuq, &sc.sc_rxfwdlq}));
-            assert(writes == trace);
+            assert(writes == resetTrace);
             for (int fault = 1; fault <= 4 + full; ++fault) {
                 operation = 0;
                 failAt = fault;
                 writes.clear();
-                assert(mwx_dma_reset(&sc, full) == ENOMEM && writes.empty());
+                assert(mwx_dma_reset(&sc, full) == ENOMEM && writes == quiesceOnly);
             }
             failAt = 0;
         }

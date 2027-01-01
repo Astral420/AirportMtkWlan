@@ -42,7 +42,10 @@ enum { IEEE80211_M_IBSS, IEEE80211_M_STA, IEEE80211_M_HOSTAP, IEEE80211_M_MONITO
 #define IEEE80211_FC0_SUBTYPE_DEAUTH 0xc0
 #define IEEE80211_REASON_AUTH_LEAVE 3
 struct mbuf {};
-struct Wait { int mcu_done = 0; mbuf *mcu_m = nullptr; uint32_t mcu_int = 0; };
+struct IOLock {};
+static void IOLockLock(IOLock *) {}
+static void IOLockUnlock(IOLock *) {}
+struct Wait { int mcu_done = 0; mbuf *mcu_m = nullptr; uint32_t mcu_int = 0, mcu_cmd = 0; int mcu_error = 0; uint8_t mcu_state = 0; };
 struct mwx_queue {
     void *mq_map = (void *)1;
     uint32_t mq_regbase = 24, mq_count = 8, mq_cons = 0;
@@ -61,6 +64,11 @@ struct mwx_softc {
     bool sc_syspm_legacy = false, sc_syspm_wake_fault = false;
     int sc_resetting = 0, sc_fw_restart = 0, sc_fullreset_last_reason = 0;
     int sc_full_resets = 0, sc_fullreset_task = 0;
+    int sc_stopping = 0;
+    int8_t sc_sta_added = 0;
+    volatile int8_t sc_dma_resetting = 0;
+    uint32_t sc_dma_reset_gen = 0, sc_scan_gen = 0, sc_assoc_gen = 0;
+    IOLock *sc_mcu_lock = nullptr;
     uint32_t sc_iface_changing = 0, sc_iface_change_seq = 0, sc_dma_rebuilding = 0;
     int sc_hwtype = 7902, sc_tag = 1, sc_syspm_last_step = 0, sc_mcu_timeouts = 0;
     int sc_syspm_dma_reinit = 0, sc_syspm_fw_reloads = 0, sc_reset_task = 0;
@@ -271,7 +279,7 @@ static int mwx_mcu_send_msg(mwx_softc *sc, uint32_t cmd, void *data, size_t len,
     sc->sc_mcu_wait[*seq] = timeout ? Wait{} : Wait{1, &response, status};
     return 0;
 }
-int mwx_mcu_wait_resp_int(mwx_softc *, uint32_t, int, uint32_t *, bool = true);
+int mwx_mcu_wait_resp_int(mwx_softc *, uint32_t, int, uint32_t *, bool = true, unsigned = 0);
 static void delay(int);
 static void mwx_start(ifnet *ifp)
 {
@@ -344,8 +352,8 @@ static int mwx_pci_flr(mwx_softc *, int)
 }
 static void mwx_mcu_set_deep_sleep(mwx_softc *, int enabled)
 {
-    assert(enabled == 1);
-    ++deepSleep;
+    if (enabled)
+        ++deepSleep;
 }
 static int mwx_mcu_fw_pmctrl(mwx_softc *) { ++fwOwn; return fwOwnError; }
 static int mwx_mcu_drv_pmctrl(mwx_softc *) { return ownError; }
@@ -354,6 +362,9 @@ static void mwx_barrier(mwx_softc *) {}
 static int splnet() { return 0; }
 static void splx(int) {}
 static void mwx_scan_reset_rx_deaf(mwx_softc *) {}
+static void mwx_txwi_reclaim_all(mwx_softc *) {}
+static void mwx_mcu_retire_all(mwx_softc *) {}
+static uint64_t mwx_now_us() { return 0; }
 static uint32_t mwx_read(mwx_softc *, uint32_t reg)
 {
     ++reads;
