@@ -328,7 +328,7 @@ extract_mtkdebuglog_from_file() {
             f = 1
             sub(/^.*"MtkDebugLog" = "/, "")
             if (sub(/"$/, "")) {
-                print
+                if ($0 != "") print
                 exit
             }
             print
@@ -337,12 +337,17 @@ extract_mtkdebuglog_from_file() {
         f {
             if (/^[| ]*(\+-o |\}|"[A-Za-z0-9_.-]+" = )/) exit
             if (sub(/"$/, "")) {
-                print
+                if ($0 != "") print
                 exit
             }
             print
         }
     ' "$src"
+}
+
+mtklog_last_nonempty_line() {
+    local src="$1"
+    awk 'NF { last = $0 } END { print last }' "$src"
 }
 
 # Capture normalized IORegistry paths snapshot to a target file using a pre-captured PCI dump
@@ -512,7 +517,7 @@ capture_network_wifi_info() {
 poll_mtkdebuglog() {
     local now="$1"
     local pci_dump="$2"
-    local total_lines new_count last_line anchored_out
+    local total_lines new_count last_line prev_at_pos anchored_out
     MTKLOG_GREW=0
 
     extract_mtkdebuglog_from_file "$pci_dump" > "$CURR_MTKLOG_FILE"
@@ -522,7 +527,7 @@ poll_mtkdebuglog() {
         return 0
     fi
 
-    last_line="$(tail -n 1 "$CURR_MTKLOG_FILE")"
+    last_line="$(mtklog_last_nonempty_line "$CURR_MTKLOG_FILE")"
 
     if [ "$PREV_MTKLOG_LINES" -eq 0 ]; then
         # Only happens if startup had 0 lines and MtkDebugLog appeared later
@@ -532,6 +537,44 @@ poll_mtkdebuglog() {
             cat "$CURR_MTKLOG_FILE"
             echo ""
         } >> "$MTKLOG_DELTA"
+    elif [ "$total_lines" -gt "$PREV_MTKLOG_LINES" ] && [ -n "$PREV_MTKLOG_LAST" ]; then
+        # Fast path when no ring wrap occurred: previous anchor still sits at PREV_MTKLOG_LINES
+        prev_at_pos="$(sed -n "${PREV_MTKLOG_LINES}p" "$CURR_MTKLOG_FILE")"
+        if [ "$prev_at_pos" = "$PREV_MTKLOG_LAST" ]; then
+            new_count=$((total_lines - PREV_MTKLOG_LINES))
+            MTKLOG_GREW="$new_count"
+            {
+                echo "=== [$now] +$new_count new MtkDebugLog lines (total $total_lines) ==="
+                tail -n "$new_count" "$CURR_MTKLOG_FILE"
+                echo ""
+            } >> "$MTKLOG_DELTA"
+        else
+            # Ring wrapped and grew past PREV_MTKLOG_LINES within a single poll
+            anchored_out="$(ANCHOR="$PREV_MTKLOG_LAST" awk '
+                BEGIN { anchor = ENVIRON["ANCHOR"]; idx = 0 }
+                { lines[NR] = $0; if ($0 == anchor) idx = NR }
+                END {
+                    if (idx > 0 && idx < NR) {
+                        for (i = idx + 1; i <= NR; i++) print lines[i]
+                    }
+                }
+            ' "$CURR_MTKLOG_FILE")"
+            if [ -n "$anchored_out" ]; then
+                MTKLOG_GREW="$(printf '%s\n' "$anchored_out" | wc -l | tr -d ' ')"
+                {
+                    echo "=== [$now] +$MTKLOG_GREW new MtkDebugLog lines after ring wrap (total $total_lines) ==="
+                    printf '%s\n' "$anchored_out"
+                    echo ""
+                } >> "$MTKLOG_DELTA"
+            else
+                MTKLOG_GREW="$total_lines"
+                {
+                    echo "=== [$now] MtkDebugLog ring wrapped beyond anchor (full $total_lines lines) ==="
+                    cat "$CURR_MTKLOG_FILE"
+                    echo ""
+                } >> "$MTKLOG_DELTA"
+            fi
+        fi
     elif [ "$total_lines" -gt "$PREV_MTKLOG_LINES" ]; then
         new_count=$((total_lines - PREV_MTKLOG_LINES))
         MTKLOG_GREW="$new_count"
@@ -540,9 +583,10 @@ poll_mtkdebuglog() {
             tail -n "$new_count" "$CURR_MTKLOG_FILE"
             echo ""
         } >> "$MTKLOG_DELTA"
-    elif [ "$last_line" != "$PREV_MTKLOG_LAST" ]; then
-        # Ring buffer wrapped or reset: anchor on last seen line to avoid duplicating unchanged tail
-        anchored_out="$(awk -v anchor="$PREV_MTKLOG_LAST" '
+    elif [ -n "$last_line" ] && [ "$last_line" != "$PREV_MTKLOG_LAST" ]; then
+        # Ring buffer wrapped or reset: anchor on last seen non-empty line to avoid duplicating unchanged tail
+        anchored_out="$(ANCHOR="$PREV_MTKLOG_LAST" awk '
+            BEGIN { anchor = ENVIRON["ANCHOR"]; idx = 0 }
             { lines[NR] = $0; if ($0 == anchor) idx = NR }
             END {
                 if (idx > 0 && idx < NR) {
@@ -558,10 +602,10 @@ poll_mtkdebuglog() {
                 echo ""
             } >> "$MTKLOG_DELTA"
         else
-            MTKLOG_GREW=40
+            MTKLOG_GREW="$total_lines"
             {
-                echo "=== [$now] MtkDebugLog ring wrapped beyond anchor (last 40 of $total_lines lines) ==="
-                tail -n 40 "$CURR_MTKLOG_FILE"
+                echo "=== [$now] MtkDebugLog ring wrapped beyond anchor (full $total_lines lines) ==="
+                cat "$CURR_MTKLOG_FILE"
                 echo ""
             } >> "$MTKLOG_DELTA"
         fi
@@ -1010,7 +1054,7 @@ capture_network_wifi_info "$OUT_DIR/00-startup/network-wifi.txt" "$OUT_DIR/raw/0
 cp "$OUT_DIR/00-startup/ioreg-paths.txt" "$PREV_IOREG_PATHS_FILE"
 PREV_MTKLOG_LINES="$(wc -l < "$OUT_DIR/00-startup/mtkdebuglog.txt" | tr -d ' ')"
 if [ "$PREV_MTKLOG_LINES" -gt 0 ]; then
-    PREV_MTKLOG_LAST="$(tail -n 1 "$OUT_DIR/00-startup/mtkdebuglog.txt")"
+    PREV_MTKLOG_LAST="$(mtklog_last_nonempty_line "$OUT_DIR/00-startup/mtkdebuglog.txt")"
 fi
 
 start_ping_monitor

@@ -369,6 +369,110 @@ def test_v1_compat(work: Path) -> None:
     print("[PASS] legacy v1 capture backward compatibility")
 
 
+def test_mtkdebuglog_ring_wrap(work: Path) -> None:
+    """Verify MtkDebugLog delta capture survives trailing newlines and ring wraps."""
+    wrap_dir = work / "ring-wrap-test"
+    wrap_dir.mkdir(parents=True, exist_ok=True)
+
+    def make_ioreg_dump(lines: list[str]) -> str:
+        # Mirror real ioreg output where MtkDebugLog ends with a trailing newline before the closing quote.
+        body = "\n".join(lines) + "\n"
+        return (
+            '+-o AirportItlwm  <class AirportItlwm>\n'
+            '    {\n'
+            f'      "MtkDebugLog" = "{body}"\n'
+            '      "MTKWiFiMCUTimeouts" = 0\n'
+            '    }\n'
+        )
+
+    dump0 = wrap_dir / "dump0.txt"
+    dump1 = wrap_dir / "dump1.txt"
+    dump2 = wrap_dir / "dump2.txt"
+    dump3 = wrap_dir / "dump3.txt"
+    dump4 = wrap_dir / "dump4.txt"
+
+    # Startup: 10 lines
+    s0 = [f"[{i:03d}.000] mwx0: startup line {i}" for i in range(1, 11)]
+    # Poll 1: normal growth (+3 lines -> 13 lines)
+    s1 = s0 + [f"[01{i}.000] mwx0: normal growth {i}" for i in range(1, 4)]
+    # Poll 2: ring wrap with fewer lines (drops lines 1..8, keeps 9..13, adds 4 wake lines -> 9 lines < 13)
+    wake2 = [
+        "[100.000] mwx0: full reset 2 start reason=0",
+        "[100.050] mwx0: command 10 timeout (seq=4)",
+        "[103.100] mwx0: full reset MT7902 stale misc=0x00000003; escalating to PCIe FLR",
+        "[103.200] mwx0: full reset done rv=0",
+    ]
+    s2 = s1[8:] + wake2
+    # Poll 3: ring wrap that ALSO grows past prev line count (drops 2 oldest, adds 6 new -> 13 lines > 9)
+    burst3 = [f"[20{i}.000] mwx0: post-wrap burst {i}" for i in range(1, 7)]
+    s3 = s2[2:] + burst3
+    # Poll 4: ring wrap beyond anchor with 60 brand-new lines (must NOT truncate to 40)
+    evicted4 = [f"[3{i:02d}.000] mwx0: evicted-anchor wake line {i}" for i in range(1, 61)]
+    s4 = evicted4
+
+    write_text(dump0, make_ioreg_dump(s0))
+    write_text(dump1, make_ioreg_dump(s1))
+    write_text(dump2, make_ioreg_dump(s2))
+    write_text(dump3, make_ioreg_dump(s3))
+    write_text(dump4, make_ioreg_dump(s4))
+
+    # Extract function definitions from MONITOR up to start_ping_monitor and run them in bash 3.2
+    monitor_src = MONITOR.read_text(encoding="utf-8")
+    func_slice = monitor_src.split("extract_mtkdebuglog_from_file()", 1)[1].split("start_ping_monitor()", 1)[0]
+    harness = wrap_dir / "run_wrap_harness.sh"
+    write_text(
+        harness,
+        "#!/bin/bash\nset -euo pipefail\n"
+        f"CURR_MTKLOG_FILE='{wrap_dir}/curr.txt'\n"
+        f"MTKLOG_DELTA='{wrap_dir}/delta.log'\n"
+        ": > \"$MTKLOG_DELTA\"\n"
+        "PREV_MTKLOG_LINES=0\n"
+        "PREV_MTKLOG_LAST=''\n"
+        "MTKLOG_GREW=0\n"
+        "extract_mtkdebuglog_from_file()" + func_slice + "\n"
+        f"extract_mtkdebuglog_from_file '{dump0}' > '{wrap_dir}/startup.txt'\n"
+        f"PREV_MTKLOG_LINES=\"$(wc -l < '{wrap_dir}/startup.txt' | tr -d ' ')\"\n"
+        f"PREV_MTKLOG_LAST=\"$(mtklog_last_nonempty_line '{wrap_dir}/startup.txt')\"\n"
+        "echo \"SEED lines=$PREV_MTKLOG_LINES last=$PREV_MTKLOG_LAST\"\n"
+        f"poll_mtkdebuglog 'T1' '{dump1}'; echo \"P1 grew=$MTKLOG_GREW lines=$PREV_MTKLOG_LINES\"\n"
+        f"poll_mtkdebuglog 'T1b' '{dump1}'; echo \"P1b grew=$MTKLOG_GREW lines=$PREV_MTKLOG_LINES\"\n"
+        f"poll_mtkdebuglog 'T2' '{dump2}'; echo \"P2 grew=$MTKLOG_GREW lines=$PREV_MTKLOG_LINES\"\n"
+        f"poll_mtkdebuglog 'T3' '{dump3}'; echo \"P3 grew=$MTKLOG_GREW lines=$PREV_MTKLOG_LINES\"\n"
+        f"poll_mtkdebuglog 'T4' '{dump4}'; echo \"P4 grew=$MTKLOG_GREW lines=$PREV_MTKLOG_LINES\"\n",
+    )
+
+    res = subprocess.run(["/bin/bash", str(harness)], capture_output=True, text=True)
+    assert res.returncode == 0, f"ring-wrap harness failed:\nstdout:\n{res.stdout}\nstderr:\n{res.stderr}"
+
+    stdout_lines = res.stdout.strip().splitlines()
+    assert stdout_lines[0] == "SEED lines=10 last=[010.000] mwx0: startup line 10", stdout_lines
+    assert stdout_lines[1] == "P1 grew=3 lines=13", stdout_lines
+    assert stdout_lines[2] == "P1b grew=0 lines=13", stdout_lines
+    assert stdout_lines[3] == "P2 grew=4 lines=9", stdout_lines
+    assert stdout_lines[4] == "P3 grew=6 lines=13", stdout_lines
+    assert stdout_lines[5] == "P4 grew=60 lines=60", stdout_lines
+
+    delta = (wrap_dir / "delta.log").read_text(encoding="utf-8")
+    # Startup lines must never leak into delta
+    assert "startup line 10" not in delta, delta
+    # Every wake2, burst3, and all 60 evicted4 lines must be preserved
+    for expected in (
+        "[011.000] mwx0: normal growth 1",
+        "[100.000] mwx0: full reset 2 start reason=0",
+        "[100.050] mwx0: command 10 timeout (seq=4)",
+        "[103.100] mwx0: full reset MT7902 stale misc=0x00000003; escalating to PCIe FLR",
+        "[103.200] mwx0: full reset done rv=0",
+        "[201.000] mwx0: post-wrap burst 1",
+        "[206.000] mwx0: post-wrap burst 6",
+        "[301.000] mwx0: evicted-anchor wake line 1",
+        "[360.000] mwx0: evicted-anchor wake line 60",
+    ):
+        assert expected in delta, f"Missing expected line after ring wrap: {expected!r}\n---\n{delta}"
+    # Unchanged poll T1b must not emit a header
+    assert "=== [T1b]" not in delta, delta
+    print("[PASS] MtkDebugLog ring-wrap & trailing-newline preservation")
+
+
 def test_live_monitor_smoke(work: Path) -> None:
     out_dir = work / "live-smoke-session"
     proc = subprocess.Popen(
@@ -453,6 +557,7 @@ def main() -> int:
     test_bash_syntax()
     test_v2_summarizer(work)
     test_v1_compat(work)
+    test_mtkdebuglog_ring_wrap(work)
     test_live_monitor_smoke(work)
     print(f"ALL PASS (artifacts retained in {work})")
     return 0
