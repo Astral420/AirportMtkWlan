@@ -1,8 +1,9 @@
 # AirportMtkWlan agent guidance
 
 ## Read first
-- [Current implementation handoff](docs/migrationdocs/MT7902-PHASE3-IMPLEMENTATION-PLAN-20261216.md)
-- [Overall MT7902 plan](docs/migrationdocs/MT7902-SELECTIVE-UPSTREAM-OVERALL-IMPLEMENTATION-PLAN-20261205-SOL61HIGH.md#5-small-increments-and-decision-gates) — P4 scan/WCL, P5a packaging, P5b reliability/recovery.
+- [Current implementation plan (upstream main migration, BT & Continuity)](docs/migrationdocs/MT7902-UPSTREAM-MAIN-BT-CONTINUITY-IMPLEMENTATION-PLAN-20270101.md)
+- [Latest hardware handoff (Sixth-Boot Proposal E PASS)](docs/migrationdocs/MT7902-P5B-SIXTH-BOOT-PROPOSAL-E-PASS-HANDOFF-20270101.md)
+- [Overall MT7902 plan](docs/migrationdocs/MT7902-SELECTIVE-UPSTREAM-OVERALL-IMPLEMENTATION-PLAN-20261205-SOL61HIGH.md#5-small-increments-and-decision-gates) — historical P1–P5b contracts, validation taxonomy, and H1–H4 gates.
 
 ## Scope and compatibility
 - Add **MT7902 (`14c3:7902`) support only**. Do not broaden this work into unrelated features or chipset changes.
